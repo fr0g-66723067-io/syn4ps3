@@ -1,7 +1,9 @@
 package swarm
 
 import (
+	"net"
 	"testing"
+	"time"
 
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
@@ -56,5 +58,66 @@ func TestWorkerSandboxAndPrimitives(t *testing.T) {
 	res = w.Execute(synbpf.SwarmEvent{TaskSeq: 6, PredClass: nn.SwarmActSysMetrics})
 	if res.Status != wire.SwarmStatusOK || res.DataLen != 20 {
 		t.Fatalf("SysMetrics failed: status=%d len=%d", res.Status, res.DataLen)
+	}
+}
+
+func TestCoordinatorReturnPathForgeryAndReplayRejection(t *testing.T) {
+	k0, k1, err := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coord, err := NewCoordinator([]NodeEndpoint{{Name: "n1", Addr: "127.0.0.1:9998"}}, k0, k1, 200*time.Millisecond, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer coord.Close()
+
+	// Register a pending slot for TaskSeq=55 from 127.0.0.1
+	ch := make(chan wire.SwarmResult, 1)
+	key := pendingKey{ip: "127.0.0.1", taskSeq: 55}
+	coord.pendMu.Lock()
+	coord.pending[key] = ch
+	coord.pendMu.Unlock()
+
+	dst := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(coord.ReplyPort())}
+	conn, err := net.DialUDP("udp4", nil, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	// 1. Inject forged SwarmResult (wrong SipHash key) -> must be dropped
+	forged := (wire.SwarmResult{TaskSeq: 55, Action: 1, Status: wire.SwarmStatusOK, DataLen: 4}).MarshalSigned(k0^0xff, k1)
+	_, _ = conn.Write(forged)
+	time.Sleep(25 * time.Millisecond)
+
+	select {
+	case got := <-ch:
+		t.Fatalf("forged SwarmResult should not have been delivered: %+v", got)
+	default:
+	}
+
+	// 2. Inject authentic signed SwarmResult -> must be delivered
+	valid := wire.SwarmResult{TaskSeq: 55, Action: 1, Status: wire.SwarmStatusOK, DataLen: 3}
+	copy(valid.Data[:], []byte("ok!"))
+	validBytes := valid.MarshalSigned(k0, k1)
+	_, _ = conn.Write(validBytes)
+
+	select {
+	case got := <-ch:
+		if string(got.Data[:got.DataLen]) != "ok!" {
+			t.Fatalf("unexpected delivered payload: %q", string(got.Data[:got.DataLen]))
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("timed out waiting for valid signed SwarmResult")
+	}
+
+	// 3. Replay exact same signed SwarmResult -> must be rejected as replay
+	_, _ = conn.Write(validBytes)
+	time.Sleep(25 * time.Millisecond)
+
+	st := coord.ReturnAuthStats()
+	if st.ResultAuthRejected < 1 || st.ResultVerified != 1 || st.ResultReplayRejected < 1 {
+		t.Fatalf("unexpected ReturnAuthStats: %+v", st)
 	}
 }

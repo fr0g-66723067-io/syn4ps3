@@ -52,6 +52,9 @@ func cmdSwarmNode(args []string) error {
 	confThreshold := fs.Uint("conf-threshold", 60, "minimum Softmax confidence (0..255) to dispatch swarm actions")
 	authKeyHex := fs.String("auth-key", wire.DefaultSipHashKeyHex, "32-hex-char 128-bit SipHash-2-4 secret key")
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_swarm", "bpffs pin directory")
+	syncListen := fs.String("sync-listen", "", "optional UDP listen addr for binary SYNK KV/lock peer replication (e.g. 10.99.5.2:9997)")
+	peersSpec := fs.String("peers", "", "optional comma-separated peer sync addresses: id=ip:port,...")
+	autoAdapt := fs.Bool("auto-adapt", false, "enable background plugin-telemetry-driven autonomous micro-updates")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -92,7 +95,18 @@ func cmdSwarmNode(args []string) error {
 	}
 	defer runner.Close()
 
-	worker, err := swarm.NewWorker(*nodeID, *sandboxDir, runner, k0, k1)
+	var peers []swarm.PeerSyncEndpoint
+	if strings.TrimSpace(*peersSpec) != "" {
+		parsed, err := parseNodeSpecs(*peersSpec)
+		if err != nil {
+			return err
+		}
+		for _, p := range parsed {
+			peers = append(peers, swarm.PeerSyncEndpoint{ID: p.Name, Addr: p.Addr})
+		}
+	}
+
+	worker, err := swarm.NewWorkerWithMesh(*nodeID, *sandboxDir, runner, k0, k1, *syncListen, peers, *autoAdapt)
 	if err != nil {
 		return err
 	}
@@ -100,8 +114,8 @@ func cmdSwarmNode(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	fmt.Printf("syn4ps3 swarm-node ready id=%s iface=%s mode=%s root=%s conf_th=%d pin_dir=%s\n",
-		*nodeID, *iface, *mode, *sandboxDir, *confThreshold, *pinDir)
+	fmt.Printf("syn4ps3 swarm-node ready id=%s iface=%s mode=%s root=%s conf_th=%d sync=%s peers=%d auto_adapt=%v pin_dir=%s\n",
+		*nodeID, *iface, *mode, *sandboxDir, *confThreshold, *syncListen, len(peers), *autoAdapt, *pinDir)
 
 	if err := worker.Run(ctx); err != nil {
 		return err

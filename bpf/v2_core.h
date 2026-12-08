@@ -100,6 +100,33 @@ struct v2_luts {
     __u16 exp_lut[256]; /* exp(-(delta)/16.0) * 1024 for delta = max_logit - logit in [0..255] */
 };
 
+/* Per-model control state with 128-bit SipHash-2-4 key and inline defense policy (shared with plugins). */
+struct v2_model_ctrl {
+    __u32 active_slot;
+    __u32 policy_mask;
+    __u32 update_seq;
+    __u8  inline_enforce;
+    __u8  eval_stride;
+    __u8  conf_threshold;
+    __u8  inline_model_id;
+    __u64 auth_k0;
+    __u64 auth_k1;
+};
+
+/* Per-slot dynamic plugin config + live kernel telemetry & autonomous adaptation triggers (shared map). */
+struct v2_plugin_cfg {
+    __u32 active;
+    __u32 param0;
+    __u32 param1;
+    __u32 hits;
+    __u32 anomaly_hits;
+    __u32 ewma_score;   /* fixed-point Q8 (score * 256) */
+    __u32 last_score;
+    __u32 adapt_thresh; /* if > 0 and anomaly_hits >= adapt_thresh, auto-tighten model conf_threshold */
+    __u32 adapt_step;   /* conf_threshold increment per kernel adaptation trigger (default 16) */
+    __u32 adapt_events; /* count of autonomous in-kernel threshold tightenings triggered */
+};
+
 static __always_inline __s8 v2_clamp_s8(__s32 v) {
     if (v < -128)
         return -128;
@@ -312,6 +339,17 @@ static __always_inline __u64 v2_siphash24_256(__u64 k0, __u64 k1, const __u8 msg
         v2_sip_compress(&s, v2_load_le64(&msg[blk * 8]));
     }
     return v2_sip_finish(&s, 256ULL);
+}
+
+/* SipHash-2-4 over a 32-byte (4 x 8-byte) XDP_TX reply header+summary for return-path auth. */
+static __always_inline __u64 v2_siphash24_32(__u64 k0, __u64 k1, const __u8 msg[32]) {
+    struct v2_sip_state s;
+    v2_sip_init(&s, k0, k1);
+    v2_sip_compress(&s, v2_load_le64(&msg[0]));
+    v2_sip_compress(&s, v2_load_le64(&msg[8]));
+    v2_sip_compress(&s, v2_load_le64(&msg[16]));
+    v2_sip_compress(&s, v2_load_le64(&msg[24]));
+    return v2_sip_finish(&s, 32ULL);
 }
 
 #endif /* SYN4PS3_V2_CORE_H */

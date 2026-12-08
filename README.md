@@ -27,11 +27,12 @@ CPU-only Linux eBPF CO-RE XDP + Go neural inference engine running quantized fix
   - When `inline_enforce` is active, passing background traffic is periodically tail-called through the flow-calibrated 3-layer MLP (`v2-train-flow` → `testdata/v2_flow_model.json`), autonomously `XDP_DROP`ping malicious flows (e.g. live port-scan bursts) while passing benign traffic (`v2-flows` inspects live verdicts).
   - `v2-adapt` closes the loop: watches `v2_events_rb` asynchronously and pushes SipHash-2-4 authenticated `OP_WEIGHT_DELTA` frames back to XDP upon alert triggers.
 
-- **LLM-to-Swarm Machine-Speed Latent Intent Bridge & Dynamic Hot-Pluggable eBPF Modules (`OP_SWARM_INTENT = 0x0A`, `OP_PLUGIN_EXEC = 0x0B`, `v2_plugins[0..7]`)**:
-  - Full-frame 256-byte SipHash-2-4 authentication inside XDP (`bpf_loop` over all 32 × 8-byte blocks — zero unauthenticated operand bytes) + SipHash-2-4 signed 264-byte `SwarmResult` return datagrams.
-  - XDP decodes 64-D `int8` latent embeddings via the 3-layer swarm router (`testdata/v2_swarm_model.json`) into 8 binary primitives (`noop_heartbeat`, `fs_stat`, `fs_write`, `fs_read`, `fs_list`, `sys_metrics`, `net_policy`, `kv_state`), confidence-gates execution, emits a 216B binary dispatch record into `v2_swarm_rb`, and returns an immediate `XDP_TX` routing ACK.
-  - **Dynamic BPF Tail-Call Kernel Modules ([bpf/xdp_plugins.c](bpf/xdp_plugins.c))**: nodes can dynamically load, hot-swap, and unload 4 independently verified CO-RE eBPF kernel modules (`mod_entropy_probe`, `mod_xor_cipher`, `mod_pattern_guard`, `mod_latency_beacon`) into `v2_plugins[0..7]` at runtime via `MapReplacements` — zero XDP detach or data-plane restart.
-  - `mcp-serve` exposes 9 MCP JSON-RPC 2.0 tools over stdio (`swarm_ping`, `swarm_dispatch_latent`, `swarm_fs_op`, `swarm_sys_metrics`, `swarm_kv`, `swarm_latent_relay`, `swarm_plugin_load`, `swarm_plugin_unload`, `swarm_plugin_exec`).
+- **LLM-to-Swarm Machine-Speed Latent Intent Bridge, Dynamic eBPF Modules, Autonomous Adaptation & Binary SYNK Mesh (`OP_SWARM_INTENT = 0x0A`, `OP_PLUGIN_EXEC = 0x0B`, `v2_plugins[0..7]`)**:
+  - **End-to-end SipHash-2-4 authentication**: full-frame 256-byte SipHash-2-4 request MACs inside XDP, 32-byte SipHash-2-4 signed XDP_TX reply ACKs (`OP_SWARM_INTENT` & `OP_PLUGIN_EXEC`), and SipHash-2-4 signed 264-byte `SwarmResult` datagrams with per-node replay tracking.
+  - **Generalized kernel-level actuator**: XDP decodes 64-D `int8` latent embeddings via the 3-layer swarm router (`testdata/v2_swarm_model.json`) into 8 binary primitives (`noop_heartbeat`, `fs_stat`, `fs_write`, `fs_read`, `fs_list`, `sys_metrics`, `net_policy`, `kv_state`), confidence-gates execution, emits a 216B binary dispatch record into `v2_swarm_rb`, and returns a signed `XDP_TX` routing ACK.
+  - **Dynamic BPF Tail-Call Kernel Modules & Autonomous Adaptation ([bpf/xdp_plugins.c](bpf/xdp_plugins.c))**: nodes hot-plug 4 independently verified CO-RE eBPF modules (`mod_entropy_probe`, `mod_xor_cipher`, `mod_pattern_guard`, `mod_latency_beacon`) into `v2_plugins[0..7]` via `MapReplacements` sharing both `v2_plugin_cfg_map` and `v2_ctrl_map`. Plugins maintain Q8 EWMA telemetry and autonomously tighten `conf_threshold` directly in kernel space when `anomaly_hits >= adapt_thresh`, while `swarm-node` runs lock-coordinated atomic double-buffered online micro-updates.
+  - **Lightweight Binary KV Replication & Distributed Quorum Locking (`"SYNK"`, UDP `:9997`)**: SipHash-2-4 authenticated LWW KV replication (`Put`, `Del`, 64-bit convergence digest) and quorum lease locks with strictly monotonic fencing tokens (`AcquireLock`, `ReleaseLock`, `LockStatus`) directly between swarm peers.
+  - `mcp-serve` exposes 12 MCP JSON-RPC 2.0 tools over stdio (`swarm_ping`, `swarm_dispatch_latent`, `swarm_fs_op`, `swarm_sys_metrics`, `swarm_kv`, `swarm_latent_relay`, `swarm_plugin_load`, `swarm_plugin_unload`, `swarm_plugin_exec`, `swarm_lock`, `swarm_plugin_telemetry`, `swarm_adapt`).
 
 ## Build, Verify, Test & Benchmark
 
@@ -39,7 +40,7 @@ CPU-only Linux eBPF CO-RE XDP + Go neural inference engine running quantized fix
 make build         # generate bpf/vmlinux.h + bpf2go CO-RE objects + bin/syn4ps3
 make train         # train & quantize v1 4-class telemetry MLP
 make v2-train      # train & quantize v2 8-class, flow-calibrated, and swarm latent-router MLPs
-make verify        # Clang Static Analyzer + UBSan/ASan (v1 + v2) + kernel verifier audit (10 progs)
+make verify        # Clang Static Analyzer + UBSan/ASan (v1 + v2) + kernel verifier audit (14 progs)
 make test          # unprivileged Go unit tests (-race)
 make test-bpf      # privileged kernel BPF_PROG_TEST_RUN suite (v1 + v2 tail-call + swarm intent)
 make test-e2e      # sudo ./scripts/test_netns.sh (v1 driver-mode E2E + ringbuf watch)

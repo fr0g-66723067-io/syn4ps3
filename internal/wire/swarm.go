@@ -15,10 +15,21 @@ const (
 	V2MaxPlugins       = 8
 	V2PluginNotLoaded  = 0xFE
 
-	// Subops on SwarmActNetPolicy (class 6) for dynamic eBPF module lifecycle
-	SwarmSubopStats        uint8 = 0
-	SwarmSubopPluginLoad   uint8 = 2
-	SwarmSubopPluginUnload uint8 = 3
+	// Subops on SwarmActNetPolicy (class 6) for dynamic eBPF module lifecycle & autonomous adaptation
+	SwarmSubopStats           uint8 = 0
+	SwarmSubopPluginLoad      uint8 = 2
+	SwarmSubopPluginUnload    uint8 = 3
+	SwarmSubopPluginTelemetry uint8 = 4
+	SwarmSubopAdaptTrigger    uint8 = 5
+
+	// Subops on SwarmActKVState (class 7) for replicated binary KV & distributed quorum locking
+	SwarmSubopKVGet       uint8 = 0
+	SwarmSubopKVPut       uint8 = 1
+	SwarmSubopKVDel       uint8 = 2
+	SwarmSubopLockAcquire uint8 = 3
+	SwarmSubopLockRelease uint8 = 4
+	SwarmSubopLockStatus  uint8 = 5
+	SwarmSubopKVDigest    uint8 = 6
 
 	SwarmResultMagic uint32 = 0x53575231 // "SWR1"
 	SwarmResultSize         = 264        // 256B payload + 8B SipHash-2-4 MAC
@@ -28,6 +39,7 @@ const (
 	SwarmStatusNotFound uint8 = 2
 	SwarmStatusIO       uint8 = 3
 	SwarmStatusInvalid  uint8 = 4
+	SwarmStatusBusy     uint8 = 5
 )
 
 var (

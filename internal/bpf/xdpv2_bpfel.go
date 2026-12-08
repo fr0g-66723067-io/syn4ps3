@@ -68,11 +68,17 @@ type xdpv2V2ModelCtrl struct {
 }
 
 type xdpv2V2PluginCfg struct {
-	_      structs.HostLayout
-	Active uint32
-	Param0 uint32
-	Param1 uint32
-	Hits   uint32
+	_           structs.HostLayout
+	Active      uint32
+	Param0      uint32
+	Param1      uint32
+	Hits        uint32
+	AnomalyHits uint32
+	EwmaScore   uint32
+	LastScore   uint32
+	AdaptThresh uint32
+	AdaptStep   uint32
+	AdaptEvents uint32
 }
 
 type xdpv2V2Scratch struct {

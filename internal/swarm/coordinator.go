@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/client"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
@@ -19,6 +20,15 @@ type NodeEndpoint struct {
 	Name string `json:"name"`
 	Addr string `json:"addr"`
 	ip   string
+}
+
+// ReturnAuthStats tracks end-to-end cryptographic return-path authentication counters.
+type ReturnAuthStats struct {
+	XDPVerified          uint64 `json:"xdp_ack_verified"`
+	XDPRejected          uint64 `json:"xdp_ack_rejected"`
+	ResultVerified       uint64 `json:"result_verified"`
+	ResultAuthRejected   uint64 `json:"result_auth_rejected"`
+	ResultReplayRejected uint64 `json:"result_replay_rejected"`
 }
 
 // NodePingReport summarizes one node's XDP_TX ping reply.
@@ -43,6 +53,8 @@ type NodeActionReport struct {
 	XDPConfidence   uint8   `json:"xdp_confidence"`
 	XDPDispatched   bool    `json:"xdp_dispatched"`
 	XDPRejectedConf bool    `json:"xdp_rejected_low_conf"`
+	XDPConfThresh   uint8   `json:"xdp_conf_threshold"`
+	XDPACKVerified  bool    `json:"xdp_ack_verified"`
 	XDPRTTUS        int64   `json:"xdp_rtt_us"`
 	ActuatorStatus  uint8   `json:"actuator_status"`
 	ActuatorExecUS  uint32  `json:"actuator_exec_us"`
@@ -68,13 +80,72 @@ type LatentRelayReport struct {
 	LatentVec    []int   `json:"latent_vec"`
 }
 
+// NodeLockReport summarizes a distributed quorum lock operation on one node.
+type NodeLockReport struct {
+	Node        string `json:"node"`
+	LockName    string `json:"lock_name"`
+	Op          string `json:"op"`
+	Acquired    bool   `json:"acquired"`
+	Held        bool   `json:"held"`
+	Holder      string `json:"holder"`
+	Token       uint64 `json:"token"`
+	RemainingMS uint32 `json:"remaining_ms"`
+	Status      uint8  `json:"status"`
+	TotalRTTUS  int64  `json:"total_rtt_us"`
+	Error       string `json:"error,omitempty"`
+}
+
+// NodeKVDigestReport summarizes a node's binary KV replication mesh state and convergence digest.
+type NodeKVDigestReport struct {
+	Node           string `json:"node"`
+	LiveKeys       uint32 `json:"live_keys"`
+	ActiveLocks    uint32 `json:"active_locks"`
+	LamportTS      uint64 `json:"lamport_ts"`
+	StateDigestHex string `json:"state_digest_hex"`
+	SyncSent       uint64 `json:"sync_sent"`
+	SyncApplied    uint64 `json:"sync_applied"`
+	AuthRejected   uint64 `json:"auth_rejected"`
+	PeerCount      uint32 `json:"peer_count"`
+	TotalRTTUS     int64  `json:"total_rtt_us"`
+	Error          string `json:"error,omitempty"`
+}
+
+// NodePluginTelemetryReport captures live in-kernel plugin telemetry and active model state.
+type NodePluginTelemetryReport struct {
+	Node          string                       `json:"node"`
+	ActiveSlot    uint8                        `json:"active_slot"`
+	ConfThreshold uint8                        `json:"conf_threshold"`
+	InlineEnforce bool                         `json:"inline_enforce"`
+	UpdateSeq     uint32                       `json:"update_seq"`
+	MicroUpdates  uint32                       `json:"micro_updates"`
+	Slots         []synbpf.PluginSlotTelemetry `json:"slots"`
+	TotalRTTUS    int64                        `json:"total_rtt_us"`
+	Error         string                       `json:"error,omitempty"`
+}
+
+// NodeAdaptReport captures the outcome of a closed-loop adaptation config or coordinated micro-update.
+type NodeAdaptReport struct {
+	Node          string `json:"node"`
+	Mode          string `json:"mode"`
+	ActiveSlot    uint8  `json:"active_slot,omitempty"`
+	ConfThreshold uint8  `json:"conf_threshold,omitempty"`
+	TargetClass   uint8  `json:"target_class,omitempty"`
+	MicroUpdates  uint32 `json:"micro_updates,omitempty"`
+	FencingToken  uint64 `json:"fencing_token,omitempty"`
+	Message       string `json:"message,omitempty"`
+	Status        uint8  `json:"status"`
+	TotalRTTUS    int64  `json:"total_rtt_us"`
+	Error         string `json:"error,omitempty"`
+}
+
 type pendingKey struct {
 	ip      string
 	taskSeq uint32
 }
 
-// Coordinator fans out SipHash-authenticated binary OP_SWARM_INTENT frames across
-// a swarm of XDP nodes in parallel and collects binary SwarmResult frames.
+// Coordinator fans out SipHash-authenticated binary OP_SWARM_INTENT & OP_PLUGIN_EXEC frames
+// across a swarm of XDP nodes in parallel and cryptographically verifies both XDP_TX ACKs
+// and SipHash-signed 264-byte binary SwarmResult datagrams.
 type Coordinator struct {
 	nodes     []NodeEndpoint
 	k0, k1    uint64
@@ -85,9 +156,16 @@ type Coordinator struct {
 
 	taskSeq atomic.Uint32
 
-	pendMu  sync.Mutex
-	pending map[pendingKey]chan wire.SwarmResult
-	done    chan struct{}
+	xdpVerified    atomic.Uint64
+	xdpRejected    atomic.Uint64
+	resVerified    atomic.Uint64
+	resAuthRej     atomic.Uint64
+	resReplayRej   atomic.Uint64
+
+	pendMu    sync.Mutex
+	pending   map[pendingKey]chan wire.SwarmResult
+	delivered map[pendingKey]bool
+	done      chan struct{}
 }
 
 func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, retries int) (*Coordinator, error) {
@@ -125,6 +203,7 @@ func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, 
 		replyConn: rconn,
 		replyPort: rport,
 		pending:   make(map[pendingKey]chan wire.SwarmResult),
+		delivered: make(map[pendingKey]bool),
 		done:      make(chan struct{}),
 	}
 	c.taskSeq.Store(1)
@@ -141,6 +220,20 @@ func (c *Coordinator) Nodes() []NodeEndpoint {
 	return append([]NodeEndpoint(nil), c.nodes...)
 }
 
+func (c *Coordinator) ReplyPort() uint16 {
+	return c.replyPort
+}
+
+func (c *Coordinator) ReturnAuthStats() ReturnAuthStats {
+	return ReturnAuthStats{
+		XDPVerified:          c.xdpVerified.Load(),
+		XDPRejected:          c.xdpRejected.Load(),
+		ResultVerified:       c.resVerified.Load(),
+		ResultAuthRejected:   c.resAuthRej.Load(),
+		ResultReplayRejected: c.resReplayRej.Load(),
+	}
+}
+
 func (c *Coordinator) recvLoop() {
 	buf := make([]byte, 512)
 	for {
@@ -155,20 +248,30 @@ func (c *Coordinator) recvLoop() {
 		}
 		res, err := wire.UnmarshalSwarmResultVerified(buf[:n], c.k0, c.k1)
 		if err != nil {
+			c.resAuthRej.Add(1)
 			continue
 		}
 		key := pendingKey{ip: raddr.IP.String(), taskSeq: res.TaskSeq}
 		c.pendMu.Lock()
+		if c.delivered[key] {
+			c.pendMu.Unlock()
+			c.resReplayRej.Add(1)
+			continue
+		}
 		ch, ok := c.pending[key]
 		if ok {
 			delete(c.pending, key)
+			c.delivered[key] = true
 		}
 		c.pendMu.Unlock()
 		if ok {
+			c.resVerified.Add(1)
 			select {
 			case ch <- res:
 			default:
 			}
+		} else {
+			c.resReplayRej.Add(1)
 		}
 	}
 }
@@ -285,6 +388,14 @@ func (c *Coordinator) dispatchOne(nd NodeEndpoint, taskSeq uint32, modelID, subo
 		return rep
 	}
 
+	if !wire.VerifyV2ReplyMAC32(c.k0, c.k1, ack.Frame) {
+		c.xdpRejected.Add(1)
+		rep.Error = "xdp intent ACK SipHash-2-4 verification failed"
+		return rep
+	}
+	c.xdpVerified.Add(1)
+	rep.XDPACKVerified = true
+
 	item, dispatched, rejConf := ack.Frame.DecodeSwarmIntentAck()
 	rep.XDPDecodedClass = item.PredClass
 	if int(item.PredClass) < len(nn.SwarmActionNames) {
@@ -293,12 +404,13 @@ func (c *Coordinator) dispatchOne(nd NodeEndpoint, taskSeq uint32, modelID, subo
 	rep.XDPConfidence = item.Confidence
 	rep.XDPDispatched = dispatched
 	rep.XDPRejectedConf = rejConf
+	rep.XDPConfThresh = ack.Frame.Body[14]
 	rep.XDPRTTUS = ack.RTT.Microseconds()
 
 	if !dispatched {
 		rep.TotalRTTUS = time.Since(totalStart).Microseconds()
 		if rejConf {
-			rep.Error = fmt.Sprintf("rejected by XDP confidence gate (conf=%d)", item.Confidence)
+			rep.Error = fmt.Sprintf("rejected by XDP confidence gate (conf=%d < threshold=%d)", item.Confidence, rep.XDPConfThresh)
 		}
 		return rep
 	}
@@ -380,26 +492,34 @@ func (c *Coordinator) LatentRelay(srcName, dstName string, srcModelID, dstModelI
 	}, nil
 }
 
-// PluginExecReport summarizes one node's direct XDP_TX reply from a hot-plugged kernel module.
+// PluginExecReport summarizes one node's direct SipHash-verified XDP_TX reply from a hot-plugged kernel module.
 type PluginExecReport struct {
-	Node       string         `json:"node"`
-	Addr       string         `json:"addr"`
-	Slot       uint8          `json:"slot"`
-	Loaded     bool           `json:"loaded"`
-	PluginID   uint8          `json:"plugin_id"`
-	PluginName string         `json:"plugin_name"`
-	RTTUS      int64          `json:"rtt_us"`
-	Fields     map[string]any `json:"fields,omitempty"`
-	Error      string         `json:"error,omitempty"`
+	Node        string         `json:"node"`
+	Addr        string         `json:"addr"`
+	Slot        uint8          `json:"slot"`
+	Loaded      bool           `json:"loaded"`
+	ACKVerified bool           `json:"ack_verified"`
+	PluginID    uint8          `json:"plugin_id"`
+	PluginName  string         `json:"plugin_name"`
+	RTTUS       int64          `json:"rtt_us"`
+	Fields      map[string]any `json:"fields,omitempty"`
+	Error       string         `json:"error,omitempty"`
 }
 
 // LoadPlugin dynamically hot-plugs a named eBPF XDP module into slot (0..7) across selected nodes
 // via SipHash-authenticated OP_SWARM_INTENT without restarting the data plane.
 func (c *Coordinator) LoadPlugin(targets []string, slot uint8, moduleName string, param0, param1 uint32) ([]NodeActionReport, error) {
+	return c.LoadPluginWithAdapt(targets, slot, moduleName, param0, param1, 0, 0)
+}
+
+// LoadPluginWithAdapt hot-plugs a module with autonomous kernel-space threshold adaptation parameters.
+func (c *Coordinator) LoadPluginWithAdapt(targets []string, slot uint8, moduleName string, param0, param1, adaptThresh, adaptStep uint32) ([]NodeActionReport, error) {
 	key := fmt.Sprintf("%d:%s", slot&(wire.V2MaxPlugins-1), moduleName)
-	var val [8]byte
+	var val [16]byte
 	binary.BigEndian.PutUint32(val[0:4], param0)
 	binary.BigEndian.PutUint32(val[4:8], param1)
+	binary.BigEndian.PutUint32(val[8:12], adaptThresh)
+	binary.BigEndian.PutUint32(val[12:16], adaptStep)
 	operand, err := wire.EncodeBinaryOperand([]byte(key), val[:])
 	if err != nil {
 		return nil, err
@@ -418,7 +538,7 @@ func (c *Coordinator) UnloadPlugin(targets []string, slot uint8) ([]NodeActionRe
 }
 
 // ExecPlugin dispatches a SipHash-authenticated OP_PLUGIN_EXEC frame directly into the
-// hot-plugged kernel eBPF module in slot (0..7) and decodes its immediate XDP_TX reply.
+// hot-plugged kernel eBPF module in slot (0..7) and cryptographically verifies its XDP_TX reply.
 func (c *Coordinator) ExecPlugin(targets []string, slot uint8, payload []byte) ([]PluginExecReport, error) {
 	nodes, err := c.selectNodes(targets)
 	if err != nil {
@@ -444,31 +564,41 @@ func (c *Coordinator) ExecPlugin(targets []string, slot uint8, payload []byte) (
 				reports[idx] = PluginExecReport{Node: nd.Name, Addr: nd.Addr, Slot: slot, Error: err.Error()}
 				return
 			}
+			if !wire.VerifyV2ReplyMAC32(c.k0, c.k1, rep.Frame) {
+				c.xdpRejected.Add(1)
+				reports[idx] = PluginExecReport{Node: nd.Name, Addr: nd.Addr, Slot: slot, Error: "plugin XDP_TX reply SipHash-2-4 verification failed"}
+				return
+			}
+			c.xdpVerified.Add(1)
+
 			b := rep.Frame.Body
 			if b[0] == wire.V2PluginNotLoaded {
 				reports[idx] = PluginExecReport{
-					Node:   nd.Name,
-					Addr:   nd.Addr,
-					Slot:   b[1],
-					Loaded: false,
-					RTTUS:  rep.RTT.Microseconds(),
+					Node:        nd.Name,
+					Addr:        nd.Addr,
+					Slot:        b[1],
+					Loaded:      false,
+					ACKVerified: true,
+					RTTUS:       rep.RTT.Microseconds(),
 				}
 				return
 			}
 			pr := PluginExecReport{
-				Node:     nd.Name,
-				Addr:     nd.Addr,
-				Slot:     b[1],
-				Loaded:   true,
-				PluginID: b[0],
-				RTTUS:    rep.RTT.Microseconds(),
-				Fields:   make(map[string]any),
+				Node:        nd.Name,
+				Addr:        nd.Addr,
+				Slot:        b[1],
+				Loaded:      true,
+				ACKVerified: true,
+				PluginID:    b[0],
+				RTTUS:       rep.RTT.Microseconds(),
+				Fields:      make(map[string]any),
 			}
 			switch b[0] {
 			case 1:
 				pr.PluginName = "mod_entropy_probe"
 				pr.Fields["entropy_score"] = b[2]
-				pr.Fields["high_entropy"] = b[3] == 1
+				pr.Fields["high_entropy"] = (b[3] & 1) == 1
+				pr.Fields["adapt_triggered"] = (b[3] & 0x80) != 0
 				pr.Fields["len"] = binary.BigEndian.Uint32(b[4:8])
 				pr.Fields["printable"] = binary.BigEndian.Uint32(b[8:12])
 				pr.Fields["highbit"] = binary.BigEndian.Uint32(b[12:16])
@@ -487,6 +617,7 @@ func (c *Coordinator) ExecPlugin(targets []string, slot uint8, payload []byte) (
 			case 3:
 				pr.PluginName = "mod_pattern_guard"
 				pr.Fields["matched"] = b[2] == 1
+				pr.Fields["adapt_triggered"] = (b[3] & 0x80) != 0
 				pr.Fields["matches"] = binary.BigEndian.Uint32(b[4:8])
 				pr.Fields["first_offset"] = binary.BigEndian.Uint32(b[8:12])
 				pr.Fields["signature_hex"] = fmt.Sprintf("%08x", binary.BigEndian.Uint32(b[12:16]))
@@ -504,6 +635,192 @@ func (c *Coordinator) ExecPlugin(targets []string, slot uint8, payload []byte) (
 	}
 	wg.Wait()
 	return reports, nil
+}
+
+// KVDigest reads live peer-replicated binary KV mesh stats and 64-bit convergence digests.
+func (c *Coordinator) KVDigest(targets []string) ([]NodeKVDigestReport, error) {
+	rawReps, err := c.DispatchLatent(targets, 0, wire.SwarmSubopKVDigest, nn.EncodeLatentIntent(nn.SwarmActKVState, 0, 0), nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NodeKVDigestReport, len(rawReps))
+	for i, r := range rawReps {
+		d := NodeKVDigestReport{
+			Node:       r.Node,
+			TotalRTTUS: r.TotalRTTUS,
+			Error:      r.Error,
+		}
+		if r.Error == "" && r.DataHex != "" {
+			if raw, derr := hex.DecodeString(r.DataHex); derr == nil && len(raw) >= 52 {
+				d.LiveKeys = binary.BigEndian.Uint32(raw[0:4])
+				d.ActiveLocks = binary.BigEndian.Uint32(raw[4:8])
+				d.LamportTS = binary.BigEndian.Uint64(raw[8:16])
+				d.StateDigestHex = fmt.Sprintf("%016x", binary.BigEndian.Uint64(raw[16:24]))
+				d.SyncSent = binary.BigEndian.Uint64(raw[24:32])
+				d.SyncApplied = binary.BigEndian.Uint64(raw[32:40])
+				d.AuthRejected = binary.BigEndian.Uint64(raw[40:48])
+				d.PeerCount = binary.BigEndian.Uint32(raw[48:52])
+			}
+		}
+		out[i] = d
+	}
+	return out, nil
+}
+
+// LockOp executes a distributed quorum lock acquire, release, or status inspection via XDP.
+func (c *Coordinator) LockOp(targets []string, op, lockName string, ttlMS uint32, token uint64) ([]NodeLockReport, error) {
+	var subop uint8
+	var val []byte
+	switch op {
+	case "acquire":
+		subop = wire.SwarmSubopLockAcquire
+		var b [4]byte
+		binary.BigEndian.PutUint32(b[:], ttlMS)
+		val = b[:]
+	case "release":
+		subop = wire.SwarmSubopLockRelease
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], token)
+		val = b[:]
+	case "status":
+		subop = wire.SwarmSubopLockStatus
+	default:
+		return nil, fmt.Errorf("unsupported lock op %q (use acquire, release, status)", op)
+	}
+
+	operand, err := wire.EncodeBinaryOperand([]byte(lockName), val)
+	if err != nil {
+		return nil, err
+	}
+	rawReps, err := c.DispatchLatent(targets, 0, subop, nn.EncodeLatentIntent(nn.SwarmActKVState, 0, 0), operand)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NodeLockReport, len(rawReps))
+	for i, r := range rawReps {
+		lr := NodeLockReport{
+			Node:       r.Node,
+			LockName:   lockName,
+			Op:         op,
+			Status:     r.ActuatorStatus,
+			TotalRTTUS: r.TotalRTTUS,
+			Error:      r.Error,
+		}
+		if r.Error == "" && r.DataHex != "" {
+			if raw, derr := hex.DecodeString(r.DataHex); derr == nil {
+				dec := decodeLockDecision(lockName, raw)
+				lr.Acquired = dec.Acquired
+				lr.Held = dec.Held
+				lr.Holder = dec.Holder
+				lr.Token = dec.Token
+				lr.RemainingMS = dec.RemainingMS
+			}
+		}
+		out[i] = lr
+	}
+	return out, nil
+}
+
+// PluginTelemetry reads live in-kernel plugin telemetry and active model state across target nodes.
+func (c *Coordinator) PluginTelemetry(targets []string) ([]NodePluginTelemetryReport, error) {
+	rawReps, err := c.DispatchLatent(targets, 0, wire.SwarmSubopPluginTelemetry, nn.EncodeLatentIntent(nn.SwarmActNetPolicy, 0, 0), nil)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NodePluginTelemetryReport, len(rawReps))
+	for i, r := range rawReps {
+		tr := NodePluginTelemetryReport{
+			Node:       r.Node,
+			TotalRTTUS: r.TotalRTTUS,
+			Error:      r.Error,
+		}
+		if r.Error == "" && r.DataHex != "" {
+			if raw, derr := hex.DecodeString(r.DataHex); derr == nil && len(raw) >= 12 {
+				tr.ActiveSlot = raw[0]
+				tr.ConfThreshold = raw[1]
+				tr.InlineEnforce = raw[2] != 0
+				tr.UpdateSeq = binary.BigEndian.Uint32(raw[4:8])
+				tr.MicroUpdates = binary.BigEndian.Uint32(raw[8:12])
+				for s := 0; s < wire.V2MaxPlugins; s++ {
+					off := 12 + s*20
+					if off+20 > len(raw) {
+						break
+					}
+					if raw[off+1] == 0 && binary.BigEndian.Uint32(raw[off+4:off+8]) == 0 {
+						continue
+					}
+					tr.Slots = append(tr.Slots, synbpf.PluginSlotTelemetry{
+						Slot:        raw[off+0],
+						Active:      raw[off+1] != 0,
+						EWMAScore:   uint32(raw[off+2]),
+						LastScore:   uint32(raw[off+3]),
+						Hits:        binary.BigEndian.Uint32(raw[off+4 : off+8]),
+						AnomalyHits: binary.BigEndian.Uint32(raw[off+8 : off+12]),
+						AdaptThresh: binary.BigEndian.Uint32(raw[off+12 : off+16]),
+						AdaptEvents: binary.BigEndian.Uint32(raw[off+16 : off+20]),
+					})
+				}
+			}
+		}
+		out[i] = tr
+	}
+	return out, nil
+}
+
+// AdaptControl configures autonomous kernel-space plugin adaptation ("config") or triggers
+// a lock-coordinated atomic double-buffered online micro-update ("apply").
+func (c *Coordinator) AdaptControl(targets []string, mode string, slot uint8, adaptThresh, adaptStep uint32, targetClass uint8, biasDelta int32, confStep uint8) ([]NodeAdaptReport, error) {
+	if mode == "" {
+		mode = "apply"
+	}
+	var val []byte
+	switch mode {
+	case "config":
+		var b [12]byte
+		binary.BigEndian.PutUint32(b[0:4], uint32(slot&(wire.V2MaxPlugins-1)))
+		binary.BigEndian.PutUint32(b[4:8], adaptThresh)
+		binary.BigEndian.PutUint32(b[8:12], adaptStep)
+		val = b[:]
+	case "apply":
+		var b [6]byte
+		b[0] = targetClass & (wire.V2OutDim - 1)
+		b[1] = confStep
+		binary.BigEndian.PutUint32(b[2:6], uint32(biasDelta))
+		val = b[:]
+	default:
+		return nil, fmt.Errorf("unsupported adapt mode %q (use config or apply)", mode)
+	}
+
+	operand, err := wire.EncodeBinaryOperand([]byte(mode), val)
+	if err != nil {
+		return nil, err
+	}
+	rawReps, err := c.DispatchLatent(targets, 0, wire.SwarmSubopAdaptTrigger, nn.EncodeLatentIntent(nn.SwarmActNetPolicy, 0, 0), operand)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NodeAdaptReport, len(rawReps))
+	for i, r := range rawReps {
+		ar := NodeAdaptReport{
+			Node:       r.Node,
+			Mode:       mode,
+			Status:     r.ActuatorStatus,
+			TotalRTTUS: r.TotalRTTUS,
+			Message:    r.DataUTF8,
+			Error:      r.Error,
+		}
+		if mode == "apply" && r.Error == "" && r.ActuatorStatus == wire.SwarmStatusOK && r.DataHex != "" {
+			if raw, derr := hex.DecodeString(r.DataHex); derr == nil && len(raw) >= 16 {
+				ar.ActiveSlot = raw[0]
+				ar.ConfThreshold = raw[1]
+				ar.TargetClass = raw[2]
+				ar.MicroUpdates = binary.BigEndian.Uint32(raw[4:8])
+				ar.FencingToken = binary.BigEndian.Uint64(raw[8:16])
+			}
+		}
+		out[i] = ar
+	}
+	return out, nil
 }
 
 // PushPolicyAll broadcasts a SipHash-authenticated OP_POLICY_SET frame across selected nodes.

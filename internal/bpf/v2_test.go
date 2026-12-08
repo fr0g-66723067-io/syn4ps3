@@ -268,12 +268,15 @@ func TestXDPV2TailCallSuite(t *testing.T) {
 		t.Fatalf("valid OP_SWARM_INTENT: got ret=%d want XDP_TX", ret)
 	}
 	resp, _ = wire.UnmarshalV2(out[42:])
+	if !wire.VerifyV2ReplyMAC32(k0, k1, resp) {
+		t.Fatalf("OP_SWARM_INTENT ACK failed SipHash-2-4 reply verification")
+	}
 	_, dispatched, _ := resp.DecodeSwarmIntentAck()
 	if !dispatched {
 		t.Fatalf("expected OP_SWARM_INTENT dispatched=true")
 	}
 
-	// 8. OP_PLUGIN_EXEC on empty slot -> graceful V2_PLUGIN_NOT_LOADED (0xFE)
+	// 8. OP_PLUGIN_EXEC on empty slot -> graceful V2_PLUGIN_NOT_LOADED (0xFE) with signed reply MAC
 	ret, out = runPkt(wire.NewV2PluginExec(15, 0, k0, k1, 5, 0, []byte("probe")))
 	if ret != xdpTx {
 		t.Fatalf("unloaded OP_PLUGIN_EXEC: got ret=%d want XDP_TX", ret)
@@ -281,6 +284,9 @@ func TestXDPV2TailCallSuite(t *testing.T) {
 	resp, _ = wire.UnmarshalV2(out[42:])
 	if resp.Body[0] != wire.V2PluginNotLoaded {
 		t.Fatalf("expected V2PluginNotLoaded (0xfe), got 0x%02x", resp.Body[0])
+	}
+	if !wire.VerifyV2ReplyMAC32(k0, k1, resp) {
+		t.Fatalf("OP_PLUGIN_EXEC fallback reply failed SipHash-2-4 reply verification")
 	}
 
 	// 9. VerifyV2All + VerifyPluginsAll kernel verifier proofs (8 v2+plugin programs)

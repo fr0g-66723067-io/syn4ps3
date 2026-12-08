@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
@@ -19,19 +20,31 @@ import (
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
-// Worker executes XDP-decoded binary swarm intents inside a strict filesystem sandbox
-// and returns compact 256-byte binary SwarmResult frames directly over UDP.
+// Worker executes XDP-decoded binary swarm intents inside a strict filesystem sandbox,
+// participates in the SipHash-authenticated binary KV/lock replication mesh ("SYNK"),
+// runs optional plugin-driven autonomous model micro-updates, and returns SipHash-signed
+// 264-byte binary SwarmResult frames directly over UDP.
 type Worker struct {
-	nodeID  string
-	rootDir string
-	runner  *synbpf.V2Runner
-	k0, k1  uint64
+	nodeID    string
+	rootDir   string
+	runner    *synbpf.V2Runner
+	k0, k1    uint64
+	mesh      *KVMesh
+	autoAdapt bool
 
-	mu sync.RWMutex
-	kv map[string][]byte
+	adaptMu          sync.Mutex
+	lastAnomalyTotal uint64
+	microUpdates     atomic.Uint32
 }
 
+// NewWorker constructs a local-only Worker (single-node KV/lock mesh, no peer sync socket).
 func NewWorker(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 uint64) (*Worker, error) {
+	return NewWorkerWithMesh(nodeID, rootDir, runner, k0, k1, "", nil, false)
+}
+
+// NewWorkerWithMesh constructs a Worker wired into a peer-to-peer binary SYNK replication &
+// distributed locking mesh with optional background plugin-to-model autonomous adaptation.
+func NewWorkerWithMesh(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 uint64, syncListen string, peers []PeerSyncEndpoint, autoAdapt bool) (*Worker, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve sandbox root: %w", err)
@@ -39,18 +52,41 @@ func NewWorker(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 uint64) (
 	if err := os.MkdirAll(absRoot, 0o755); err != nil {
 		return nil, fmt.Errorf("create sandbox root %s: %w", absRoot, err)
 	}
+	mesh, err := NewKVMesh(nodeID, syncListen, peers, k0, k1)
+	if err != nil {
+		return nil, fmt.Errorf("init binary KV/lock mesh: %w", err)
+	}
 	return &Worker{
-		nodeID:  nodeID,
-		rootDir: filepath.Clean(absRoot),
-		runner:  runner,
-		k0:      k0,
-		k1:      k1,
-		kv:      make(map[string][]byte),
+		nodeID:    nodeID,
+		rootDir:   filepath.Clean(absRoot),
+		runner:    runner,
+		k0:        k0,
+		k1:        k1,
+		mesh:      mesh,
+		autoAdapt: autoAdapt,
 	}, nil
 }
 
-// Run consumes v2_swarm_rb dispatch events until ctx is cancelled.
+// Mesh exposes the worker's binary KV/lock replication mesh for diagnostics or tests.
+func (w *Worker) Mesh() *KVMesh {
+	return w.mesh
+}
+
+// Close shuts down the worker's peer replication mesh.
+func (w *Worker) Close() error {
+	if w.mesh != nil {
+		return w.mesh.Close()
+	}
+	return nil
+}
+
+// Run consumes v2_swarm_rb dispatch events (and optionally drives background plugin-to-model
+// autonomous micro-updates) until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) error {
+	defer w.Close()
+	if w.autoAdapt && w.runner != nil {
+		go w.runAutoAdaptLoop(ctx)
+	}
 	return w.runner.WatchSwarmEvents(ctx, func(ev synbpf.SwarmEvent) bool {
 		start := time.Now()
 		res := w.Execute(ev)
@@ -60,6 +96,78 @@ func (w *Worker) Run(ctx context.Context) error {
 		}
 		return true
 	})
+}
+
+func (w *Worker) runAutoAdaptLoop(ctx context.Context) {
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			slots, _, err := w.runner.PluginTelemetry(0)
+			if err != nil {
+				continue
+			}
+			var totalAnom uint64
+			for _, s := range slots {
+				totalAnom += uint64(s.AnomalyHits)
+			}
+			w.adaptMu.Lock()
+			needsAdapt := totalAnom > w.lastAnomalyTotal
+			if needsAdapt {
+				w.lastAnomalyTotal = totalAnom
+			}
+			w.adaptMu.Unlock()
+			if needsAdapt {
+				_, _, _, _ = w.applyCoordinatedMicroUpdate(ctx, nn.SwarmActNetPolicy, 8, 8)
+			}
+		}
+	}
+}
+
+// applyCoordinatedMicroUpdate coordinates via distributed quorum lock "adapt-model-0",
+// applies an atomic double-buffered online micro-update to model_id=0, replicates the
+// adaptation record into the binary KV mesh, and releases the lock.
+func (w *Worker) applyCoordinatedMicroUpdate(ctx context.Context, targetClass uint8, biasDelta int32, confStep uint8) (nextSlot uint32, newConf uint8, fencingToken uint64, err error) {
+	if w.runner == nil {
+		return 0, 0, 0, fmt.Errorf("no live V2Runner attached")
+	}
+	dec := w.mesh.AcquireLock(ctx, "adapt-model-0", 2*time.Second)
+	if !dec.Acquired {
+		return 0, 0, dec.Token, fmt.Errorf("distributed lock adapt-model-0 busy (holder=%s token=%d)", dec.Holder, dec.Token)
+	}
+	defer w.mesh.ReleaseLock("adapt-model-0", dec.Token)
+
+	_, st, err := w.runner.PluginTelemetry(0)
+	if err != nil {
+		return 0, 0, dec.Token, err
+	}
+	targetConf := int(st.ConfThreshold) + int(confStep)
+	if targetConf > 220 {
+		targetConf = 220
+	}
+	if targetConf < 1 {
+		targetConf = int(st.ConfThreshold)
+	}
+
+	var w3Delta [nn.V2H2Dim]int8
+	if biasDelta > 0 {
+		w3Delta[0] = 1
+	} else if biasDelta < 0 {
+		w3Delta[0] = -1
+	}
+	nextSlot, newConf, err = w.runner.ApplyMicroUpdate(0, targetClass&(wire.V2OutDim-1), w3Delta, biasDelta, uint8(targetConf))
+	if err != nil {
+		return 0, 0, dec.Token, err
+	}
+	cnt := w.microUpdates.Add(1)
+
+	// Replicate compact adaptation audit state across the binary KV mesh
+	audit := fmt.Sprintf("slot=%d,conf=%d,updates=%d,token=%d", nextSlot, newConf, cnt, dec.Token)
+	w.mesh.Put("adapt:last:"+w.nodeID, []byte(audit))
+	return nextSlot, newConf, dec.Token, nil
 }
 
 func (w *Worker) sendResult(dstIP net.IP, replyPort uint16, res wire.SwarmResult) {
@@ -212,7 +320,8 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			res.Status = wire.SwarmStatusIO
 			return res
 		}
-		if ev.Subop == wire.SwarmSubopPluginLoad {
+		switch ev.Subop {
+		case wire.SwarmSubopPluginLoad:
 			key, val, err := wire.DecodeBinaryOperand(ev.Operand)
 			if err != nil || len(key) == 0 {
 				res.Status = wire.SwarmStatusInvalid
@@ -229,24 +338,30 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 				res.Status = wire.SwarmStatusInvalid
 				return res
 			}
-			var p0, p1 uint32
+			var p0, p1, adaptThresh, adaptStep uint32
 			if len(val) >= 4 {
 				p0 = binary.BigEndian.Uint32(val[0:4])
 			}
 			if len(val) >= 8 {
 				p1 = binary.BigEndian.Uint32(val[4:8])
 			}
-			if err := w.runner.LoadPlugin(uint32(slotN), parts[1], p0, p1); err != nil {
+			if len(val) >= 12 {
+				adaptThresh = binary.BigEndian.Uint32(val[8:12])
+			}
+			if len(val) >= 16 {
+				adaptStep = binary.BigEndian.Uint32(val[12:16])
+			}
+			if err := w.runner.LoadPluginWithAdapt(uint32(slotN), parts[1], p0, p1, adaptThresh, adaptStep); err != nil {
 				res.Status = wire.SwarmStatusIO
 				copyData(&res, []byte(err.Error()))
 				return res
 			}
-			ack := fmt.Sprintf("loaded:%d:%s", slotN, parts[1])
+			ack := fmt.Sprintf("loaded:%d:%s:adapt=%d/%d", slotN, parts[1], adaptThresh, adaptStep)
 			copyData(&res, []byte(ack))
 			res.StateVec = hashToLatent([]byte(ack))
 			return res
-		}
-		if ev.Subop == wire.SwarmSubopPluginUnload {
+
+		case wire.SwarmSubopPluginUnload:
 			key, _, err := wire.DecodeBinaryOperand(ev.Operand)
 			if err != nil || len(key) == 0 {
 				res.Status = wire.SwarmStatusInvalid
@@ -266,6 +381,99 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			copyData(&res, []byte(ack))
 			res.StateVec = hashToLatent([]byte(ack))
 			return res
+
+		case wire.SwarmSubopPluginTelemetry:
+			slots, st, err := w.runner.PluginTelemetry(0)
+			if err != nil {
+				res.Status = wire.SwarmStatusIO
+				copyData(&res, []byte(err.Error()))
+				return res
+			}
+			// Pack header (12B) + up to 8 x 20B = 172B (fits in 176B SwarmResult.Data!)
+			// Header: [active_slot(1), conf_threshold(1), inline_en(1), active_count(1), update_seq(4), micro_updates(4)]
+			// Per slot (20B): [slot(1), active(1), ewma(1), last(1), hits(4), anomaly_hits(4), adapt_thresh(4), adapt_events(4)]
+			var buf [12 + wire.V2MaxPlugins*20]byte
+			var activeCnt uint8
+			for _, s := range slots {
+				if s.Active {
+					activeCnt++
+				}
+			}
+			buf[0] = uint8(st.ActiveSlot)
+			buf[1] = st.ConfThreshold
+			if st.InlineEnforce {
+				buf[2] = 1
+			}
+			buf[3] = activeCnt
+			binary.BigEndian.PutUint32(buf[4:8], st.UpdateSeq)
+			binary.BigEndian.PutUint32(buf[8:12], w.microUpdates.Load())
+			for i, s := range slots {
+				off := 12 + i*20
+				buf[off+0] = s.Slot
+				if s.Active {
+					buf[off+1] = 1
+				}
+				buf[off+2] = uint8(s.EWMAScore)
+				buf[off+3] = uint8(s.LastScore)
+				binary.BigEndian.PutUint32(buf[off+4:off+8], s.Hits)
+				binary.BigEndian.PutUint32(buf[off+8:off+12], s.AnomalyHits)
+				binary.BigEndian.PutUint32(buf[off+12:off+16], s.AdaptThresh)
+				binary.BigEndian.PutUint32(buf[off+16:off+20], s.AdaptEvents)
+			}
+			copyData(&res, buf[:])
+			res.StateVec = hashToLatent(buf[:])
+			return res
+
+		case wire.SwarmSubopAdaptTrigger:
+			key, val, err := wire.DecodeBinaryOperand(ev.Operand)
+			if err != nil {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			mode := string(key)
+			if mode == "config" {
+				if len(val) < 12 {
+					res.Status = wire.SwarmStatusInvalid
+					return res
+				}
+				slot := binary.BigEndian.Uint32(val[0:4])
+				thresh := binary.BigEndian.Uint32(val[4:8])
+				step := binary.BigEndian.Uint32(val[8:12])
+				if err := w.runner.ConfigurePluginAdapt(slot, thresh, step); err != nil {
+					res.Status = wire.SwarmStatusIO
+					copyData(&res, []byte(err.Error()))
+					return res
+				}
+				ack := fmt.Sprintf("adapt_cfg:slot=%d:thresh=%d:step=%d", slot, thresh, step)
+				copyData(&res, []byte(ack))
+				res.StateVec = hashToLatent([]byte(ack))
+				return res
+			}
+			// mode == "apply": closed-loop lock-coordinated micro-update
+			targetClass := uint8(nn.SwarmActNetPolicy)
+			biasDelta := int32(8)
+			confStep := uint8(12)
+			if len(val) >= 6 {
+				targetClass = val[0]
+				confStep = val[1]
+				biasDelta = int32(binary.BigEndian.Uint32(val[2:6]))
+			}
+			nextSlot, newConf, token, err := w.applyCoordinatedMicroUpdate(context.Background(), targetClass, biasDelta, confStep)
+			if err != nil {
+				res.Status = wire.SwarmStatusBusy
+				copyData(&res, []byte(err.Error()))
+				return res
+			}
+			// Binary reply: [next_slot(1), new_conf(1), target_class(1), 0, micro_updates(4), fencing_token(8)]
+			var out [16]byte
+			out[0] = uint8(nextSlot)
+			out[1] = newConf
+			out[2] = targetClass
+			binary.BigEndian.PutUint32(out[4:8], w.microUpdates.Load())
+			binary.BigEndian.PutUint64(out[8:16], token)
+			copyData(&res, out[:])
+			res.StateVec = bytesToLatent(out[:], int64(newConf), int64(nextSlot))
+			return res
 		}
 
 		if st, err := w.runner.Stats(); err == nil {
@@ -283,22 +491,100 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 
 	case nn.SwarmActKVState:
 		key, val, err := wire.DecodeBinaryOperand(ev.Operand)
-		if err != nil || len(key) == 0 {
+		if err != nil {
 			res.Status = wire.SwarmStatusInvalid
 			return res
 		}
 		kStr := string(key)
-		if ev.Subop == 1 { // PUT
-			w.mu.Lock()
-			w.kv[kStr] = append([]byte(nil), val...)
-			w.mu.Unlock()
+
+		switch ev.Subop {
+		case wire.SwarmSubopKVPut:
+			if len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			ts := w.mesh.Put(kStr, val)
 			sum := sha256.Sum256(val)
-			copyData(&res, sum[:])
-			res.StateVec = bytesToLatent(sum[:], int64(len(val)), 7)
-		} else { // GET
-			w.mu.RLock()
-			v, ok := w.kv[kStr]
-			w.mu.RUnlock()
+			var ack [40]byte
+			binary.BigEndian.PutUint64(ack[0:8], ts)
+			copy(ack[8:40], sum[:])
+			copyData(&res, ack[:])
+			res.StateVec = bytesToLatent(sum[:], int64(len(val)), int64(ts))
+
+		case wire.SwarmSubopKVDel:
+			if len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			ts := w.mesh.Delete(kStr)
+			var ack [8]byte
+			binary.BigEndian.PutUint64(ack[0:8], ts)
+			copyData(&res, ack[:])
+			res.StateVec = hashToLatent(ack[:])
+
+		case wire.SwarmSubopLockAcquire:
+			if len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			ttlMS := uint32(5000)
+			if len(val) >= 4 {
+				if v := binary.BigEndian.Uint32(val[0:4]); v > 0 {
+					ttlMS = v
+				}
+			}
+			dec := w.mesh.AcquireLock(context.Background(), kStr, time.Duration(ttlMS)*time.Millisecond)
+			if !dec.Acquired {
+				res.Status = wire.SwarmStatusBusy
+			}
+			copyData(&res, encodeLockDecision(dec))
+			res.StateVec = bytesToLatent([]byte(dec.Holder), int64(dec.Token), int64(dec.RemainingMS))
+
+		case wire.SwarmSubopLockRelease:
+			if len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			var tok uint64
+			if len(val) >= 8 {
+				tok = binary.BigEndian.Uint64(val[0:8])
+			}
+			ok, dec := w.mesh.ReleaseLock(kStr, tok)
+			if !ok {
+				res.Status = wire.SwarmStatusBusy
+			}
+			copyData(&res, encodeLockDecision(dec))
+			res.StateVec = hashToLatent([]byte(kStr))
+
+		case wire.SwarmSubopLockStatus:
+			if len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			dec := w.mesh.LockStatus(kStr)
+			copyData(&res, encodeLockDecision(dec))
+			res.StateVec = hashToLatent([]byte(dec.Holder))
+
+		case wire.SwarmSubopKVDigest:
+			st := w.mesh.Stats()
+			var buf [52]byte
+			binary.BigEndian.PutUint32(buf[0:4], st.LiveKeys)
+			binary.BigEndian.PutUint32(buf[4:8], st.ActiveLocks)
+			binary.BigEndian.PutUint64(buf[8:16], st.LamportTS)
+			binary.BigEndian.PutUint64(buf[16:24], st.StateDigest)
+			binary.BigEndian.PutUint64(buf[24:32], st.SyncSent)
+			binary.BigEndian.PutUint64(buf[32:40], st.SyncApplied)
+			binary.BigEndian.PutUint64(buf[40:48], st.AuthRejected)
+			binary.BigEndian.PutUint32(buf[48:52], st.PeerCount)
+			copyData(&res, buf[:])
+			res.StateVec = hashToLatent(buf[:])
+
+		default: // SwarmSubopKVGet (0)
+			if len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			v, _, _, ok := w.mesh.Get(kStr)
 			if !ok {
 				res.Status = wire.SwarmStatusNotFound
 				return res
@@ -313,6 +599,44 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 	}
 
 	return res
+}
+
+func encodeLockDecision(d LockDecision) []byte {
+	// [flags(1: bit0=acquired, bit1=held), holderLen(1), remMS(4), token(8), holder...]
+	h := []byte(d.Holder)
+	if len(h) > 64 {
+		h = h[:64]
+	}
+	out := make([]byte, 14+len(h))
+	var flags byte
+	if d.Acquired {
+		flags |= 1
+	}
+	if d.Held {
+		flags |= 2
+	}
+	out[0] = flags
+	out[1] = byte(len(h))
+	binary.BigEndian.PutUint32(out[2:6], d.RemainingMS)
+	binary.BigEndian.PutUint64(out[6:14], d.Token)
+	copy(out[14:], h)
+	return out
+}
+
+func decodeLockDecision(lockName string, raw []byte) LockDecision {
+	d := LockDecision{LockName: lockName}
+	if len(raw) < 14 {
+		return d
+	}
+	d.Acquired = (raw[0] & 1) != 0
+	d.Held = (raw[0] & 2) != 0
+	hLen := int(raw[1])
+	d.RemainingMS = binary.BigEndian.Uint32(raw[2:6])
+	d.Token = binary.BigEndian.Uint64(raw[6:14])
+	if 14+hLen <= len(raw) {
+		d.Holder = string(raw[14 : 14+hLen])
+	}
+	return d
 }
 
 func (w *Worker) resolveSandboxed(relPath string) (string, error) {
@@ -358,7 +682,11 @@ func bytesToLatent(hash []byte, metricA, metricB int64) [wire.V2InDim]int8 {
 	out[0] = clamp(metricA - 60)
 	out[1] = clamp(metricB - 60)
 	for i := 2; i < wire.V2InDim; i++ {
-		out[i] = clamp(int64(hash[i%len(hash)]) - 128)
+		if len(hash) == 0 {
+			out[i] = 0
+		} else {
+			out[i] = clamp(int64(hash[i%len(hash)]) - 128)
+		}
 	}
 	return out
 }

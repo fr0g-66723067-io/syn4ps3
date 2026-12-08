@@ -31,25 +31,7 @@ enum v2_stat_idx {
     V2_STAT_MAX           = 18,
 };
 
-struct v2_plugin_cfg {
-    __u32 active;
-    __u32 param0;
-    __u32 param1;
-    __u32 hits;
-};
-
-/* Per-model control state with 128-bit SipHash-2-4 key and inline defense policy. */
-struct v2_model_ctrl {
-    __u32 active_slot;
-    __u32 policy_mask;
-    __u32 update_seq;
-    __u8  inline_enforce;
-    __u8  eval_stride;
-    __u8  conf_threshold;
-    __u8  inline_model_id;
-    __u64 auth_k0;
-    __u64 auth_k1;
-};
+/* struct v2_plugin_cfg and struct v2_model_ctrl are shared via v2_core.h */
 
 /* Per-flow temporal state + cached autonomous ML verdict. */
 struct v2_flow_state {
@@ -274,6 +256,29 @@ static __always_inline __u32 read_be32(const __u8 *src) {
 
 static __always_inline __u64 read_be64(const __u8 *src) {
     return ((__u64)read_be32(src) << 32) | (__u64)read_be32(src + 4);
+}
+
+/* Sign an XDP_TX reply's (seq, opcode, model_id, batch_len, 0, body[0..23]) into body[24..31]. */
+static __always_inline void v2_sign_reply_32(const struct v2_model_ctrl *ctrl,
+                                             struct v2_msg *msg) {
+    if (!ctrl || (ctrl->auth_k0 == 0 && ctrl->auth_k1 == 0))
+        return;
+    __u8 buf[32];
+    __u32 seq_host = bpf_ntohl(msg->seq);
+    buf[0] = (__u8)(seq_host >> 24);
+    buf[1] = (__u8)(seq_host >> 16);
+    buf[2] = (__u8)(seq_host >> 8);
+    buf[3] = (__u8)(seq_host);
+    buf[4] = msg->opcode;
+    buf[5] = msg->model_id;
+    buf[6] = msg->batch_len;
+    buf[7] = 0;
+#pragma unroll
+    for (int i = 0; i < 24; i++) {
+        buf[8 + i] = msg->body[i];
+    }
+    __u64 mac = v2_siphash24_32(ctrl->auth_k0, ctrl->auth_k1, buf);
+    write_be64(&msg->body[24], mac);
 }
 
 /* bpf_loop callback hashing 31 x 8-byte blocks (body[8..255] = 248 bytes) for full-frame SipHash-2-4. */
@@ -931,6 +936,11 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         msg->opcode  = V2_OP_PLUGIN_EXEC | V2_OP_RESP_BIT;
         msg->body[0] = V2_PLUGIN_NOT_LOADED;
         msg->body[1] = (__u8)slot;
+#pragma unroll
+        for (int i = 2; i < 24; i++) {
+            msg->body[i] = 0;
+        }
+        v2_sign_reply_32(ctrl, msg);
         v2_swap_and_csum(ctx, eth, ip, udp, msg);
         v2_inc_stat(V2_STAT_TX_OK);
         return XDP_TX;
@@ -1237,8 +1247,13 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         msg->body[11] = sc->model_id;
         msg->body[12] = dispatched;
         msg->body[13] = (dispatched == 0 && conf < ctrl->conf_threshold) ? 1 : 0;
-        msg->body[14] = 0;
+        msg->body[14] = ctrl->conf_threshold;
         msg->body[15] = 0;
+#pragma unroll
+        for (int i = 16; i < 24; i++) {
+            msg->body[i] = 0;
+        }
+        v2_sign_reply_32(ctrl, msg);
 
         v2_swap_and_csum(ctx, eth, ip, udp, msg);
         v2_inc_stat(V2_STAT_TX_OK);

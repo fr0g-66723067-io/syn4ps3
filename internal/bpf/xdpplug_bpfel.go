@@ -13,18 +13,38 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type xdpplugV2ModelCtrl struct {
+	_             structs.HostLayout
+	ActiveSlot    uint32
+	PolicyMask    uint32
+	UpdateSeq     uint32
+	InlineEnforce uint8
+	EvalStride    uint8
+	ConfThreshold uint8
+	InlineModelId uint8
+	AuthK0        uint64
+	AuthK1        uint64
+}
+
 type xdpplugV2PluginCfg struct {
-	_      structs.HostLayout
-	Active uint32
-	Param0 uint32
-	Param1 uint32
-	Hits   uint32
+	_           structs.HostLayout
+	Active      uint32
+	Param0      uint32
+	Param1      uint32
+	Hits        uint32
+	AnomalyHits uint32
+	EwmaScore   uint32
+	LastScore   uint32
+	AdaptThresh uint32
+	AdaptStep   uint32
+	AdaptEvents uint32
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	xdpplugMapV2CtrlMap         = "v2_ctrl_map"
 	xdpplugMapV2PluginCfgMap    = "v2_plugin_cfg_map"
 	xdpplugProgModEntropyProbe  = "mod_entropy_probe"
 	xdpplugProgModLatencyBeacon = "mod_latency_beacon"
@@ -84,6 +104,7 @@ type xdpplugProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpplugMapSpecs struct {
+	V2CtrlMap      *ebpf.MapSpec `ebpf:"v2_ctrl_map"`
 	V2PluginCfgMap *ebpf.MapSpec `ebpf:"v2_plugin_cfg_map"`
 }
 
@@ -113,11 +134,13 @@ func (o *xdpplugObjects) Close() error {
 //
 // It can be passed to loadXdpplugObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpplugMaps struct {
+	V2CtrlMap      *ebpf.Map `ebpf:"v2_ctrl_map"`
 	V2PluginCfgMap *ebpf.Map `ebpf:"v2_plugin_cfg_map"`
 }
 
 func (m *xdpplugMaps) Close() error {
 	return _XdpplugClose(
+		m.V2CtrlMap,
 		m.V2PluginCfgMap,
 	)
 }

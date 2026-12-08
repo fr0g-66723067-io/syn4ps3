@@ -65,4 +65,28 @@ func TestSipHash24OfficialVector(t *testing.T) {
 	if _, err := UnmarshalSwarmResultVerified(signed, k0, k1); !errors.Is(err, ErrSwarmResultMAC) {
 		t.Fatalf("expected ErrSwarmResultMAC on tampered SwarmResult, got %v", err)
 	}
+
+	// Verify signed binary SYNK peer replication / locking frame round-trip & tamper rejection
+	sm := KVSyncMsg{
+		Op:        KVSyncOpLockReq,
+		MsgID:     42,
+		TTLMS:     5000,
+		LamportTS: 19,
+		Token:     77,
+		OriginID:  "n1",
+		Key:       []byte("adapt-model-0"),
+		Val:       []byte("v1"),
+	}
+	sraw, err := sm.MarshalSigned(k0, k1)
+	if err != nil {
+		t.Fatalf("KVSyncMsg.MarshalSigned: %v", err)
+	}
+	sdec, err := UnmarshalKVSyncVerified(sraw, k0, k1)
+	if err != nil || sdec.OriginID != "n1" || sdec.Token != 77 || string(sdec.Key) != "adapt-model-0" {
+		t.Fatalf("UnmarshalKVSyncVerified mismatch: %+v err=%v", sdec, err)
+	}
+	sraw[10] ^= 0x80
+	if _, err := UnmarshalKVSyncVerified(sraw, k0, k1); !errors.Is(err, ErrKVSyncMAC) {
+		t.Fatalf("expected ErrKVSyncMAC on tampered SYNK frame, got %v", err)
+	}
 }

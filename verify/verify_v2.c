@@ -142,6 +142,15 @@ int main(void) {
     __u64 tag_tampered = v2_siphash24_256(k0, k1, msg256);
     assert(tag1 != tag_tampered);
 
-    printf("PASS: v2_core.h verified (10,000 x 3-layer residual GELU/Softmax trials = 26.88M MACs + 256B SipHash-2-4, UBSan/ASan clean)\n");
+    /* Verify 32-byte XDP_TX reply MAC helper */
+    __u8 msg32[32];
+    for (int i = 0; i < 32; i++)
+        msg32[i] = (__u8)(i * 3 + 7);
+    __u64 r1 = v2_siphash24_32(k0, k1, msg32);
+    msg32[31] ^= 0x01;
+    __u64 r2 = v2_siphash24_32(k0, k1, msg32);
+    assert(r1 != r2);
+
+    printf("PASS: v2_core.h verified (10,000 x 3-layer residual GELU/Softmax trials = 26.88M MACs + 256B/32B SipHash-2-4, UBSan/ASan clean)\n");
     return 0;
 }

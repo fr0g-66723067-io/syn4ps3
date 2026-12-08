@@ -89,13 +89,15 @@ setup_peer "${NS_N2}"    "veth-sw-n2" "brp-sw-n2" "${IP_N2}"
 ip netns exec "${NS_COORD}" ping -c 1 -W 2 "${IP_N1}" >/dev/null
 ip netns exec "${NS_COORD}" ping -c 1 -W 2 "${IP_N2}" >/dev/null
 
-echo "[2/5] Starting XDP swarm worker nodes (n1, n2) with sandboxed FS/KV/metrics actuators..."
+echo "[2/5] Starting XDP swarm worker nodes (n1, n2) with binary SYNK peer mesh & sandboxed actuators..."
 ip netns exec "${NS_N1}" "${BIN}" swarm-node \
     --id n1 --iface veth-sw-n1 --mode generic \
     --swarm-model "${ROOT_DIR}/testdata/v2_swarm_model.json" \
     --infer-model "${ROOT_DIR}/testdata/v2_weights_0.json" \
     --root "${SANDBOX_N1}" \
     --auth-key "${AUTH_KEY}" \
+    --sync-listen "${IP_N1}:9997" \
+    --peers "n2=${IP_N2}:9997" \
     --pin-dir "${PIN_N1}" >"${LOG_N1}" 2>&1 &
 PID_N1=$!
 
@@ -105,6 +107,8 @@ ip netns exec "${NS_N2}" "${BIN}" swarm-node \
     --infer-model "${ROOT_DIR}/testdata/v2_weights_0.json" \
     --root "${SANDBOX_N2}" \
     --auth-key "${AUTH_KEY}" \
+    --sync-listen "${IP_N2}:9997" \
+    --peers "n1=${IP_N1}:9997" \
     --pin-dir "${PIN_N2}" >"${LOG_N2}" 2>&1 &
 PID_N2=$!
 
@@ -116,7 +120,7 @@ done
 
 echo "[3/5] Driving live MCP JSON-RPC 2.0 LLM bridge (syn4ps3 mcp-serve) across the 2-node XDP swarm..."
 ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY}" <<'PY'
-import json, subprocess, sys
+import json, subprocess, sys, time
 
 bin_path, n1_addr, n2_addr, auth_key = sys.argv[1:5]
 proc = subprocess.Popen(
@@ -148,7 +152,8 @@ tools = rpc(2, "tools/list")["tools"]
 tool_names = {t["name"] for t in tools}
 expected_tools = {
     "swarm_ping", "swarm_dispatch_latent", "swarm_fs_op", "swarm_sys_metrics",
-    "swarm_kv", "swarm_latent_relay", "swarm_plugin_load", "swarm_plugin_unload", "swarm_plugin_exec"
+    "swarm_kv", "swarm_latent_relay", "swarm_plugin_load", "swarm_plugin_unload",
+    "swarm_plugin_exec", "swarm_lock", "swarm_plugin_telemetry", "swarm_adapt"
 }
 assert expected_tools <= tool_names, f"missing tools: {expected_tools - tool_names}"
 print(f"  MCP initialized: {len(tools)} XDP swarm tools advertised")
@@ -161,7 +166,7 @@ print(f"  swarm_ping: n1={pings[0]['rtt_us']}us n2={pings[1]['rtt_us']}us")
 wr = call_tool(4, "swarm_fs_op", {"op": "write", "path": "state/beacon.bin", "content": "SYNAPSE-MACHINE-SPEED"})
 assert len(wr) == 2
 for r in wr:
-    assert r["xdp_action_name"] == "fs_write" and r["xdp_dispatched"] and r["actuator_status"] == 0, f"fs_write failed: {r}"
+    assert r["xdp_action_name"] == "fs_write" and r["xdp_dispatched"] and r["xdp_ack_verified"] and r["actuator_status"] == 0, f"fs_write failed: {r}"
 print(f"  swarm_fs_op(write): n1(xdp={wr[0]['xdp_rtt_us']}us total={wr[0]['total_rtt_us']}us conf={wr[0]['xdp_confidence']}/255) n2(xdp={wr[1]['xdp_rtt_us']}us total={wr[1]['total_rtt_us']}us)")
 
 # Parallel FS read + list + traversal block
@@ -173,33 +178,72 @@ esc = call_tool(7, "swarm_fs_op", {"nodes": ["n1"], "op": "read", "path": "../..
 assert esc[0]["actuator_status"] == 1, f"expected sandbox block (status=1), got {esc}"
 print(f"  swarm_fs_op(read+list+traversal): content verified, traversal blocked (status=1)")
 
-# Distributed binary KV put/get + /proc telemetry + zero-text model-to-model latent relay
-kvp = call_tool(8, "swarm_kv", {"op": "put", "key": "swarm_epoch", "value": "epoch-77"})
-assert all(r["xdp_action_name"] == "kv_state" and r["actuator_status"] == 0 for r in kvp)
-kvg = call_tool(9, "swarm_kv", {"op": "get", "key": "swarm_epoch"})
-assert all(r["data_utf8"] == "epoch-77" for r in kvg)
+# --- Track 3: Peer-to-peer binary SYNK KV replication + distributed quorum locking ---
+kvp = call_tool(8, "swarm_kv", {"nodes": ["n1"], "op": "put", "key": "swarm_epoch", "value": "epoch-77"})
+assert kvp[0]["xdp_action_name"] == "kv_state" and kvp[0]["xdp_ack_verified"] and kvp[0]["actuator_status"] == 0
+time.sleep(0.05)
+# Read ONLY from n2 — proves binary SYNK replication converged n1 -> n2 over UDP :9997!
+kvg = call_tool(9, "swarm_kv", {"nodes": ["n2"], "op": "get", "key": "swarm_epoch"})
+assert kvg[0]["data_utf8"] == "epoch-77", f"replicated KV get on n2 failed: {kvg}"
+dig = call_tool(90, "swarm_kv", {"op": "digest"})
+assert dig[0]["state_digest_hex"] == dig[1]["state_digest_hex"] and dig[0]["live_keys"] == 1 and dig[0]["peer_count"] == 1, f"digest mismatch: {dig}"
+print(f"  SYNK binary KV replication (n1->n2): converged digest={dig[0]['state_digest_hex']} keys={dig[0]['live_keys']} sync_sent={dig[0]['sync_sent']} sync_applied={dig[1]['sync_applied']}")
+
+# Distributed quorum lease locking: n1 acquires -> n2 denied (BUSY) -> n1 releases -> n2 acquires with higher token!
+lk1 = call_tool(91, "swarm_lock", {"nodes": ["n1"], "op": "acquire", "lock": "deploy-slot", "ttl_ms": 5000})
+assert lk1[0]["acquired"] is True and lk1[0]["holder"] == "n1" and lk1[0]["token"] >= 1, f"n1 lock acquire failed: {lk1}"
+tok1 = lk1[0]["token"]
+lk2 = call_tool(92, "swarm_lock", {"nodes": ["n2"], "op": "acquire", "lock": "deploy-slot", "ttl_ms": 5000})
+assert lk2[0]["acquired"] is False and lk2[0]["status"] == 5 and lk2[0]["holder"] == "n1" and lk2[0]["token"] == tok1, f"n2 should be denied BUSY: {lk2}"
+rel1 = call_tool(93, "swarm_lock", {"nodes": ["n1"], "op": "release", "lock": "deploy-slot", "token": tok1})
+assert rel1[0]["status"] == 0 and rel1[0]["held"] is False, f"n1 lock release failed: {rel1}"
+time.sleep(0.05)
+lk3 = call_tool(94, "swarm_lock", {"nodes": ["n2"], "op": "acquire", "lock": "deploy-slot", "ttl_ms": 5000})
+assert lk3[0]["acquired"] is True and lk3[0]["holder"] == "n2" and lk3[0]["token"] > tok1, f"n2 re-acquire failed: {lk3}"
+call_tool(95, "swarm_lock", {"nodes": ["n2"], "op": "release", "lock": "deploy-slot", "token": lk3[0]["token"]})
+print(f"  SYNK distributed lock: n1 acquired (token={tok1}), n2 denied BUSY, n1 released, n2 acquired (token={lk3[0]['token']})")
+
+# Replicated tombstone delete n2 -> n1
+call_tool(96, "swarm_kv", {"nodes": ["n2"], "op": "del", "key": "swarm_epoch"})
+time.sleep(0.05)
+kv_del_chk = call_tool(97, "swarm_kv", {"nodes": ["n1"], "op": "get", "key": "swarm_epoch"})
+assert kv_del_chk[0]["actuator_status"] == 2, f"expected NotFound(2) after replicated delete, got {kv_del_chk}"
+
 met = call_tool(10, "swarm_sys_metrics", {})
 assert all(r["xdp_action_name"] == "sys_metrics" and len(r["state_vec"]) == 64 for r in met)
 rel = call_tool(11, "swarm_latent_relay", {"source_node": "n1", "target_node": "n2", "source_action": "sys_metrics", "target_model": 1})
 assert rel["source_node"] == "n1" and rel["target_node"] == "n2" and len(rel["latent_vec"]) == 64
 print(f"  swarm_latent_relay(n1->n2): pred={rel['target_pred']}({rel['target_class']}) conf={rel['target_conf']}/255 rtt={rel['relay_rtt_us']}us")
 
-# --- Dynamic Hot-Pluggable eBPF Kernel Module Lifecycle (zero XDP restart!) ---
-# 1. Unplugged slot 0 gracefully returns loaded=False
+# --- Dynamic Hot-Pluggable eBPF Kernel Module Lifecycle + Track 2 Autonomous Adaptation ---
+# 1. Unplugged slot 0 gracefully returns loaded=False with SipHash-2-4 verified XDP reply MAC
 empty = call_tool(12, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 0, "payload": "hello"})
-assert empty[0]["loaded"] is False, f"expected slot 0 unloaded, got {empty}"
-print(f"  plugin slot 0 before load: loaded=False (safe fallback, rtt={empty[0]['rtt_us']}us)")
+assert empty[0]["loaded"] is False and empty[0]["ack_verified"] is True, f"expected slot 0 unloaded + signed, got {empty}"
+print(f"  plugin slot 0 before load: loaded=False ack_verified=True (rtt={empty[0]['rtt_us']}us)")
 
-# 2. Dynamically load mod_entropy_probe into slot 0 across BOTH nodes
-ld0 = call_tool(13, "swarm_plugin_load", {"slot": 0, "module": "mod_entropy_probe"})
+# 2. Load mod_entropy_probe into slot 0 with autonomous adaptation (adapt_thresh=2, adapt_step=20)
+ld0 = call_tool(13, "swarm_plugin_load", {"slot": 0, "module": "mod_entropy_probe", "adapt_thresh": 2, "adapt_step": 20})
 assert all(r["actuator_status"] == 0 and "loaded:0:mod_entropy_probe" in r["data_utf8"] for r in ld0), f"load slot 0 failed: {ld0}"
 
 low_ent = call_tool(14, "swarm_plugin_exec", {"slot": 0, "payload": "A" * 64})
 high_bytes = bytes((i * 73 + 19) & 0xFF for i in range(64)).hex()
-high_ent = call_tool(15, "swarm_plugin_exec", {"slot": 0, "payload_hex": high_bytes})
-assert all(r["loaded"] and r["plugin_name"] == "mod_entropy_probe" and r["fields"]["high_entropy"] is False for r in low_ent), f"low_ent: {low_ent}"
-assert all(r["loaded"] and r["plugin_name"] == "mod_entropy_probe" and r["fields"]["high_entropy"] is True for r in high_ent), f"high_ent: {high_ent}"
-print(f"  mod_entropy_probe(slot 0): low_score={low_ent[0]['fields']['entropy_score']} high_score={high_ent[0]['fields']['entropy_score']} (n1={high_ent[0]['rtt_us']}us n2={high_ent[1]['rtt_us']}us)")
+high_ent1 = call_tool(15, "swarm_plugin_exec", {"slot": 0, "payload_hex": high_bytes})
+high_ent2 = call_tool(150, "swarm_plugin_exec", {"slot": 0, "payload_hex": high_bytes})
+assert all(r["loaded"] and r["ack_verified"] and r["fields"]["high_entropy"] is False and r["fields"]["adapt_triggered"] is False for r in low_ent), f"low_ent: {low_ent}"
+assert all(r["loaded"] and r["ack_verified"] and r["fields"]["high_entropy"] is True and r["fields"]["adapt_triggered"] is False for r in high_ent1), f"high_ent1: {high_ent1}"
+assert all(r["loaded"] and r["ack_verified"] and r["fields"]["high_entropy"] is True and r["fields"]["adapt_triggered"] is True for r in high_ent2), f"high_ent2 expected in-kernel adapt trigger: {high_ent2}"
+
+tel = call_tool(151, "swarm_plugin_telemetry", {"nodes": ["n1"]})
+assert tel[0]["conf_threshold"] == 80 and tel[0]["slots"][0]["hits"] == 3 and tel[0]["slots"][0]["anomaly_hits"] == 2 and tel[0]["slots"][0]["adapt_events"] == 1, f"unexpected telemetry: {tel}"
+print(f"  autonomous kernel adaptation: mod_entropy_probe triggered conf_threshold 60->80 in XDP (hits=3 anomalies=2 adapt_events=1)")
+
+# 3. Closed-loop lock-coordinated atomic double-buffered online micro-update (n1) + KV audit replication to n2
+adp = call_tool(152, "swarm_adapt", {"nodes": ["n1"], "mode": "apply", "target_class": 6, "bias_delta": 8, "conf_step": 12})
+assert adp[0]["status"] == 0 and adp[0]["active_slot"] == 1 and adp[0]["conf_threshold"] == 92 and adp[0]["micro_updates"] == 1 and adp[0]["fencing_token"] > 0, f"adapt apply failed: {adp}"
+time.sleep(0.05)
+audit_n2 = call_tool(153, "swarm_kv", {"nodes": ["n2"], "op": "get", "key": "adapt:last:n1"})
+assert audit_n2[0]["actuator_status"] == 0 and "slot=1,conf=92,updates=1" in audit_n2[0]["data_utf8"], f"adapt audit not replicated to n2: {audit_n2}"
+print(f"  coordinated online micro-update: active_slot 0->1 conf 80->92 token={adp[0]['fencing_token']} audit_replicated_to_n2='{audit_n2[0]['data_utf8']}'")
 
 # 3. Dynamically load mod_pattern_guard (ad-hoc DPI for \x7fELF signature) into slot 1 on n1
 ld1 = call_tool(16, "swarm_plugin_load", {"nodes": ["n1"], "slot": 1, "module": "mod_pattern_guard", "param0": 0x7f454c46, "param1": 0})

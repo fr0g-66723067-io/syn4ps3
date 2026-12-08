@@ -5,18 +5,17 @@
  *
  * Each SEC("xdp") program below is independently verified and hot-loaded at runtime
  * into any slot (0..7) of v2_plugins (BPF_MAP_TYPE_PROG_ARRAY) via MapReplacements
- * sharing the live node's v2_plugin_cfg and v2_stats_map — zero XDP detach/restart.
+ * sharing the live node's v2_plugin_cfg_map and v2_ctrl_map — zero XDP detach/restart.
+ *
+ * Capabilities:
+ *   - Live per-slot telemetry (hits, anomaly_hits, Q8 EWMA score, last_score)
+ *   - Autonomous in-kernel model adaptation: when anomaly_hits >= adapt_thresh,
+ *     plugins directly tighten v2_ctrl_map[0].conf_threshold in the same packet path
+ *   - Cryptographic return-path auth: SipHash-2-4 MAC over (hdr, body[0..23]) in body[24..31]
  */
 
 #include "bpf_compat.h"
 #include "v2_core.h"
-
-struct v2_plugin_cfg {
-    __u32 active;
-    __u32 param0;
-    __u32 param1;
-    __u32 hits;
-};
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -24,6 +23,13 @@ struct {
     __type(key, __u32);
     __type(value, struct v2_plugin_cfg);
 } v2_plugin_cfg_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, V2_MAX_MODELS);
+    __type(key, __u32);
+    __type(value, struct v2_model_ctrl);
+} v2_ctrl_map SEC(".maps");
 
 static __always_inline int plug_parse_packet(struct xdp_md *ctx,
                                              struct ethhdr **eth_out,
@@ -54,6 +60,87 @@ static __always_inline int plug_parse_packet(struct xdp_md *ctx,
     return 0;
 }
 
+static __always_inline void plug_write_be32(__u8 *dst, __u32 v) {
+    dst[0] = (__u8)(v >> 24);
+    dst[1] = (__u8)(v >> 16);
+    dst[2] = (__u8)(v >> 8);
+    dst[3] = (__u8)(v);
+}
+
+static __always_inline void plug_write_be64(__u8 *dst, __u64 v) {
+    plug_write_be32(dst, (__u32)(v >> 32));
+    plug_write_be32(dst + 4, (__u32)(v));
+}
+
+/* Sign XDP_TX reply (seq, opcode, model_id, batch_len, 0, body[0..23]) into body[24..31]. */
+static __always_inline void plug_sign_reply_32(struct v2_msg *msg) {
+    __u32 mid = (__u32)(msg->model_id & (V2_MAX_MODELS - 1));
+    struct v2_model_ctrl *ctrl = bpf_map_lookup_elem(&v2_ctrl_map, &mid);
+    if (!ctrl || (ctrl->auth_k0 == 0 && ctrl->auth_k1 == 0))
+        return;
+    __u8 buf[32];
+    __u32 seq_host = bpf_ntohl(msg->seq);
+    buf[0] = (__u8)(seq_host >> 24);
+    buf[1] = (__u8)(seq_host >> 16);
+    buf[2] = (__u8)(seq_host >> 8);
+    buf[3] = (__u8)(seq_host);
+    buf[4] = msg->opcode;
+    buf[5] = msg->model_id;
+    buf[6] = msg->batch_len;
+    buf[7] = 0;
+#pragma unroll
+    for (int i = 0; i < 24; i++) {
+        buf[8 + i] = msg->body[i];
+    }
+    __u64 mac = v2_siphash24_32(ctrl->auth_k0, ctrl->auth_k1, buf);
+    plug_write_be64(&msg->body[24], mac);
+}
+
+/*
+ * Autonomous in-kernel plugin-to-model feedback:
+ * updates Q8 EWMA + anomaly_hits and, when anomaly_hits crosses adapt_thresh,
+ * directly tightens v2_ctrl_map[0].conf_threshold in kernel space without userspace RTT.
+ */
+static __always_inline __u8 plug_record_telemetry(struct v2_plugin_cfg *cfg,
+                                                  __u32 score,
+                                                  int is_anomaly) {
+    if (!cfg)
+        return 0;
+    cfg->hits++;
+    cfg->last_score = score;
+    __u32 scaled = score << 8;
+    if (cfg->hits == 1)
+        cfg->ewma_score = scaled;
+    else
+        cfg->ewma_score = (cfg->ewma_score * 7U + scaled) >> 3;
+
+    if (!is_anomaly)
+        return 0;
+
+    cfg->anomaly_hits++;
+    if (cfg->adapt_thresh == 0 || cfg->anomaly_hits < cfg->adapt_thresh)
+        return 0;
+
+    /* Trigger every adapt_thresh anomalies to progressively tighten confidence gate */
+    if ((cfg->anomaly_hits % cfg->adapt_thresh) != 0)
+        return 0;
+
+    __u32 zero = 0;
+    struct v2_model_ctrl *ctrl = bpf_map_lookup_elem(&v2_ctrl_map, &zero);
+    if (!ctrl)
+        return 0;
+
+    __u32 step = cfg->adapt_step;
+    if (step == 0)
+        step = 16;
+    __u32 next_th = (__u32)ctrl->conf_threshold + step;
+    if (next_th > 220U)
+        next_th = 220U;
+    ctrl->conf_threshold = (__u8)next_th;
+    cfg->adapt_events++;
+    return 1;
+}
+
 struct plug_csum_ctx {
     const __u8 *base;
     const void *data_end;
@@ -82,6 +169,7 @@ static __always_inline void plug_reply_tx(struct xdp_md *ctx,
                                           struct v2_msg *msg) {
     msg->ack    = msg->seq;
     msg->opcode = V2_OP_PLUGIN_EXEC | V2_OP_RESP_BIT;
+    plug_sign_reply_32(msg);
 
     __u8 tmp_mac[ETH_ALEN];
 #pragma unroll
@@ -122,18 +210,6 @@ static __always_inline void plug_reply_tx(struct xdp_md *ctx,
     sum = (sum & 0xFFFFU) + (sum >> 16);
     __u16 res = (__u16)(~sum);
     udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
-}
-
-static __always_inline void plug_write_be32(__u8 *dst, __u32 v) {
-    dst[0] = (__u8)(v >> 24);
-    dst[1] = (__u8)(v >> 16);
-    dst[2] = (__u8)(v >> 8);
-    dst[3] = (__u8)(v);
-}
-
-static __always_inline void plug_write_be64(__u8 *dst, __u64 v) {
-    plug_write_be32(dst, (__u32)(v >> 32));
-    plug_write_be32(dst + 4, (__u32)(v));
 }
 
 /* ==================== PLUGIN 0: Wire-Speed Byte Entropy & Payload Classifier ==================== */
@@ -179,8 +255,6 @@ int mod_entropy_probe(struct xdp_md *ctx) {
 
     __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
     struct v2_plugin_cfg *cfg = bpf_map_lookup_elem(&v2_plugin_cfg_map, &slot);
-    if (cfg)
-        cfg->hits++;
 
     __u32 plen = ((__u32)msg->body[12] << 8) | (__u32)msg->body[13];
     if (plen == 0 || plen > V2_SWARM_OPERAND_MAX)
@@ -200,10 +274,17 @@ int mod_entropy_probe(struct xdp_md *ctx) {
     if (score > 255U)
         score = 255U;
 
+    __u32 hi_cutoff = 180U;
+    if (cfg && cfg->param0 > 0 && cfg->param0 <= 255U)
+        hi_cutoff = cfg->param0;
+
+    int is_anom = (score >= hi_cutoff) ? 1 : 0;
+    __u8 adapted = plug_record_telemetry(cfg, score, is_anom);
+
     msg->body[0] = 1; /* plugin_id = mod_entropy_probe */
     msg->body[1] = (__u8)slot;
     msg->body[2] = (__u8)score;
-    msg->body[3] = (score >= 180U) ? 1 : 0; /* high-entropy / encrypted-or-compressed flag */
+    msg->body[3] = (__u8)((is_anom ? 1 : 0) | (adapted ? 0x80 : 0));
     plug_write_be32(&msg->body[4],  plen);
     plug_write_be32(&msg->body[8],  ectx.printable);
     plug_write_be32(&msg->body[12], ectx.highbit);
@@ -249,11 +330,8 @@ int mod_xor_cipher(struct xdp_md *ctx) {
     __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
     struct v2_plugin_cfg *cfg = bpf_map_lookup_elem(&v2_plugin_cfg_map, &slot);
     __u8 key = 0x5A;
-    if (cfg) {
-        cfg->hits++;
-        if (cfg->param0 != 0)
-            key = (__u8)(cfg->param0 & 0xFFU);
-    }
+    if (cfg && cfg->param0 != 0)
+        key = (__u8)(cfg->param0 & 0xFFU);
 
     __u32 plen = ((__u32)msg->body[12] << 8) | (__u32)msg->body[13];
     if (plen == 0 || plen > V2_SWARM_OPERAND_MAX)
@@ -268,12 +346,15 @@ int mod_xor_cipher(struct xdp_md *ctx) {
     };
     bpf_loop(V2_SWARM_OPERAND_MAX, xor_cb, &xctx, 0);
 
+    plug_record_telemetry(cfg, plen, 0);
+
     msg->body[0] = 2; /* plugin_id = mod_xor_cipher */
     msg->body[1] = (__u8)slot;
     msg->body[2] = key;
     msg->body[3] = 0;
     plug_write_be32(&msg->body[4], plen);
     plug_write_be64(&msg->body[8], xctx.fnv);
+    plug_write_be64(&msg->body[16], 0);
 
     plug_reply_tx(ctx, eth, ip, udp, msg);
     return XDP_TX;
@@ -296,7 +377,8 @@ static long pattern_cb(__u64 idx, void *ctx) {
     const __u8 *p = c->base + idx;
     if ((const void *)(p + 4) > c->data_end)
         return 1;
-    if (p[0] == c->sig[0] && p[1] == c->sig[1] && p[2] == c->sig[2] && p[3] == c->sig[3]) {
+    __u8 diff = (p[0] ^ c->sig[0]) | (p[1] ^ c->sig[1]) | (p[2] ^ c->sig[2]) | (p[3] ^ c->sig[3]);
+    if (diff == 0) {
         if (c->matches == 0)
             c->first_off = (__u32)idx;
         c->matches++;
@@ -318,7 +400,6 @@ int mod_pattern_guard(struct xdp_md *ctx) {
     __u32 pat = 0x7f454c46U; /* default "\x7fELF" */
     __u32 drop_on_match = 0;
     if (cfg) {
-        cfg->hits++;
         if (cfg->param0 != 0)
             pat = cfg->param0;
         drop_on_match = cfg->param1;
@@ -336,16 +417,19 @@ int mod_pattern_guard(struct xdp_md *ctx) {
     };
     bpf_loop(V2_SWARM_OPERAND_MAX, pattern_cb, &pctx, 0);
 
+    __u8 adapted = plug_record_telemetry(cfg, pctx.matches, pctx.matches > 0 ? 1 : 0);
+
     if (pctx.matches > 0 && drop_on_match != 0)
         return XDP_DROP;
 
     msg->body[0] = 3; /* plugin_id = mod_pattern_guard */
     msg->body[1] = (__u8)slot;
     msg->body[2] = (pctx.matches > 0) ? 1 : 0;
-    msg->body[3] = 0;
+    msg->body[3] = adapted ? 0x80 : 0;
     plug_write_be32(&msg->body[4],  pctx.matches);
     plug_write_be32(&msg->body[8],  pctx.first_off);
     plug_write_be32(&msg->body[12], pat);
+    plug_write_be64(&msg->body[16], 0);
 
     plug_reply_tx(ctx, eth, ip, udp, msg);
     return XDP_TX;
@@ -363,15 +447,13 @@ int mod_latency_beacon(struct xdp_md *ctx) {
 
     __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
     struct v2_plugin_cfg *cfg = bpf_map_lookup_elem(&v2_plugin_cfg_map, &slot);
-    __u32 hits = 1;
-    if (cfg) {
-        cfg->hits++;
-        hits = cfg->hits;
-    }
 
     __u64 now   = bpf_ktime_get_ns();
     __u32 cpu   = bpf_get_smp_processor_id();
     __u32 ifidx = BPF_CORE_READ(ctx, ingress_ifindex);
+
+    plug_record_telemetry(cfg, cpu, 0);
+    __u32 hits = cfg ? cfg->hits : 1;
 
     msg->body[0] = 4; /* plugin_id = mod_latency_beacon */
     msg->body[1] = (__u8)slot;

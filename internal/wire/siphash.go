@@ -76,6 +76,24 @@ func SignV2Control(k0, k1 uint64, f *V2Frame) {
 	binary.BigEndian.PutUint64(f.Body[0:8], tag)
 }
 
+// VerifyV2ReplyMAC32 verifies the 64-bit SipHash-2-4 MAC written by XDP in f.Body[24..31]
+// over (seq BE, opcode, model_id, batch_len, 0, body[0..23]) for OP_SWARM_INTENT & OP_PLUGIN_EXEC replies.
+func VerifyV2ReplyMAC32(k0, k1 uint64, f V2Frame) bool {
+	if k0 == 0 && k1 == 0 {
+		return false
+	}
+	var authBuf [32]byte
+	binary.BigEndian.PutUint32(authBuf[0:4], f.Seq)
+	authBuf[4] = f.Opcode
+	authBuf[5] = f.ModelID
+	authBuf[6] = f.BatchLen
+	authBuf[7] = 0
+	copy(authBuf[8:32], f.Body[0:24])
+	expected := SipHash24(k0, k1, authBuf[:])
+	provided := binary.BigEndian.Uint64(f.Body[24:32])
+	return (expected ^ provided) == 0
+}
+
 // ParseHexKey128 decodes a 32-character hex string into little-endian (k0, k1) SipHash keys.
 func ParseHexKey128(hexKey string) (uint64, uint64, error) {
 	raw, err := hex.DecodeString(hexKey)
