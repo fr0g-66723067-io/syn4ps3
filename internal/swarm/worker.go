@@ -377,7 +377,7 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 				res.Status = wire.SwarmStatusInvalid
 				return res
 			}
-			var p0, p1, adaptThresh, adaptStep uint32
+			var p0, p1, adaptThresh, adaptStep, p2 uint32
 			if len(val) >= 4 {
 				p0 = binary.BigEndian.Uint32(val[0:4])
 			}
@@ -390,7 +390,10 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			if len(val) >= 16 {
 				adaptStep = binary.BigEndian.Uint32(val[12:16])
 			}
-			if err := w.runner.LoadPluginWithAdapt(uint32(slotN), parts[1], p0, p1, adaptThresh, adaptStep); err != nil {
+			if len(val) >= 20 {
+				p2 = binary.BigEndian.Uint32(val[16:20])
+			}
+			if err := w.runner.LoadPluginWithAdapt(uint32(slotN), parts[1], p0, p1, adaptThresh, adaptStep, p2); err != nil {
 				res.Status = wire.SwarmStatusIO
 				copyData(&res, []byte(err.Error()))
 				return res
@@ -660,7 +663,7 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 
 		case wire.SwarmSubopKVDigest:
 			st := w.mesh.Stats()
-			var buf [68]byte
+			var buf [88]byte
 			binary.BigEndian.PutUint32(buf[0:4], st.LiveKeys)
 			binary.BigEndian.PutUint32(buf[4:8], st.ActiveLocks)
 			binary.BigEndian.PutUint64(buf[8:16], st.LamportTS)
@@ -671,6 +674,9 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			binary.BigEndian.PutUint32(buf[48:52], st.PeerCount)
 			binary.BigEndian.PutUint64(buf[52:60], st.AntiEntropyRepairs)
 			binary.BigEndian.PutUint64(buf[60:68], st.BlobsReceived)
+			binary.BigEndian.PutUint64(buf[68:76], st.KeysRepaired)
+			binary.BigEndian.PutUint32(buf[76:80], st.AssembliesTracked)
+			binary.BigEndian.PutUint64(buf[80:88], st.EvictedEntries)
 			copyData(&res, buf[:])
 			res.StateVec = hashToLatent(buf[:])
 

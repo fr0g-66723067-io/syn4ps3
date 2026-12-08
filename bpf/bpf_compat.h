@@ -27,6 +27,10 @@
 #define BPF_ANY 0
 #endif
 
+#ifndef AF_INET
+#define AF_INET 2
+#endif
+
 /* CO-RE field relocation helper using clang's preserve_access_index builtin */
 #define BPF_CORE_READ(src, field) \
     (__builtin_preserve_access_index((src)->field))
@@ -76,5 +80,9 @@ static long (*bpf_loop)(__u32 nr_loops, void *callback_fn,
 
 static __u32 (*bpf_get_smp_processor_id)(void) =
     (void *)BPF_FUNC_get_smp_processor_id;
+
+static long (*bpf_fib_lookup)(void *ctx, struct bpf_fib_lookup *params,
+                              int plen, __u32 flags) =
+    (void *)BPF_FUNC_fib_lookup;
 
 #endif /* SYN4PS3_BPF_COMPAT_H */

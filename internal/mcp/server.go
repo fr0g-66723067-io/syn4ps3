@@ -241,6 +241,7 @@ func (s *Server) toolSpecs() []toolSpec {
 					"module":       map[string]any{"type": "string", "enum": []string{"mod_entropy_probe", "mod_xor_cipher", "mod_pattern_guard", "mod_latency_beacon"}},
 					"param0":       map[string]any{"type": "integer"},
 					"param1":       map[string]any{"type": "integer"},
+					"param2":       map[string]any{"type": "integer", "description": "optional secondary parameter (e.g. second 4-byte DPI signature in mod_pattern_guard)"},
 					"adapt_thresh": map[string]any{"type": "integer", "description": "optional anomaly hit threshold for autonomous in-kernel conf_threshold tightening"},
 					"adapt_step":   map[string]any{"type": "integer", "description": "optional conf_threshold increment per kernel adaptation event"},
 				},
@@ -494,13 +495,14 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			Module      string   `json:"module"`
 			Param0      uint32   `json:"param0"`
 			Param1      uint32   `json:"param1"`
+			Param2      uint32   `json:"param2"`
 			AdaptThresh uint32   `json:"adapt_thresh"`
 			AdaptStep   uint32   `json:"adapt_step"`
 		}
 		if err := json.Unmarshal(rawArgs, &a); err != nil {
 			return nil, err
 		}
-		return s.coord.LoadPluginWithAdapt(a.Nodes, a.Slot, a.Module, a.Param0, a.Param1, a.AdaptThresh, a.AdaptStep)
+		return s.coord.LoadPluginWithAdapt(a.Nodes, a.Slot, a.Module, a.Param0, a.Param1, a.AdaptThresh, a.AdaptStep, a.Param2)
 
 	case "swarm_plugin_unload":
 		var a struct {

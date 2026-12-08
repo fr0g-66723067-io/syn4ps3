@@ -31,6 +31,7 @@ type xdpplugV2PluginCfg struct {
 	Active      uint32
 	Param0      uint32
 	Param1      uint32
+	Param2      uint32
 	Hits        uint32
 	AnomalyHits uint32
 	EwmaScore   uint32

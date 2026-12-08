@@ -61,10 +61,13 @@ test-v2: build
 test-swarm: build
 	sudo ./scripts/test_swarm.sh
 
+test-swarm-l3: build
+	sudo ./scripts/test_swarm_l3_routed.sh
+
 bench-e2e: build
 	sudo ./scripts/bench_netns.sh
 
-test-all: verify test test-bpf test-e2e test-chain test-offload test-v2 test-swarm bench-e2e
+test-all: verify test test-bpf test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 bench-e2e
 
 clean:
 	rm -rf bin bpf/vmlinux.h internal/bpf/xdpnn_bpfel.go internal/bpf/xdpnn_bpfel.o internal/bpf/xdpv2_bpfel.go internal/bpf/xdpv2_bpfel.o internal/bpf/xdpplug_bpfel.go internal/bpf/xdpplug_bpfel.o

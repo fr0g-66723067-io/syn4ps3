@@ -56,7 +56,7 @@ func cmdSwarmNode(args []string) error {
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_swarm", "bpffs pin directory")
 	syncListen := fs.String("sync-listen", "", "optional UDP listen addr for binary SYNK KV/lock peer replication (e.g. 10.99.5.2:9997)")
 	peersSpec := fs.String("peers", "", "optional comma-separated peer sync addresses: id=ip:port,...")
-	fwdPeersSpec := fs.String("fwd-peers", "", "optional comma-separated XDP forward routes: slot=ip:port@mac,...")
+	fwdPeersSpec := fs.String("fwd-peers", "", "optional comma-separated XDP forward routes: slot=ip:port[@fallback_mac],... (uses Linux bpf_fib_lookup)")
 	autoAdapt := fs.Bool("auto-adapt", false, "enable background plugin-telemetry-driven autonomous micro-updates")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -108,25 +108,29 @@ func cmdSwarmNode(args []string) error {
 			if entry == "" {
 				continue
 			}
-			// format: slot=ip:port@aa:bb:cc:dd:ee:ff
+			// format: slot=ip:port (pure bpf_fib_lookup) or slot=ip:port@aa:bb:cc:dd:ee:ff (FIB + static fallback)
 			eq := strings.IndexByte(entry, '=')
-			at := strings.IndexByte(entry, '@')
-			if eq <= 0 || at <= eq+1 {
-				return fmt.Errorf("invalid --fwd-peers entry %q (want slot=ip:port@mac)", entry)
+			if eq <= 0 {
+				return fmt.Errorf("invalid --fwd-peers entry %q (want slot=ip:port[@mac])", entry)
 			}
 			slotN, err := strconv.ParseUint(entry[:eq], 10, 32)
 			if err != nil {
 				return fmt.Errorf("parse fwd peer slot in %q: %w", entry, err)
 			}
-			ua, err := net.ResolveUDPAddr("udp4", entry[eq+1:at])
+			addrPart := entry[eq+1:]
+			var dstMAC net.HardwareAddr
+			if at := strings.IndexByte(addrPart, '@'); at > 0 {
+				dstMAC, err = net.ParseMAC(addrPart[at+1:])
+				if err != nil {
+					return fmt.Errorf("parse fwd peer MAC in %q: %w", entry, err)
+				}
+				addrPart = addrPart[:at]
+			}
+			ua, err := net.ResolveUDPAddr("udp4", addrPart)
 			if err != nil {
 				return fmt.Errorf("parse fwd peer addr in %q: %w", entry, err)
 			}
-			dstMAC, err := net.ParseMAC(entry[at+1:])
-			if err != nil {
-				return fmt.Errorf("parse fwd peer MAC in %q: %w", entry, err)
-			}
-			if err := runner.SetForwardPeer(uint32(slotN), ua.IP, uint16(ua.Port), dstMAC, ifc.HardwareAddr); err != nil {
+			if err := runner.SetForwardPeer(uint32(slotN), ua.IP, uint16(ua.Port), dstMAC, ifc.HardwareAddr, true); err != nil {
 				return fmt.Errorf("set forward peer slot %d: %w", slotN, err)
 			}
 		}

@@ -122,6 +122,7 @@ struct v2_plugin_cfg {
     __u32 active;
     __u32 param0;
     __u32 param1;
+    __u32 param2;       /* optional secondary parameter (e.g. dual-signature DPI in mod_pattern_guard) */
     __u32 hits;
     __u32 anomaly_hits;
     __u32 ewma_score;   /* fixed-point Q8 (score * 256) */
@@ -134,11 +135,12 @@ struct v2_plugin_cfg {
 /* Peer L2/L3 route entry for zero-copy XDP-to-XDP latent tensor forwarding (OP_SWARM_FORWARD). */
 struct v2_peer_route {
     __u32 active;
-    __u32 dst_ip;       /* IPv4 address in network byte order */
-    __u16 dst_port;     /* UDP port in network byte order */
-    __u8  dst_mac[6];
-    __u8  src_mac[6];
-    __u16 pad;
+    __u32 dst_ip;       /* target peer IPv4 address in network byte order */
+    __u16 dst_port;     /* target peer UDP port in network byte order */
+    __u8  dst_mac[6];   /* optional static fallback next-hop MAC (zeroed = pure bpf_fib_lookup) */
+    __u8  src_mac[6];   /* optional static fallback egress MAC */
+    __u8  use_fib;      /* 1 = live kernel bpf_fib_lookup() for same-L2 & cross-subnet L3 routing */
+    __u8  pad;
 };
 
 static __always_inline __s8 v2_clamp_s8(__s32 v) {

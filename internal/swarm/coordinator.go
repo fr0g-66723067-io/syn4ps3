@@ -95,7 +95,7 @@ type NodeLockReport struct {
 	Error       string `json:"error,omitempty"`
 }
 
-// NodeKVDigestReport summarizes a node's binary KV replication mesh state and convergence digest.
+// NodeKVDigestReport summarizes a node's binary KV replication mesh state, bucketed repair & GC stats.
 type NodeKVDigestReport struct {
 	Node               string `json:"node"`
 	LiveKeys           uint32 `json:"live_keys"`
@@ -106,19 +106,23 @@ type NodeKVDigestReport struct {
 	SyncApplied        uint64 `json:"sync_applied"`
 	AuthRejected       uint64 `json:"auth_rejected"`
 	AntiEntropyRepairs uint64 `json:"anti_entropy_repairs"`
+	KeysRepaired       uint64 `json:"keys_repaired"`
 	BlobsReceived      uint64 `json:"blobs_received"`
+	AssembliesTracked  uint32 `json:"assemblies_tracked"`
+	EvictedEntries     uint64 `json:"evicted_entries"`
 	PeerCount          uint32 `json:"peer_count"`
 	TotalRTTUS         int64  `json:"total_rtt_us"`
 	Error              string `json:"error,omitempty"`
 }
 
 // KernelForwardReport captures a zero-copy XDP-to-XDP 2-node triangular neural inference
-// (coord -> SourceNode XDP -> TargetNode XDP -> coord) with zero userspace hops on either node.
+// (coord -> SourceNode XDP -> TargetNode XDP -> coord) across L2 or routed L3 subnets.
 type KernelForwardReport struct {
 	SourceNode     string  `json:"source_node"`
 	TargetNode     string  `json:"target_node"`
 	ReplyFromIP    string  `json:"reply_from_ip"`
 	HoppedInKernel bool    `json:"hopped_in_kernel"`
+	FIBRouted      bool    `json:"fib_routed"`
 	ACKVerified    bool    `json:"ack_verified"`
 	Hop1Pred       uint8   `json:"hop1_pred"`
 	Hop1Conf       uint8   `json:"hop1_conf"`
@@ -164,6 +168,57 @@ type pendingKey struct {
 	taskSeq uint32
 }
 
+// replayWindow implements an O(1)-memory 256-sequence sliding anti-replay bitmap per node
+// (40 bytes/node forever, eliminating unbounded replay-history memory growth).
+type replayWindow struct {
+	init   bool
+	maxSeq uint32
+	bits   [4]uint64
+}
+
+func (rw *replayWindow) seenOrOld(seq uint32) bool {
+	if !rw.init {
+		return false
+	}
+	if seq > rw.maxSeq {
+		return false
+	}
+	diff := rw.maxSeq - seq
+	if diff >= 256 {
+		return true // older than 256-seq replay window
+	}
+	return (rw.bits[diff/64] & (1 << (diff % 64))) != 0
+}
+
+func (rw *replayWindow) mark(seq uint32) {
+	if !rw.init {
+		rw.init = true
+		rw.maxSeq = seq
+		rw.bits = [4]uint64{1, 0, 0, 0}
+		return
+	}
+	if seq > rw.maxSeq {
+		shift := seq - rw.maxSeq
+		if shift >= 256 {
+			rw.bits = [4]uint64{1, 0, 0, 0}
+		} else {
+			for s := uint32(0); s < shift; s++ {
+				rw.bits[3] = (rw.bits[3] << 1) | (rw.bits[2] >> 63)
+				rw.bits[2] = (rw.bits[2] << 1) | (rw.bits[1] >> 63)
+				rw.bits[1] = (rw.bits[1] << 1) | (rw.bits[0] >> 63)
+				rw.bits[0] <<= 1
+			}
+			rw.bits[0] |= 1
+		}
+		rw.maxSeq = seq
+		return
+	}
+	diff := rw.maxSeq - seq
+	if diff < 256 {
+		rw.bits[diff/64] |= 1 << (diff % 64)
+	}
+}
+
 // Coordinator fans out SipHash-authenticated binary OP_SWARM_INTENT & OP_PLUGIN_EXEC frames
 // across a swarm of XDP nodes in parallel and cryptographically verifies both XDP_TX ACKs
 // and SipHash-signed 264-byte binary SwarmResult datagrams.
@@ -177,16 +232,16 @@ type Coordinator struct {
 
 	taskSeq atomic.Uint32
 
-	xdpVerified    atomic.Uint64
-	xdpRejected    atomic.Uint64
-	resVerified    atomic.Uint64
-	resAuthRej     atomic.Uint64
-	resReplayRej   atomic.Uint64
+	xdpVerified  atomic.Uint64
+	xdpRejected  atomic.Uint64
+	resVerified  atomic.Uint64
+	resAuthRej   atomic.Uint64
+	resReplayRej atomic.Uint64
 
-	pendMu    sync.Mutex
-	pending   map[pendingKey]chan wire.SwarmResult
-	delivered map[pendingKey]bool
-	done      chan struct{}
+	pendMu  sync.Mutex
+	pending map[pendingKey]chan wire.SwarmResult
+	replays map[string]*replayWindow
+	done    chan struct{}
 }
 
 func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, retries int) (*Coordinator, error) {
@@ -224,7 +279,7 @@ func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, 
 		replyConn: rconn,
 		replyPort: rport,
 		pending:   make(map[pendingKey]chan wire.SwarmResult),
-		delivered: make(map[pendingKey]bool),
+		replays:   make(map[string]*replayWindow),
 		done:      make(chan struct{}),
 	}
 	// Seed taskSeq from monotonic millisecond clock so restarted coordinators stay strictly
@@ -278,9 +333,15 @@ func (c *Coordinator) recvLoop() {
 			c.resAuthRej.Add(1)
 			continue
 		}
-		key := pendingKey{ip: raddr.IP.String(), taskSeq: res.TaskSeq}
+		ipStr := raddr.IP.String()
+		key := pendingKey{ip: ipStr, taskSeq: res.TaskSeq}
 		c.pendMu.Lock()
-		if c.delivered[key] {
+		rw := c.replays[ipStr]
+		if rw == nil {
+			rw = &replayWindow{}
+			c.replays[ipStr] = rw
+		}
+		if rw.seenOrOld(res.TaskSeq) {
 			c.pendMu.Unlock()
 			c.resReplayRej.Add(1)
 			continue
@@ -288,7 +349,7 @@ func (c *Coordinator) recvLoop() {
 		ch, ok := c.pending[key]
 		if ok {
 			delete(c.pending, key)
-			c.delivered[key] = true
+			rw.mark(res.TaskSeq)
 		}
 		c.pendMu.Unlock()
 		if ok {
@@ -539,14 +600,20 @@ func (c *Coordinator) LoadPlugin(targets []string, slot uint8, moduleName string
 	return c.LoadPluginWithAdapt(targets, slot, moduleName, param0, param1, 0, 0)
 }
 
-// LoadPluginWithAdapt hot-plugs a module with autonomous kernel-space threshold adaptation parameters.
-func (c *Coordinator) LoadPluginWithAdapt(targets []string, slot uint8, moduleName string, param0, param1, adaptThresh, adaptStep uint32) ([]NodeActionReport, error) {
+// LoadPluginWithAdapt hot-plugs a module with autonomous kernel-space threshold adaptation
+// and optional secondary parameter param2 (e.g. dual-signature DPI).
+func (c *Coordinator) LoadPluginWithAdapt(targets []string, slot uint8, moduleName string, param0, param1, adaptThresh, adaptStep uint32, extraParam ...uint32) ([]NodeActionReport, error) {
 	key := fmt.Sprintf("%d:%s", slot&(wire.V2MaxPlugins-1), moduleName)
-	var val [16]byte
+	var param2 uint32
+	if len(extraParam) > 0 {
+		param2 = extraParam[0]
+	}
+	var val [20]byte
 	binary.BigEndian.PutUint32(val[0:4], param0)
 	binary.BigEndian.PutUint32(val[4:8], param1)
 	binary.BigEndian.PutUint32(val[8:12], adaptThresh)
 	binary.BigEndian.PutUint32(val[12:16], adaptStep)
+	binary.BigEndian.PutUint32(val[16:20], param2)
 	operand, err := wire.EncodeBinaryOperand([]byte(key), val[:])
 	if err != nil {
 		return nil, err
@@ -645,9 +712,11 @@ func (c *Coordinator) ExecPlugin(targets []string, slot uint8, payload []byte) (
 				pr.PluginName = "mod_pattern_guard"
 				pr.Fields["matched"] = b[2] == 1
 				pr.Fields["adapt_triggered"] = (b[3] & 0x80) != 0
+				pr.Fields["sig_mask"] = b[3] & 0x03
 				pr.Fields["matches"] = binary.BigEndian.Uint32(b[4:8])
 				pr.Fields["first_offset"] = binary.BigEndian.Uint32(b[8:12])
 				pr.Fields["signature_hex"] = fmt.Sprintf("%08x", binary.BigEndian.Uint32(b[12:16]))
+				pr.Fields["signature2_hex"] = fmt.Sprintf("%08x", binary.BigEndian.Uint32(b[16:20]))
 			case 4:
 				pr.PluginName = "mod_latency_beacon"
 				pr.Fields["ktime_ns"] = binary.BigEndian.Uint64(b[4:12])
@@ -690,6 +759,11 @@ func (c *Coordinator) KVDigest(targets []string) ([]NodeKVDigestReport, error) {
 				if len(raw) >= 68 {
 					d.AntiEntropyRepairs = binary.BigEndian.Uint64(raw[52:60])
 					d.BlobsReceived = binary.BigEndian.Uint64(raw[60:68])
+				}
+				if len(raw) >= 88 {
+					d.KeysRepaired = binary.BigEndian.Uint64(raw[68:76])
+					d.AssembliesTracked = binary.BigEndian.Uint32(raw[76:80])
+					d.EvictedEntries = binary.BigEndian.Uint64(raw[80:88])
 				}
 			}
 		}
@@ -761,6 +835,7 @@ func (c *Coordinator) KernelForward(srcName, dstName string, peerSlot, srcModelI
 			TargetNode:     dstNodes[0].Name,
 			ReplyFromIP:    raddr.IP.String(),
 			HoppedInKernel: resp.Body[12] == 1 && resp.Body[21] == 1,
+			FIBRouted:      resp.Body[22] == 1,
 			ACKVerified:    true,
 			Hop1Pred:       resp.Body[16],
 			Hop1Conf:       resp.Body[17],

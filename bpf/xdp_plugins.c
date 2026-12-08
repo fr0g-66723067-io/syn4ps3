@@ -360,7 +360,7 @@ int mod_xor_cipher(struct xdp_md *ctx) {
     return XDP_TX;
 }
 
-/* ==================== PLUGIN 2: Ad-Hoc Wire-Speed 4-Byte DPI Signature Guard ==================== */
+/* ==================== PLUGIN 2: Ad-Hoc Wire-Speed Dual-Signature 4-Byte DPI Guard ==================== */
 struct pattern_ctx {
     const __u8 *base;
     const void *data_end;
@@ -398,12 +398,14 @@ int mod_pattern_guard(struct xdp_md *ctx) {
 
     __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
     struct v2_plugin_cfg *cfg = bpf_map_lookup_elem(&v2_plugin_cfg_map, &slot);
-    __u32 pat = 0x7f454c46U; /* default "\x7fELF" */
+    __u32 pat1 = 0x7f454c46U; /* default "\x7fELF" */
+    __u32 pat2 = 0;
     __u32 drop_on_match = 0;
     if (cfg) {
         if (cfg->param0 != 0)
-            pat = cfg->param0;
+            pat1 = cfg->param0;
         drop_on_match = cfg->param1;
+        pat2 = cfg->param2;
     }
 
     __u32 plen = ((__u32)msg->body[12] << 8) | (__u32)msg->body[13];
@@ -414,23 +416,42 @@ int mod_pattern_guard(struct xdp_md *ctx) {
         .base     = &msg->body[V2_SWARM_OPERAND_OFF],
         .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
         .len      = plen,
-        .pat      = pat,
+        .pat      = pat1,
     };
     bpf_loop(V2_SWARM_OPERAND_MAX, pattern_cb, &pctx, 0);
 
-    __u8 adapted = plug_record_telemetry(cfg, pctx.matches, pctx.matches > 0 ? 1 : 0);
+    __u32 tot_matches = pctx.matches;
+    __u32 first_off   = pctx.first_off;
+    __u8  sig_mask    = (pctx.matches > 0) ? 1 : 0;
 
-    if (pctx.matches > 0 && drop_on_match != 0)
+    if (pat2 != 0) {
+        pctx.pat       = pat2;
+        pctx.win       = 0;
+        pctx.matches   = 0;
+        pctx.first_off = 0;
+        bpf_loop(V2_SWARM_OPERAND_MAX, pattern_cb, &pctx, 0);
+        if (pctx.matches > 0) {
+            if (tot_matches == 0 || pctx.first_off < first_off)
+                first_off = pctx.first_off;
+            tot_matches += pctx.matches;
+            sig_mask |= 2;
+        }
+    }
+
+    __u8 adapted = plug_record_telemetry(cfg, tot_matches, tot_matches > 0 ? 1 : 0);
+
+    if (tot_matches > 0 && drop_on_match != 0)
         return XDP_DROP;
 
     msg->body[0] = 3; /* plugin_id = mod_pattern_guard */
     msg->body[1] = (__u8)slot;
-    msg->body[2] = (pctx.matches > 0) ? 1 : 0;
-    msg->body[3] = adapted ? 0x80 : 0;
-    plug_write_be32(&msg->body[4],  pctx.matches);
-    plug_write_be32(&msg->body[8],  pctx.first_off);
-    plug_write_be32(&msg->body[12], pat);
-    plug_write_be64(&msg->body[16], 0);
+    msg->body[2] = (tot_matches > 0) ? 1 : 0;
+    msg->body[3] = (__u8)((adapted ? 0x80 : 0) | (sig_mask & 0x03));
+    plug_write_be32(&msg->body[4],  tot_matches);
+    plug_write_be32(&msg->body[8],  first_off);
+    plug_write_be32(&msg->body[12], pat1);
+    plug_write_be32(&msg->body[16], pat2);
+    plug_write_be32(&msg->body[20], 0);
 
     plug_reply_tx(ctx, eth, ip, udp, msg);
     return XDP_TX;

@@ -122,7 +122,7 @@ ip netns exec "${NS_N1}" "${BIN}" swarm-node \
     --auth-key "${AUTH_KEY}" \
     --sync-listen "${IP_N1}:9997" \
     --peers "n2=${IP_N2}:9997" \
-    --fwd-peers "0=${IP_N2}:9998@${MAC_N2}" \
+    --fwd-peers "0=${IP_N2}:9998" \
     --pin-dir "${PIN_N1}" >"${LOG_N1}" 2>&1 &
 PID_N1=$!
 
@@ -134,7 +134,7 @@ ip netns exec "${NS_N2}" "${BIN}" swarm-node \
     --auth-key "${AUTH_KEY}" \
     --sync-listen "${IP_N2}:9997" \
     --peers "n1=${IP_N1}:9997" \
-    --fwd-peers "0=${IP_N1}:9998@${MAC_N1}" \
+    --fwd-peers "0=${IP_N1}:9998" \
     --auto-adapt \
     --pin-dir "${PIN_N2}" >"${LOG_N2}" 2>&1 &
 PID_N2=$!
@@ -212,10 +212,10 @@ for i in range(10):
         "source_model": 0, "target_model": 1, "action": "sys_metrics"
     })
     assert fwd["reply_from_ip"] == ip_n2, f"expected triangular reply directly from {ip_n2}, got {fwd}"
-    assert fwd["hopped_in_kernel"] is True and fwd["ack_verified"] is True, f"kernel forward invalid: {fwd}"
+    assert fwd["hopped_in_kernel"] is True and fwd["fib_routed"] is True and fwd["ack_verified"] is True, f"kernel forward invalid: {fwd}"
     fwd_rtts.append(fwd["total_rtt_us"])
 fwd_rtts.sort()
-print(f"  zero-copy XDP-to-XDP forward (n1->n2->coord): reply_from={fwd['reply_from_ip']} hop1_pred={fwd['hop1_pred']} hop2_pred={fwd['hop2_pred']}({fwd['hop2_class']}) median_rtt={fwd_rtts[len(fwd_rtts)//2]}us vs userspace_relay={rel['relay_rtt_us']}us")
+print(f"  zero-copy XDP-to-XDP forward (n1->n2->coord): reply_from={fwd['reply_from_ip']} fib_routed=True hop1_pred={fwd['hop1_pred']} hop2_pred={fwd['hop2_pred']}({fwd['hop2_class']}) median_rtt={fwd_rtts[len(fwd_rtts)//2]}us vs userspace_relay={rel['relay_rtt_us']}us")
 
 # --- Track 3a: Peer-to-peer binary SYNK KV replication + distributed quorum locking ---
 kvp = call_tool(8, "swarm_kv", {"nodes": ["n1"], "op": "put", "key": "swarm_epoch", "value": "epoch-77"})
@@ -264,13 +264,17 @@ auto_audit_on_n1 = call_tool(154, "swarm_kv", {"nodes": ["n1"], "op": "get", "ke
 assert auto_audit_on_n1[0]["actuator_status"] == 0 and "updates=1" in auto_audit_on_n1[0]["data_utf8"], f"n2 auto-adapt audit missing on n1: {auto_audit_on_n1}"
 print(f"  unattended --auto-adapt (n2): fired autonomously (active_slot=1 conf={tel_n2[0]['conf_threshold']} updates={tel_n2[0]['micro_updates']}), audit replicated to n1='{auto_audit_on_n1[0]['data_utf8']}'")
 
-# --- Optimized mod_pattern_guard + mod_xor_cipher + mod_latency_beacon ---
-call_tool(16, "swarm_plugin_load", {"nodes": ["n1"], "slot": 1, "module": "mod_pattern_guard", "param0": 0x7f454c46, "param1": 0})
+# --- Dual-signature mod_pattern_guard (\x7fELF + MZ\x90\x00) + mod_xor_cipher ---
+call_tool(16, "swarm_plugin_load", {"nodes": ["n1"], "slot": 1, "module": "mod_pattern_guard", "param0": 0x7f454c46, "param1": 0, "param2": 0x4d5a9000})
 pat_miss = call_tool(17, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 1, "payload": "normal-benign-traffic-payload"})
 elf_hex = ("00" * 12) + "7f454c46" + ("11" * 16)
-pat_hit = call_tool(18, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 1, "payload_hex": elf_hex})
-assert pat_miss[0]["fields"]["matched"] is False and pat_hit[0]["fields"]["matched"] is True and pat_hit[0]["fields"]["first_offset"] == 12
-print(f"  mod_pattern_guard(slot 1): benign=False, ELF@offset=12 (rtt={pat_hit[0]['rtt_us']}us)")
+pe_hex = ("00" * 6) + "4d5a9000" + ("22" * 10)
+pat_hit1 = call_tool(18, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 1, "payload_hex": elf_hex})
+pat_hit2 = call_tool(181, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 1, "payload_hex": pe_hex})
+assert pat_miss[0]["fields"]["matched"] is False
+assert pat_hit1[0]["fields"]["matched"] is True and pat_hit1[0]["fields"]["first_offset"] == 12 and pat_hit1[0]["fields"]["sig_mask"] == 1
+assert pat_hit2[0]["fields"]["matched"] is True and pat_hit2[0]["fields"]["first_offset"] == 6 and pat_hit2[0]["fields"]["sig_mask"] == 2
+print(f"  dual-sig mod_pattern_guard(slot 1): benign=False, ELF@12(mask=1), PE-MZ@6(mask=2) (rtt={pat_hit2[0]['rtt_us']}us)")
 
 call_tool(19, "swarm_plugin_load", {"nodes": ["n2"], "slot": 2, "module": "mod_xor_cipher", "param0": 0x5A})
 src_msg = b"SYN4PS3-XDP-XOR"

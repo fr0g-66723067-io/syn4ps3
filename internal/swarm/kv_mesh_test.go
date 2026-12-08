@@ -3,6 +3,7 @@ package swarm
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -235,5 +236,100 @@ func TestKVMeshAntiEntropyColdRejoinAndBlobSync(t *testing.T) {
 	defer blobMu.Unlock()
 	if gotName != "weights-m0.bin" || gotKind != wire.BlobKindModel || gotModel != 0 || !bytes.Equal(gotData, payload) {
 		t.Fatalf("received blob mismatch: name=%q kind=%d model=%d len=%d", gotName, gotKind, gotModel, len(gotData))
+	}
+}
+
+func TestKVMeshBucketedAntiEntropyAndBoundedGC(t *testing.T) {
+	k0, k1, err := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allocAddr := func() string {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := c.LocalAddr().String()
+		c.Close()
+		return a
+	}
+	a1, a2 := allocAddr(), allocAddr()
+	peers := []PeerSyncEndpoint{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
+
+	m1, err := NewKVMesh("n1", a1, peers, k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m1.Close()
+
+	m2, err := NewKVMesh("n2", a2, peers, k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+
+	// Seed 160 identical keys on both nodes directly (no drift yet)
+	for i := 0; i < 160; i++ {
+		k := fmt.Sprintf("dataset:item:%04d", i)
+		v := []byte(fmt.Sprintf("v-%04d", i))
+		m1.applyRemoteKV(k, v, uint64(i+1), "seed", false)
+		m2.applyRemoteKV(k, v, uint64(i+1), "seed", false)
+	}
+	if m1.Stats().StateDigest != m2.Stats().StateDigest {
+		t.Fatalf("expected identical seeded digests")
+	}
+
+	// Inject 1 divergent key ONLY into m1's local map (bypassing immediate Put broadcast)
+	m1.applyRemoteKV("dataset:divergent:only-one", []byte("healed"), 500, "n1", false)
+	m1.TriggerGossip()
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if m1.Stats().StateDigest == m2.Stats().StateDigest {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	st1 := m1.Stats()
+	if st1.StateDigest != m2.Stats().StateDigest {
+		t.Fatalf("bucketed anti-entropy did not converge: m1=%+v m2=%+v", st1, m2.Stats())
+	}
+	// Proves ONLY the 1 divergent bucket (~10 keys out of 161) was replayed, NOT the full 161-key map!
+	if st1.KeysRepaired == 0 || st1.KeysRepaired >= 40 {
+		t.Fatalf("expected selective 1-bucket repair (<40 keys out of 161), got KeysRepaired=%d", st1.KeysRepaired)
+	}
+
+	// Test bounded-memory GC sweeper: completed/incomplete blob assemblies, tombstones, locks, adapt:hist:*
+	m2.SetRetention(20*time.Millisecond, 10*time.Millisecond, 20*time.Millisecond, 20*time.Millisecond, 2)
+	past := time.Now().Add(-100 * time.Millisecond)
+	m2.blobMu.Lock()
+	m2.assemblies["done-old"] = &blobAssembly{completed: true, updatedAt: past}
+	m2.assemblies["partial-old"] = &blobAssembly{completed: false, updatedAt: past}
+	m2.assemblies["fresh-1"] = &blobAssembly{completed: true, updatedAt: time.Now()}
+	m2.assemblies["fresh-2"] = &blobAssembly{completed: true, updatedAt: time.Now().Add(time.Millisecond)}
+	m2.assemblies["fresh-3"] = &blobAssembly{completed: true, updatedAt: time.Now().Add(2 * time.Millisecond)}
+	m2.blobMu.Unlock()
+
+	m2.mu.Lock()
+	m2.kv["tomb:old"] = kvEntry{Deleted: true, Lamport: 999, UpdatedAt: past}
+	m2.kv["adapt:hist:old"] = kvEntry{Value: []byte("old"), Lamport: 1000, UpdatedAt: past}
+	m2.locks["expired-lock"] = lockEntry{Holder: "n1", Token: 1, ExpiresAt: past}
+	m2.mu.Unlock()
+
+	evicted := m2.Sweep(time.Now())
+	if evicted < 6 {
+		t.Fatalf("expected >=6 evicted entries (2 expired assemblies + 1 cap overflow + 1 tombstone + 1 history + 1 lock), got %d", evicted)
+	}
+	if m2.Stats().AssembliesTracked != 2 {
+		t.Fatalf("expected hard cap AssembliesTracked==2, got %d", m2.Stats().AssembliesTracked)
+	}
+	m2.mu.RLock()
+	_, hasTomb := m2.kv["tomb:old"]
+	_, hasHist := m2.kv["adapt:hist:old"]
+	_, hasLock := m2.locks["expired-lock"]
+	m2.mu.RUnlock()
+	if hasTomb || hasHist || hasLock {
+		t.Fatalf("GC failed to sweep stale entries: tomb=%v hist=%v lock=%v", hasTomb, hasHist, hasLock)
 	}
 }

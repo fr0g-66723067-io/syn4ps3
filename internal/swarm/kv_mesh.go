@@ -21,11 +21,24 @@ type PeerSyncEndpoint struct {
 	udp  *net.UDPAddr
 }
 
+const (
+	// KVMeshBuckets partitions the SYNK keyspace into 16 deterministic buckets for
+	// hierarchical anti-entropy repair (only divergent buckets are retransmitted).
+	KVMeshBuckets = 16
+
+	defaultCompletedAssemblyTTL  = 60 * time.Second
+	defaultIncompleteAssemblyTTL = 15 * time.Second
+	defaultTombstoneTTL          = 5 * time.Minute
+	defaultHistoryTTL            = 10 * time.Minute
+	defaultMaxAssemblies         = 256
+)
+
 type kvEntry struct {
-	Value   []byte
-	Lamport uint64
-	Origin  string
-	Deleted bool
+	Value     []byte
+	Lamport   uint64
+	Origin    string
+	Deleted   bool
+	UpdatedAt time.Time
 }
 
 type lockEntry struct {
@@ -44,7 +57,7 @@ type LockDecision struct {
 	RemainingMS uint32 `json:"remaining_ms"`
 }
 
-// KVMeshStats summarizes live peer-to-peer binary replication, anti-entropy & blob telemetry.
+// KVMeshStats summarizes live peer-to-peer binary replication, bucketed anti-entropy & GC telemetry.
 type KVMeshStats struct {
 	NodeID             string `json:"node_id"`
 	LiveKeys           uint32 `json:"live_keys"`
@@ -55,7 +68,10 @@ type KVMeshStats struct {
 	SyncApplied        uint64 `json:"sync_applied"`
 	AuthRejected       uint64 `json:"auth_rejected"`
 	AntiEntropyRepairs uint64 `json:"anti_entropy_repairs"`
+	KeysRepaired       uint64 `json:"keys_repaired"`
 	BlobsReceived      uint64 `json:"blobs_received"`
+	AssembliesTracked  uint32 `json:"assemblies_tracked"`
+	EvictedEntries     uint64 `json:"evicted_entries"`
 	PeerCount          uint32 `json:"peer_count"`
 }
 
@@ -88,12 +104,20 @@ type KVMesh struct {
 	peers  []PeerSyncEndpoint
 	conn   *net.UDPConn
 
-	msgSeq     atomic.Uint32
-	sentCnt    atomic.Uint64
-	appCnt     atomic.Uint64
-	authRej    atomic.Uint64
-	aeRepairs  atomic.Uint64
-	blobsRecv  atomic.Uint64
+	msgSeq      atomic.Uint32
+	sentCnt     atomic.Uint64
+	appCnt      atomic.Uint64
+	authRej     atomic.Uint64
+	aeRepairs   atomic.Uint64
+	keysRep     atomic.Uint64
+	blobsRecv   atomic.Uint64
+	evictedCnt  atomic.Uint64
+
+	completedTTL  time.Duration
+	incompleteTTL time.Duration
+	tombstoneTTL  time.Duration
+	historyTTL    time.Duration
+	maxAssemblies int
 
 	mu        sync.RWMutex
 	lamport   uint64
@@ -146,18 +170,23 @@ func NewKVMesh(nodeID, listenAddr string, peers []PeerSyncEndpoint, k0, k1 uint6
 	}
 
 	m := &KVMesh{
-		nodeID:      nodeID,
-		k0:          k0,
-		k1:          k1,
-		peers:       resolved,
-		conn:        conn,
-		kv:          make(map[string]kvEntry),
-		locks:       make(map[string]lockEntry),
-		votes:       make(map[uint32]chan lockVote),
-		lastSyncReq: make(map[string]time.Time),
-		assemblies:  make(map[string]*blobAssembly),
-		blobAcks:    make(map[uint64]chan string),
-		done:        make(chan struct{}),
+		nodeID:        nodeID,
+		k0:            k0,
+		k1:            k1,
+		peers:         resolved,
+		conn:          conn,
+		completedTTL:  defaultCompletedAssemblyTTL,
+		incompleteTTL: defaultIncompleteAssemblyTTL,
+		tombstoneTTL:  defaultTombstoneTTL,
+		historyTTL:    defaultHistoryTTL,
+		maxAssemblies: defaultMaxAssemblies,
+		kv:            make(map[string]kvEntry),
+		locks:         make(map[string]lockEntry),
+		votes:         make(map[uint32]chan lockVote),
+		lastSyncReq:   make(map[string]time.Time),
+		assemblies:    make(map[string]*blobAssembly),
+		blobAcks:      make(map[uint64]chan string),
+		done:          make(chan struct{}),
 	}
 	if conn != nil {
 		go m.recvLoop()
@@ -165,6 +194,7 @@ func NewKVMesh(nodeID, listenAddr string, peers []PeerSyncEndpoint, k0, k1 uint6
 			go m.antiEntropyLoop()
 		}
 	}
+	go m.maintenanceLoop()
 	return m, nil
 }
 
@@ -188,18 +218,181 @@ func (m *KVMesh) antiEntropyLoop() {
 	}
 }
 
-// TriggerGossip broadcasts a signed 64-bit state digest to all peers to heal any missed updates.
+// SetRetention overrides GC TTLs and assembly caps (useful for tuning or fast deterministic tests).
+func (m *KVMesh) SetRetention(completedAssemblyTTL, incompleteAssemblyTTL, tombstoneTTL, historyTTL time.Duration, maxAssemblies int) {
+	m.blobMu.Lock()
+	if completedAssemblyTTL > 0 {
+		m.completedTTL = completedAssemblyTTL
+	}
+	if incompleteAssemblyTTL > 0 {
+		m.incompleteTTL = incompleteAssemblyTTL
+	}
+	if maxAssemblies > 0 {
+		m.maxAssemblies = maxAssemblies
+	}
+	m.blobMu.Unlock()
+
+	m.mu.Lock()
+	if tombstoneTTL > 0 {
+		m.tombstoneTTL = tombstoneTTL
+	}
+	if historyTTL > 0 {
+		m.historyTTL = historyTTL
+	}
+	m.mu.Unlock()
+}
+
+func (m *KVMesh) maintenanceLoop() {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.done:
+			return
+		case now := <-ticker.C:
+			m.Sweep(now)
+		}
+	}
+}
+
+// Sweep enforces bounded memory across blob assembly markers, expired locks, old tombstones,
+// and historical adaptation audit keys.
+func (m *KVMesh) Sweep(now time.Time) uint64 {
+	var evicted uint64
+
+	// 1. Blob assembly TTL + hard cap eviction
+	m.blobMu.Lock()
+	for k, asm := range m.assemblies {
+		ttl := m.incompleteTTL
+		if asm.completed {
+			ttl = m.completedTTL
+		}
+		if now.Sub(asm.updatedAt) >= ttl {
+			delete(m.assemblies, k)
+			evicted++
+		}
+	}
+	for len(m.assemblies) > m.maxAssemblies {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, asm := range m.assemblies {
+			if first || asm.updatedAt.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = asm.updatedAt
+				first = false
+			}
+		}
+		if oldestKey != "" {
+			delete(m.assemblies, oldestKey)
+			evicted++
+		} else {
+			break
+		}
+	}
+	m.blobMu.Unlock()
+
+	// 2. Expired locks, compacted tombstones, and historical adapt:hist:* keys
+	m.mu.Lock()
+	for name, l := range m.locks {
+		if !now.Before(l.ExpiresAt) {
+			delete(m.locks, name)
+			evicted++
+		}
+	}
+	for k, e := range m.kv {
+		if e.Deleted && !e.UpdatedAt.IsZero() && now.Sub(e.UpdatedAt) >= m.tombstoneTTL {
+			delete(m.kv, k)
+			evicted++
+		} else if !e.Deleted && len(k) > 11 && k[:11] == "adapt:hist:" && !e.UpdatedAt.IsZero() && now.Sub(e.UpdatedAt) >= m.historyTTL {
+			delete(m.kv, k)
+			evicted++
+		}
+	}
+	m.mu.Unlock()
+
+	// 3. Stale rate-limit entries
+	m.aeMu.Lock()
+	for peer, ts := range m.lastSyncReq {
+		if now.Sub(ts) > time.Minute {
+			delete(m.lastSyncReq, peer)
+		}
+	}
+	m.aeMu.Unlock()
+
+	if evicted > 0 {
+		m.evictedCnt.Add(evicted)
+	}
+	return evicted
+}
+
+func keyBucket(key string) uint8 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return uint8(h & (KVMeshBuckets - 1))
+}
+
+func (m *KVMesh) computeBucketDigests() (root uint64, buckets [KVMeshBuckets]uint32, liveCount uint32, lamport uint64) {
+	var perBucket [KVMeshBuckets][]string
+	m.mu.RLock()
+	for k, e := range m.kv {
+		if !e.Deleted {
+			b := keyBucket(k)
+			perBucket[b] = append(perBucket[b], k)
+			liveCount++
+		}
+	}
+	lamport = m.lamport
+	for b := 0; b < KVMeshBuckets; b++ {
+		if len(perBucket[b]) == 0 {
+			buckets[b] = 0
+			continue
+		}
+		sort.Strings(perBucket[b])
+		var raw []byte
+		for _, k := range perBucket[b] {
+			e := m.kv[k]
+			var hdr [12]byte
+			binary.BigEndian.PutUint16(hdr[0:2], uint16(len(k)))
+			binary.BigEndian.PutUint16(hdr[2:4], uint16(len(e.Value)))
+			binary.BigEndian.PutUint64(hdr[4:12], e.Lamport)
+			raw = append(raw, hdr[:]...)
+			raw = append(raw, k...)
+			raw = append(raw, e.Value...)
+		}
+		buckets[b] = uint32(wire.SipHash24(m.k0, m.k1, raw))
+	}
+	m.mu.RUnlock()
+
+	var rootBuf [KVMeshBuckets * 4]byte
+	for b := 0; b < KVMeshBuckets; b++ {
+		binary.BigEndian.PutUint32(rootBuf[b*4:b*4+4], buckets[b])
+	}
+	root = wire.SipHash24(m.k0, m.k1, rootBuf[:])
+	return root, buckets, liveCount, lamport
+}
+
+// TriggerGossip broadcasts a signed hierarchical digest (64-bit root + 16 x 32-bit bucket digests)
+// so peers identify and repair only divergent keyspace buckets.
 func (m *KVMesh) TriggerGossip() {
 	if m.conn == nil || len(m.peers) == 0 {
 		return
 	}
-	st := m.Stats()
+	root, buckets, _, lamport := m.computeBucketDigests()
+	var bval [KVMeshBuckets * 4]byte
+	for b := 0; b < KVMeshBuckets; b++ {
+		binary.BigEndian.PutUint32(bval[b*4:b*4+4], buckets[b])
+	}
 	m.broadcast(wire.KVSyncMsg{
 		Op:        wire.KVSyncOpDigest,
 		MsgID:     m.msgSeq.Add(1),
-		LamportTS: st.LamportTS,
-		Token:     st.StateDigest,
+		LamportTS: lamport,
+		Token:     root,
 		OriginID:  m.nodeID,
+		Val:       bval[:],
 	})
 }
 
@@ -359,8 +552,20 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		m.mu.Unlock()
 
 	case wire.KVSyncOpDigest:
-		local := m.Stats()
-		if msg.Token != local.StateDigest {
+		localRoot, localBuckets, _, lamport := m.computeBucketDigests()
+		if msg.Token != localRoot {
+			var diffMask uint16
+			if len(msg.Val) >= KVMeshBuckets*4 {
+				for b := 0; b < KVMeshBuckets; b++ {
+					remoteB := binary.BigEndian.Uint32(msg.Val[b*4 : b*4+4])
+					if remoteB != localBuckets[b] {
+						diffMask |= 1 << uint(b)
+					}
+				}
+			}
+			if diffMask == 0 {
+				diffMask = 0xFFFF
+			}
 			m.aeMu.Lock()
 			last := m.lastSyncReq[msg.OriginID]
 			allow := time.Since(last) >= 60*time.Millisecond
@@ -372,23 +577,30 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 				_ = m.sendTo(raddr, wire.KVSyncMsg{
 					Op:        wire.KVSyncOpSyncReq,
 					MsgID:     m.msgSeq.Add(1),
-					LamportTS: local.LamportTS,
-					Token:     local.StateDigest,
+					LamportTS: lamport,
+					Token:     uint64(diffMask),
 					OriginID:  m.nodeID,
 				})
 			}
 		}
 
 	case wire.KVSyncOpSyncReq:
-		// Replay all known LWW entries (live + tombstones) so lagging/rejoined peer heals cleanly
+		// Replay ONLY LWW entries belonging to the divergent buckets requested in diffMask
+		diffMask := uint16(msg.Token)
+		if diffMask == 0 {
+			diffMask = 0xFFFF
+		}
 		m.mu.RLock()
-		snapshot := make(map[string]kvEntry, len(m.kv))
+		snapshot := make(map[string]kvEntry)
 		for k, e := range m.kv {
-			snapshot[k] = kvEntry{
-				Value:   append([]byte(nil), e.Value...),
-				Lamport: e.Lamport,
-				Origin:  e.Origin,
-				Deleted: e.Deleted,
+			if (diffMask & (1 << keyBucket(k))) != 0 {
+				snapshot[k] = kvEntry{
+					Value:     append([]byte(nil), e.Value...),
+					Lamport:   e.Lamport,
+					Origin:    e.Origin,
+					Deleted:   e.Deleted,
+					UpdatedAt: e.UpdatedAt,
+				}
 			}
 		}
 		m.mu.RUnlock()
@@ -408,6 +620,7 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		}
 		if len(snapshot) > 0 {
 			m.aeRepairs.Add(1)
+			m.keysRep.Add(uint64(len(snapshot)))
 		}
 
 	case wire.KVSyncOpBlobChunk:
@@ -507,10 +720,11 @@ func (m *KVMesh) applyRemoteKV(key string, val []byte, ts uint64, origin string,
 	cur, ok := m.kv[key]
 	if !ok || ts > cur.Lamport || (ts == cur.Lamport && origin > cur.Origin) {
 		m.kv[key] = kvEntry{
-			Value:   append([]byte(nil), val...),
-			Lamport: ts,
-			Origin:  origin,
-			Deleted: deleted,
+			Value:     append([]byte(nil), val...),
+			Lamport:   ts,
+			Origin:    origin,
+			Deleted:   deleted,
+			UpdatedAt: time.Now(),
 		}
 		m.appCnt.Add(1)
 	}
@@ -524,10 +738,11 @@ func (m *KVMesh) Put(key string, val []byte) uint64 {
 	m.lamport++
 	ts := m.lamport
 	m.kv[key] = kvEntry{
-		Value:   append([]byte(nil), val...),
-		Lamport: ts,
-		Origin:  m.nodeID,
-		Deleted: false,
+		Value:     append([]byte(nil), val...),
+		Lamport:   ts,
+		Origin:    m.nodeID,
+		Deleted:   false,
+		UpdatedAt: time.Now(),
 	}
 	m.mu.Unlock()
 
@@ -548,9 +763,10 @@ func (m *KVMesh) Delete(key string) uint64 {
 	m.lamport++
 	ts := m.lamport
 	m.kv[key] = kvEntry{
-		Lamport: ts,
-		Origin:  m.nodeID,
-		Deleted: true,
+		Lamport:   ts,
+		Origin:    m.nodeID,
+		Deleted:   true,
+		UpdatedAt: time.Now(),
 	}
 	m.mu.Unlock()
 
@@ -766,52 +982,39 @@ func (m *KVMesh) LockStatus(name string) LockDecision {
 	}
 }
 
-// Stats computes live replication telemetry and a deterministic 64-bit SipHash-2-4 digest
-// across all sorted live KV entries so convergence can be verified bit-for-bit.
+// Stats computes live replication telemetry and a deterministic 64-bit SipHash-2-4 hierarchical
+// root digest across all 16 buckets so convergence can be verified bit-for-bit.
 func (m *KVMesh) Stats() KVMeshStats {
 	now := time.Now()
+	root, _, liveCount, lamport := m.computeBucketDigests()
+
 	m.mu.RLock()
-	keys := make([]string, 0, len(m.kv))
-	for k, e := range m.kv {
-		if !e.Deleted {
-			keys = append(keys, k)
-		}
-	}
-	sort.Strings(keys)
-
-	var raw []byte
-	for _, k := range keys {
-		e := m.kv[k]
-		var lenHdr [12]byte
-		binary.BigEndian.PutUint16(lenHdr[0:2], uint16(len(k)))
-		binary.BigEndian.PutUint16(lenHdr[2:4], uint16(len(e.Value)))
-		binary.BigEndian.PutUint64(lenHdr[4:12], e.Lamport)
-		raw = append(raw, lenHdr[:]...)
-		raw = append(raw, k...)
-		raw = append(raw, e.Value...)
-	}
-
 	var activeLocks uint32
 	for _, l := range m.locks {
 		if l.Holder != "" && now.Before(l.ExpiresAt) {
 			activeLocks++
 		}
 	}
-	lamport := m.lamport
 	m.mu.RUnlock()
 
-	digest := wire.SipHash24(m.k0, m.k1, raw)
+	m.blobMu.Lock()
+	asmCount := uint32(len(m.assemblies))
+	m.blobMu.Unlock()
+
 	return KVMeshStats{
 		NodeID:             m.nodeID,
-		LiveKeys:           uint32(len(keys)),
+		LiveKeys:           liveCount,
 		ActiveLocks:        activeLocks,
 		LamportTS:          lamport,
-		StateDigest:        digest,
+		StateDigest:        root,
 		SyncSent:           m.sentCnt.Load(),
 		SyncApplied:        m.appCnt.Load(),
 		AuthRejected:       m.authRej.Load(),
 		AntiEntropyRepairs: m.aeRepairs.Load(),
+		KeysRepaired:       m.keysRep.Load(),
 		BlobsReceived:      m.blobsRecv.Load(),
+		AssembliesTracked:  asmCount,
+		EvictedEntries:     m.evictedCnt.Load(),
 		PeerCount:          uint32(len(m.peers)),
 	}
 }

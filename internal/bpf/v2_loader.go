@@ -46,6 +46,7 @@ const (
 	v2StatPluginCall   uint32 = 16
 	v2StatPluginMiss   uint32 = 17
 	v2StatXDPFwd       uint32 = 18
+	v2StatFIBHit       uint32 = 19
 
 	v2EventSize      = 32
 	v2SwarmEventSize = 216
@@ -98,6 +99,7 @@ type V2Stats struct {
 	PluginCalls   uint64 `json:"plugin_calls"`
 	PluginMisses  uint64 `json:"plugin_misses"`
 	XDPForward    uint64 `json:"xdp_forward"`
+	FIBHits       uint64 `json:"fib_hits"`
 }
 
 // SwarmEvent is a decoded 216-byte binary dispatch record streamed from XDP v2_swarm_rb
@@ -427,6 +429,9 @@ func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
 		return s, err
 	}
 	if s.XDPForward, err = sum(v2StatXDPFwd); err != nil {
+		return s, err
+	}
+	if s.FIBHits, err = sum(v2StatFIBHit); err != nil {
 		return s, err
 	}
 	return s, nil

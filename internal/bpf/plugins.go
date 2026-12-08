@@ -57,10 +57,15 @@ func (r *V2Runner) LoadPlugin(slot uint32, moduleName string, param0, param1 uin
 }
 
 // LoadPluginWithAdapt hot-plugs a plugin module with optional autonomous in-kernel
-// model-threshold adaptation parameters (adaptThresh anomalies -> +adaptStep conf_threshold).
-func (r *V2Runner) LoadPluginWithAdapt(slot uint32, moduleName string, param0, param1, adaptThresh, adaptStep uint32) error {
+// model-threshold adaptation parameters (adaptThresh anomalies -> +adaptStep conf_threshold)
+// and optional secondary parameter param2 (e.g. dual-signature DPI).
+func (r *V2Runner) LoadPluginWithAdapt(slot uint32, moduleName string, param0, param1, adaptThresh, adaptStep uint32, extraParam ...uint32) error {
 	if slot >= wire.V2MaxPlugins {
 		return fmt.Errorf("plugin slot %d out of range [0..%d]", slot, wire.V2MaxPlugins-1)
+	}
+	var param2 uint32
+	if len(extraParam) > 0 {
+		param2 = extraParam[0]
 	}
 	spec, err := loadXdpplug()
 	if err != nil {
@@ -101,6 +106,7 @@ func (r *V2Runner) LoadPluginWithAdapt(slot uint32, moduleName string, param0, p
 		Active:      1,
 		Param0:      param0,
 		Param1:      param1,
+		Param2:      param2,
 		AdaptThresh: adaptThresh,
 		AdaptStep:   adaptStep,
 	}
@@ -237,8 +243,10 @@ func (r *V2Runner) ApplyMicroUpdate(modelID, neuron uint8, w3Delta [nn.V2H2Dim]i
 const V2ModelRawSize = 2928
 
 // SetForwardPeer installs an L2/L3 peer forwarding entry in v2_peer_map[slot] for zero-copy
-// XDP-to-XDP neural forwarding (OP_SWARM_FORWARD).
-func (r *V2Runner) SetForwardPeer(slot uint32, dstIP net.IP, dstPort uint16, dstMAC, srcMAC net.HardwareAddr) error {
+// XDP-to-XDP neural forwarding (OP_SWARM_FORWARD). When useFIB is true, XDP calls Linux 7.0
+// bpf_fib_lookup() to resolve same-L2 or cross-subnet L3 gateway MACs dynamically; optional
+// dstMAC/srcMAC serve as a static fallback if the neighbor cache is cold.
+func (r *V2Runner) SetForwardPeer(slot uint32, dstIP net.IP, dstPort uint16, dstMAC, srcMAC net.HardwareAddr, useFIB bool) error {
 	if slot >= 8 {
 		return fmt.Errorf("peer slot %d out of range [0..7]", slot)
 	}
@@ -246,21 +254,30 @@ func (r *V2Runner) SetForwardPeer(slot uint32, dstIP net.IP, dstPort uint16, dst
 	if ip4 == nil {
 		return fmt.Errorf("peer dst IP must be IPv4: %v", dstIP)
 	}
-	if len(dstMAC) != 6 || len(srcMAC) != 6 {
-		return fmt.Errorf("peer MACs must be 6 bytes")
+	if !useFIB && (len(dstMAC) != 6 || len(srcMAC) != 6) {
+		return fmt.Errorf("static peer route (useFIB=false) requires 6-byte dstMAC and srcMAC")
 	}
 	if dstPort == 0 {
 		dstPort = wire.V2DefaultPort
 	}
 	var pbe [2]byte
 	binary.BigEndian.PutUint16(pbe[:], dstPort)
+	var fibFlag uint8
+	if useFIB {
+		fibFlag = 1
+	}
 	route := xdpv2V2PeerRoute{
 		Active:  1,
 		DstIp:   binary.NativeEndian.Uint32(ip4),
 		DstPort: binary.NativeEndian.Uint16(pbe[:]),
+		UseFib:  fibFlag,
 	}
-	copy(route.DstMac[:], dstMAC)
-	copy(route.SrcMac[:], srcMAC)
+	if len(dstMAC) == 6 {
+		copy(route.DstMac[:], dstMAC)
+	}
+	if len(srcMAC) == 6 {
+		copy(route.SrcMac[:], srcMAC)
+	}
 	return r.objs.V2PeerMap.Update(&slot, &route, ebpf.UpdateAny)
 }
 

@@ -74,7 +74,8 @@ type xdpv2V2PeerRoute struct {
 	DstPort uint16
 	DstMac  [6]uint8
 	SrcMac  [6]uint8
-	Pad     uint16
+	UseFib  uint8
+	Pad     uint8
 }
 
 type xdpv2V2PluginCfg struct {
@@ -82,6 +83,7 @@ type xdpv2V2PluginCfg struct {
 	Active      uint32
 	Param0      uint32
 	Param1      uint32
+	Param2      uint32
 	Hits        uint32
 	AnomalyHits uint32
 	EwmaScore   uint32

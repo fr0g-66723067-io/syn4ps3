@@ -29,7 +29,8 @@ enum v2_stat_idx {
     V2_STAT_PLUGIN_CALL   = 16,
     V2_STAT_PLUGIN_MISS   = 17,
     V2_STAT_XDP_FWD       = 18,
-    V2_STAT_MAX           = 19,
+    V2_STAT_FIB_HIT       = 19,
+    V2_STAT_MAX           = 20,
 };
 
 /* struct v2_plugin_cfg and struct v2_model_ctrl are shared via v2_core.h */
@@ -1367,10 +1368,43 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         msg->model_id  = sc->subop & (V2_MAX_MODELS - 1);
         msg->batch_len = 1;
 
+        __u8 resolved_fib = 0;
+        if (peer->use_fib) {
+            struct bpf_fib_lookup fib = {};
+            fib.family      = AF_INET;
+            fib.l4_protocol = IPPROTO_UDP;
+            fib.sport       = udp->source;
+            fib.dport       = peer->dst_port;
+            fib.tot_len     = bpf_ntohs(ip->tot_len);
+            fib.ipv4_src    = ip->daddr;
+            fib.ipv4_dst    = peer->dst_ip;
+            fib.ifindex     = BPF_CORE_READ(ctx, ingress_ifindex);
+
+            long frc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+            if (frc == BPF_FIB_LKUP_RET_SUCCESS) {
 #pragma unroll
-        for (int i = 0; i < ETH_ALEN; i++) {
-            eth->h_dest[i]   = peer->dst_mac[i];
-            eth->h_source[i] = peer->src_mac[i];
+                for (int i = 0; i < ETH_ALEN; i++) {
+                    eth->h_dest[i]   = fib.dmac[i];
+                    eth->h_source[i] = fib.smac[i];
+                }
+                resolved_fib = 1;
+                v2_inc_stat(V2_STAT_FIB_HIT);
+            }
+        }
+        msg->body[76] = resolved_fib;
+
+        if (!resolved_fib) {
+            __u8 has_static = peer->dst_mac[0] | peer->dst_mac[1] | peer->dst_mac[2] |
+                              peer->dst_mac[3] | peer->dst_mac[4] | peer->dst_mac[5];
+            if (!has_static) {
+                v2_inc_stat(V2_STAT_ERR);
+                return XDP_DROP;
+            }
+#pragma unroll
+            for (int i = 0; i < ETH_ALEN; i++) {
+                eth->h_dest[i]   = peer->dst_mac[i];
+                eth->h_source[i] = peer->src_mac[i];
+            }
         }
         ip->daddr = peer->dst_ip;
         ip->ttl   = 64;
@@ -1467,13 +1501,33 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
     }
 
     if (is_tri_fwd) {
+        __u8 fib_ret = 0;
+        /* Query live kernel FIB for return path to coordinator (works across L3 routed hops & L2) */
+        struct bpf_fib_lookup fib = {};
+        fib.family      = AF_INET;
+        fib.l4_protocol = IPPROTO_UDP;
+        fib.sport       = udp->dest;
+        fib.dport       = udp->source;
+        fib.tot_len     = bpf_ntohs(ip->tot_len);
+        fib.ipv4_src    = ip->daddr;
+        fib.ipv4_dst    = ip->saddr;
+        fib.ifindex     = BPF_CORE_READ(ctx, ingress_ifindex);
+        if (bpf_fib_lookup(ctx, &fib, sizeof(fib), 0) == BPF_FIB_LKUP_RET_SUCCESS) {
+#pragma unroll
+            for (int i = 0; i < ETH_ALEN; i++) {
+                tri_mac[i] = fib.dmac[i];
+            }
+            fib_ret = 1;
+            v2_inc_stat(V2_STAT_FIB_HIT);
+        }
+
         msg->body[16] = hop1_meta[0]; /* hop-1 pred */
         msg->body[17] = hop1_meta[1]; /* hop-1 conf */
         msg->body[18] = hop1_meta[2]; /* hop-1 active_slot */
         msg->body[19] = hop1_meta[3]; /* hop-1 model_id */
         msg->body[20] = hop1_meta[4]; /* hop-1 peer_slot */
         msg->body[21] = 1;            /* hopped = true */
-        msg->body[22] = 0;
+        msg->body[22] = fib_ret;      /* 1 = next-hop resolved dynamically via bpf_fib_lookup */
         msg->body[23] = 0;
         v2_sign_reply_32(ctrl, msg);
 #pragma unroll
