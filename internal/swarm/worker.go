@@ -119,10 +119,13 @@ func (w *Worker) Close() error {
 	return nil
 }
 
-// Run consumes v2_swarm_rb dispatch events (and optionally drives background plugin-to-model
-// autonomous micro-updates) until ctx is cancelled.
+// Run consumes v2_swarm_rb dispatch events, drains zero-drop cold-ARP fallbacks from v2_fwd_rb,
+// and optionally drives background plugin-to-model autonomous micro-updates until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) error {
 	defer w.Close()
+	if w.runner != nil {
+		go w.runFwdFallbackLoop(ctx)
+	}
 	if w.autoAdapt && w.runner != nil {
 		go w.runAutoAdaptLoop(ctx)
 	}
@@ -132,6 +135,23 @@ func (w *Worker) Run(ctx context.Context) error {
 		res.ExecUS = uint32(time.Since(start).Microseconds())
 		if ev.ReplyPort != 0 && ev.SrcIP != nil {
 			w.sendResult(ev.SrcIP, ev.ReplyPort, res)
+		}
+		return true
+	})
+}
+
+// runFwdFallbackLoop drains complete 272B frames handed off by XDP on BPF_FIB_LKUP_RET_NO_NEIGH
+// and sends them through a normal Linux UDP socket—forcing kernel ARP resolution with zero drops.
+func (w *Worker) runFwdFallbackLoop(ctx context.Context) {
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return
+	}
+	defer sock.Close()
+
+	_ = w.runner.WatchFwdFallbacks(ctx, func(ev synbpf.FwdFallbackEvent) bool {
+		if ev.DstIP != nil && ev.DstPort != 0 && len(ev.Frame) == wire.V2FrameSize {
+			_, _ = sock.WriteToUDP(ev.Frame, &net.UDPAddr{IP: ev.DstIP, Port: int(ev.DstPort)})
 		}
 		return true
 	})

@@ -145,7 +145,47 @@ for _ in $(seq 1 60); do
 done
 [[ -e "${PIN_N1}/v2_swarm_rb" && -e "${PIN_N2}/v2_swarm_rb" ]] || { echo "error: swarm nodes failed to initialize" >&2; exit 1; }
 
-echo "[3/6] Driving live 14-tool MCP JSON-RPC 2.0 LLM bridge across the native ${XDP_MODE}-mode XDP swarm..."
+echo "[3/6] Proving cold-ARP zero-drop v2_fwd_rb fallback (retries=0, deleted peer & coord ARP entries)..."
+# Delete n1's ARP entry for n2 AND n2's ARP entry for coord so BOTH Hop 1 and Hop 2 hit BPF_FIB_LKUP_RET_NO_NEIGH!
+ip -n "${NS_N1}" neigh del "${IP_N2}" dev veth-sw-n1 2>/dev/null || true
+ip -n "${NS_N2}" neigh del "${IP_COORD}" dev veth-sw-n2 2>/dev/null || true
+
+ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY}" "${IP_N2}" <<'PY'
+import json, subprocess, sys
+
+bin_path, n1_addr, n2_addr, auth_key, ip_n2 = sys.argv[1:6]
+proc = subprocess.Popen(
+    [bin_path, "mcp-serve", "--nodes", f"n1={n1_addr},n2={n2_addr}", "--auth-key", auth_key, "--retries", "0"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
+)
+
+def call_tool(req_id, name, args):
+    proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": name, "arguments": args}}) + "\n")
+    proc.stdin.flush()
+    resp = json.loads(proc.stdout.readline())
+    assert "error" not in resp and not resp["result"].get("isError"), f"{name} failed: {resp}"
+    return json.loads(resp["result"]["content"][0]["text"])
+
+# Packet #1 with cold ARP & retries=0 MUST succeed via zero-drop v2_fwd_rb fallback and warm ARP!
+cold = call_tool(1, "swarm_kernel_forward", {
+    "source_node": "n1", "target_node": "n2", "peer_slot": 0,
+    "source_model": 0, "target_model": 1, "action": "sys_metrics"
+})
+assert cold["reply_from_ip"] == ip_n2 and cold["hopped_in_kernel"] is True and cold["ack_verified"] is True, f"cold-ARP failed: {cold}"
+assert cold["arp_fallback"] is True, f"expected cold-ARP Hop-2 fallback (arp_fallback=True), got {cold}"
+
+# Packet #2 immediately hits pure XDP bpf_fib_lookup fast path (arp_fallback=False, fib_routed=True)!
+warm = call_tool(2, "swarm_kernel_forward", {
+    "source_node": "n1", "target_node": "n2", "peer_slot": 0,
+    "source_model": 0, "target_model": 1, "action": "sys_metrics"
+})
+assert warm["reply_from_ip"] == ip_n2 and warm["fib_routed"] is True and warm["arp_fallback"] is False and warm["ack_verified"] is True, f"warm-ARP fast path failed: {warm}"
+print(f"  COLD-ARP zero-drop proof (retries=0): pkt#1 arp_fallback=True rtt={cold['total_rtt_us']}us -> pkt#2 fib_routed=True rtt={warm['total_rtt_us']}us")
+proc.stdin.close()
+proc.wait(timeout=5)
+PY
+
+echo "[4/6] Driving live 14-tool MCP JSON-RPC 2.0 LLM bridge across the native ${XDP_MODE}-mode XDP swarm..."
 ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY}" "${IP_N2}" <<'PY'
 import json, subprocess, sys, time
 
@@ -356,4 +396,5 @@ echo "  Node 1 stats: ${s1}"
 echo "  Node 2 stats: ${s2}"
 grep -q "err=0" <<<"${s1}" && grep -q "err=0" <<<"${s2}"
 grep -Eq "xdp_fwd=[1-9]" <<<"${s1}"
+grep -Eq "fib_fb=[1-9]" <<<"${s2}"
 echo "ALL LLM-TO-XDP SWARM & MCP BRIDGE CHECKS PASSED (mode=${XDP_MODE})"

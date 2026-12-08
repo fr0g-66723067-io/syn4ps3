@@ -65,12 +65,12 @@ for ns in "${NS_COORD}" "${NS_N1}" "${NS_N2}" "${NS_RTR}"; do
     ip netns del "${ns}" 2>/dev/null || true
 done
 
-echo "[1/4] Creating 4-namespace 3-subnet L3 routed topology (10.99.6.0/24 <-> rtr <-> 10.99.7.0/24 <-> rtr <-> 10.99.8.0/24)..."
+echo "[1/4] Creating 4-namespace 3-subnet STRICT rp_filter=1 L3 routed topology (10.99.6.0/24 <-> rtr <-> 10.99.7.0/24 <-> rtr <-> 10.99.8.0/24)..."
 ip netns add "${NS_RTR}"
 ip -n "${NS_RTR}" link set lo up
 ip netns exec "${NS_RTR}" sysctl -q -w net.ipv4.ip_forward=1
-ip netns exec "${NS_RTR}" sysctl -q -w net.ipv4.conf.all.rp_filter=0
-ip netns exec "${NS_RTR}" sysctl -q -w net.ipv4.conf.default.rp_filter=0
+ip netns exec "${NS_RTR}" sysctl -q -w net.ipv4.conf.all.rp_filter=1
+ip netns exec "${NS_RTR}" sysctl -q -w net.ipv4.conf.default.rp_filter=1
 
 setup_routed_host() {
     local ns="$1" h_if="$2" r_if="$3" h_ip="$4" r_ip="$5"
@@ -84,7 +84,8 @@ setup_routed_host() {
     ip -n "${ns}" route add default via "${r_ip}"
     ip -n "${NS_RTR}" addr add "${r_ip}/24" dev "${r_if}"
     ip -n "${NS_RTR}" link set "${r_if}" up
-    ip netns exec "${NS_RTR}" sysctl -q -w "net.ipv4.conf.${r_if}.rp_filter=0"
+    ip netns exec "${NS_RTR}" sysctl -q -w "net.ipv4.conf.${r_if}.rp_filter=1"
+    ip netns exec "${ns}" sysctl -q -w "net.ipv4.conf.${h_if}.rp_filter=1"
 }
 
 setup_routed_host "${NS_COORD}" "veth-l3-c"  "rtr-c"  "10.99.6.2" "10.99.6.1"
@@ -103,12 +104,8 @@ if [[ "${XDP_MODE}" == "driver" ]]; then
     [[ -e "${STUB_RDY_N1}" && -e "${STUB_RDY_N2}" ]] || { echo "error: L3 router XDP_PASS stubs failed" >&2; exit 1; }
 fi
 
-# Warm ARP caches between each host and its L3 gateway so bpf_fib_lookup gets immediate hits
-ip netns exec "${NS_COORD}" ping -c 1 -W 2 10.99.7.2 >/dev/null
-ip netns exec "${NS_COORD}" ping -c 1 -W 2 10.99.8.2 >/dev/null
-ip netns exec "${NS_N1}"    ping -c 1 -W 2 10.99.8.2 >/dev/null
-
-echo "[2/4] Starting swarm nodes on distinct L3 subnets with ZERO static MACs (pure bpf_fib_lookup)..."
+# Deliberately DO NOT pre-warm n1/n2 ARP caches — flush them right before testing cold-ARP zero-drop fallback!
+echo "[2/4] Starting swarm nodes on distinct L3 subnets (ZERO static MACs, strict rp_filter=1, cold ARP)..."
 ip netns exec "${NS_N1}" "${BIN}" swarm-node \
     --id n1 --iface veth-l3-n1 --mode "${XDP_MODE}" \
     --swarm-model "${ROOT_DIR}/testdata/v2_swarm_model.json" \
@@ -139,13 +136,18 @@ for _ in $(seq 1 60); do
 done
 [[ -e "${PIN_N1}/v2_swarm_rb" && -e "${PIN_N2}/v2_swarm_rb" ]] || { echo "error: L3 swarm nodes failed" >&2; exit 1; }
 
-echo "[3/4] Testing cross-subnet L3 routed OP_SWARM_FORWARD + cross-subnet SYNK KV/lock..."
+# Flush neighbor tables on n1 and n2 to guarantee a genuinely cold ARP cache on packet #1!
+ip -n "${NS_N1}" neigh flush all 2>/dev/null || true
+ip -n "${NS_N2}" neigh flush all 2>/dev/null || true
+
+echo "[3/4] Testing cold-ARP zero-drop fallback -> warm XDP FIB fast path under STRICT rp_filter=1..."
 ip netns exec "${NS_COORD}" python3 - "${BIN}" "${AUTH_KEY}" <<'PY'
 import json, subprocess, sys, time
 
 bin_path, auth_key = sys.argv[1:3]
+# --retries 0 proves packet #1 succeeds on the VERY FIRST try with ZERO packet drops even on cold ARP!
 proc = subprocess.Popen(
-    [bin_path, "mcp-serve", "--nodes", "n1=10.99.7.2:9998,n2=10.99.8.2:9998", "--auth-key", auth_key],
+    [bin_path, "mcp-serve", "--nodes", "n1=10.99.7.2:9998,n2=10.99.8.2:9998", "--auth-key", auth_key, "--retries", "0"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
 )
 
@@ -156,7 +158,16 @@ def call_tool(req_id, name, args):
     assert "error" not in resp and not resp["result"].get("isError"), f"{name} failed: {resp}"
     return json.loads(resp["result"]["content"][0]["text"])
 
-# 1. Cross-subnet triangular XDP forward: 10.99.6.2 -> rtr -> 10.99.7.2(XDP FIB) -> rtr -> 10.99.8.2(XDP FIB) -> rtr -> 10.99.6.2
+# Packet #1 (COLD ARP, retries=0, strict rp_filter=1): MUST succeed via zero-drop v2_fwd_rb fallback & warm ARP!
+cold_fwd = call_tool(9, "swarm_kernel_forward", {
+    "source_node": "n1", "target_node": "n2", "peer_slot": 0,
+    "source_model": 0, "target_model": 1, "action": "sys_metrics"
+})
+assert cold_fwd["reply_from_ip"] == "10.99.8.2", f"cold-ARP packet #1 failed: {cold_fwd}"
+assert cold_fwd["hopped_in_kernel"] is True and cold_fwd["ack_verified"] is True, f"cold-ARP invalid: {cold_fwd}"
+print(f"  COLD-ARP packet #1 (retries=0, strict rp_filter=1): ZERO DROP! reply_from={cold_fwd['reply_from_ip']} arp_fallback={cold_fwd['arp_fallback']} rtt={cold_fwd['total_rtt_us']}us")
+
+# Packets #2..#6: ARP is now warm -> MUST execute on pure XDP bpf_fib_lookup fast path!
 rtts = []
 for i in range(5):
     fwd = call_tool(10 + i, "swarm_kernel_forward", {
@@ -164,18 +175,18 @@ for i in range(5):
         "source_model": 0, "target_model": 1, "action": "sys_metrics"
     })
     assert fwd["reply_from_ip"] == "10.99.8.2", f"expected L3 routed reply from 10.99.8.2, got {fwd}"
-    assert fwd["hopped_in_kernel"] is True and fwd["fib_routed"] is True and fwd["ack_verified"] is True, f"L3 FIB forward invalid: {fwd}"
+    assert fwd["hopped_in_kernel"] is True and fwd["fib_routed"] is True and fwd["arp_fallback"] is False and fwd["ack_verified"] is True, f"warm FIB fast path expected: {fwd}"
     rtts.append(fwd["total_rtt_us"])
 rtts.sort()
-print(f"  L3 3-subnet zero-copy XDP forward (10.99.6.2 -> 10.99.7.2 -> 10.99.8.2 -> 10.99.6.2): fib_routed=True reply_from={fwd['reply_from_ip']} median_rtt={rtts[len(rtts)//2]}us")
+print(f"  WARM-ARP packets #2..#6 (strict rp_filter=1): fib_routed=True reply_from={fwd['reply_from_ip']} median_rtt={rtts[len(rtts)//2]}us")
 
-# 2. Reverse direction: n2 (10.99.8.2) -> n1 (10.99.7.2) -> coord (10.99.6.2)
+# Reverse direction: n2 (10.99.8.2) -> n1 (10.99.7.2) -> coord (10.99.6.2)
 fwd_rev = call_tool(20, "swarm_kernel_forward", {
     "source_node": "n2", "target_node": "n1", "peer_slot": 0,
     "source_model": 0, "target_model": 1, "action": "fs_write"
 })
 assert fwd_rev["reply_from_ip"] == "10.99.7.2" and fwd_rev["fib_routed"] is True and fwd_rev["ack_verified"] is True
-print(f"  L3 reverse XDP forward (n2 -> n1 -> coord): fib_routed=True reply_from={fwd_rev['reply_from_ip']} rtt={fwd_rev['total_rtt_us']}us")
+print(f"  L3 reverse XDP forward (n2 -> n1 -> coord, strict rp_filter=1): fib_routed=True reply_from={fwd_rev['reply_from_ip']} rtt={fwd_rev['total_rtt_us']}us")
 
 # 3. Cross-subnet SYNK KV replication & distributed quorum lock across L3 router
 call_tool(30, "swarm_kv", {"nodes": ["n1"], "op": "put", "key": "l3:route", "value": "cross-subnet-ok"})
@@ -199,4 +210,4 @@ echo "  Node 1 (10.99.7.2) stats: ${s1}"
 echo "  Node 2 (10.99.8.2) stats: ${s2}"
 grep -q "err=0" <<<"${s1}" && grep -q "err=0" <<<"${s2}"
 grep -Eq "fib_hit=[1-9]" <<<"${s1}" && grep -Eq "fib_hit=[1-9]" <<<"${s2}"
-echo "ALL L3 ROUTED CROSS-SUBNET XDP FIB & SWARM CHECKS PASSED (mode=${XDP_MODE})"
+echo "ALL STRICT rp_filter=1 L3 ROUTED XDP FIB & SWARM CHECKS PASSED (mode=${XDP_MODE})"

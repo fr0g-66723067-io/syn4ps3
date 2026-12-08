@@ -25,8 +25,9 @@ const (
 	KVSyncOpLockRelease uint8 = 6  // Replicated lock release
 	KVSyncOpDigest      uint8 = 7  // 64-bit state digest gossip
 	KVSyncOpSyncReq     uint8 = 8  // Anti-entropy snapshot pull on digest mismatch
-	KVSyncOpBlobChunk   uint8 = 9  // Chunked multi-KB binary blob / live model transfer
-	KVSyncOpBlobAck     uint8 = 10 // Verified blob completion ACK
+	KVSyncOpBlobChunk    uint8 = 9  // Chunked multi-KB binary blob / live model transfer
+	KVSyncOpBlobAck      uint8 = 10 // Verified blob completion ACK
+	KVSyncOpFullSnapshot uint8 = 11 // Live entry sent during GC-watermark snapshot replacement
 
 	BlobKindFile  uint8 = 0 // Write reassembled blob atomically under sandbox blobs/<name>
 	BlobKindModel uint8 = 1 // Hot-swap reassembled 2,928-byte v2_model into live XDP v2_model_map

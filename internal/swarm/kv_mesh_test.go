@@ -333,3 +333,90 @@ func TestKVMeshBucketedAntiEntropyAndBoundedGC(t *testing.T) {
 		t.Fatalf("GC failed to sweep stale entries: tomb=%v hist=%v lock=%v", hasTomb, hasHist, hasLock)
 	}
 }
+
+func TestKVMeshGCWatermarkPreventsTombstoneResurrection(t *testing.T) {
+	k0, k1, err := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allocAddr := func() string {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := c.LocalAddr().String()
+		c.Close()
+		return a
+	}
+	a1, a2 := allocAddr(), allocAddr()
+	peers := []PeerSyncEndpoint{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
+
+	// 1. m1 stays online; both keys originally existed at L=5 and L=10 before partition
+	m1, err := NewKVMesh("n1", a1, peers, k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m1.Close()
+	m1.SetRetention(time.Minute, time.Minute, 10*time.Millisecond, time.Minute, 64)
+
+	m1.applyRemoteKV("keep:forever", []byte("still-alive"), 5, "seed", false)
+	m1.applyRemoteKV("delete:me", []byte("doomed"), 10, "seed", false)
+
+	// While m2 is offline (>5m simulated), m1 deletes "delete:me" at L=50 and sweeps the tombstone!
+	m1.mu.Lock()
+	m1.lamport = 50
+	m1.kv["delete:me"] = kvEntry{Deleted: true, Lamport: 50, Origin: "n1", UpdatedAt: time.Now().Add(-time.Second)}
+	m1.mu.Unlock()
+	if evicted := m1.Sweep(time.Now()); evicted < 1 {
+		t.Fatalf("expected tombstone sweep on m1, got evicted=%d", evicted)
+	}
+	if m1.Stats().GCWatermark != 50 {
+		t.Fatalf("expected m1 GCWatermark==50, got %d", m1.Stats().GCWatermark)
+	}
+
+	// 2. Now bring m2 back online holding pre-partition state (lamport=10 < 50) including live "delete:me"!
+	m2, err := NewKVMesh("n2", a2, peers, k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	m2.applyRemoteKV("keep:forever", []byte("still-alive"), 5, "seed", false)
+	m2.applyRemoteKV("delete:me", []byte("doomed"), 10, "seed", false)
+
+	// Even if m2 actively pushes its stale L=10 "delete:me" to m1 BEFORE receiving m1's digest,
+	// m1 MUST fence it (StaleRejected >= 1) and force m2 into a clean snapshot reset!
+	m2.broadcast(wire.KVSyncMsg{
+		Op:        wire.KVSyncOpPut,
+		MsgID:     777,
+		LamportTS: 10,
+		OriginID:  "n2",
+		Key:       []byte("delete:me"),
+		Val:       []byte("doomed"),
+	})
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if m1.Stats().StateDigest == m2.Stats().StateDigest && m2.Stats().WatermarkResets >= 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	s1, s2 := m1.Stats(), m2.Stats()
+	if s1.StaleRejected == 0 {
+		t.Fatalf("expected m1 to fence stale pre-GC write (StaleRejected > 0), got %+v", s1)
+	}
+	if s2.WatermarkResets == 0 || s1.StateDigest != s2.StateDigest {
+		t.Fatalf("expected m2 watermark reset + full snapshot convergence: m1=%+v m2=%+v", s1, s2)
+	}
+	if _, _, _, ok := m1.Get("delete:me"); ok {
+		t.Fatalf("tombstone RESURRECTED on m1!")
+	}
+	if _, _, _, ok := m2.Get("delete:me"); ok {
+		t.Fatalf("tombstone RESURRECTED on m2!")
+	}
+	if v, _, _, ok := m2.Get("keep:forever"); !ok || string(v) != "still-alive" {
+		t.Fatalf("legitimate live pre-GC key lost on m2: ok=%v val=%q", ok, v)
+	}
+}

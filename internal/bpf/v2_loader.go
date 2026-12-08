@@ -47,9 +47,11 @@ const (
 	v2StatPluginMiss   uint32 = 17
 	v2StatXDPFwd       uint32 = 18
 	v2StatFIBHit       uint32 = 19
+	v2StatFIBFallback  uint32 = 20
 
-	v2EventSize      = 32
-	v2SwarmEventSize = 216
+	v2EventSize       = 32
+	v2SwarmEventSize  = 216
+	v2FwdFallbackSize = 280
 )
 
 // V2ModelCtrl configures per-model policy enforcement, autonomous inline defense,
@@ -100,6 +102,7 @@ type V2Stats struct {
 	PluginMisses  uint64 `json:"plugin_misses"`
 	XDPForward    uint64 `json:"xdp_forward"`
 	FIBHits       uint64 `json:"fib_hits"`
+	FIBFallback   uint64 `json:"fib_fallback"`
 }
 
 // SwarmEvent is a decoded 216-byte binary dispatch record streamed from XDP v2_swarm_rb
@@ -434,6 +437,9 @@ func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
 	if s.FIBHits, err = sum(v2StatFIBHit); err != nil {
 		return s, err
 	}
+	if s.FIBFallback, err = sum(v2StatFIBFallback); err != nil {
+		return s, err
+	}
 	return s, nil
 }
 
@@ -610,6 +616,60 @@ func (r *V2Runner) WatchSwarmEvents(ctx context.Context, handler func(SwarmEvent
 	return watchSwarmMap(ctx, r.objs.V2SwarmRb, handler)
 }
 
+// FwdFallbackEvent carries a complete 272-byte v2_msg handed off by XDP on cold-ARP NO_NEIGH.
+type FwdFallbackEvent struct {
+	DstIP   net.IP
+	DstPort uint16
+	Hop     uint8
+	FibRC   uint8
+	Frame   []byte
+}
+
+func DecodeFwdFallback(raw []byte) (FwdFallbackEvent, error) {
+	if len(raw) < v2FwdFallbackSize {
+		return FwdFallbackEvent{}, fmt.Errorf("v2 fwd fallback too short: %d < %d", len(raw), v2FwdFallbackSize)
+	}
+	return FwdFallbackEvent{
+		DstIP:   net.IPv4(raw[0], raw[1], raw[2], raw[3]),
+		DstPort: binary.BigEndian.Uint16(raw[4:6]),
+		Hop:     raw[6],
+		FibRC:   raw[7],
+		Frame:   append([]byte(nil), raw[8:8+wire.V2FrameSize]...),
+	}, nil
+}
+
+// WatchFwdFallbacks consumes cold-neighbor fallback packets from v2_fwd_rb so swarm-node
+// can transmit them via a normal Linux UDP socket (resolving ARP with zero packet drops).
+func (r *V2Runner) WatchFwdFallbacks(ctx context.Context, handler func(FwdFallbackEvent) bool) error {
+	rd, err := ringbuf.NewReader(r.objs.V2FwdRb)
+	if err != nil {
+		return err
+	}
+	defer rd.Close()
+
+	go func() {
+		<-ctx.Done()
+		_ = rd.Close()
+	}()
+
+	for {
+		rec, err := rd.Read()
+		if err != nil {
+			if errors.Is(err, ringbuf.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		ev, err := DecodeFwdFallback(rec.RawSample)
+		if err != nil {
+			continue
+		}
+		if !handler(ev) {
+			return nil
+		}
+	}
+}
+
 func watchSwarmMap(ctx context.Context, rbMap *ebpf.Map, handler func(SwarmEvent) bool) error {
 	rd, err := ringbuf.NewReader(rbMap)
 	if err != nil {
@@ -652,6 +712,7 @@ func pinV2Maps(m xdpv2Maps, pinDir string) error {
 		xdpv2MapV2StatsMap:     m.V2StatsMap,
 		xdpv2MapV2EventsRb:     m.V2EventsRb,
 		xdpv2MapV2SwarmRb:      m.V2SwarmRb,
+		xdpv2MapV2FwdRb:        m.V2FwdRb,
 		xdpv2MapV2Plugins:      m.V2Plugins,
 		xdpv2MapV2PluginCfgMap: m.V2PluginCfgMap,
 		xdpv2MapV2PeerMap:      m.V2PeerMap,
@@ -676,6 +737,7 @@ func unpinV2Maps(pinDir string) {
 		xdpv2MapV2StatsMap,
 		xdpv2MapV2EventsRb,
 		xdpv2MapV2SwarmRb,
+		xdpv2MapV2FwdRb,
 		xdpv2MapV2Plugins,
 		xdpv2MapV2PluginCfgMap,
 		xdpv2MapV2PeerMap,

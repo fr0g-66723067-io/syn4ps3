@@ -72,6 +72,9 @@ type KVMeshStats struct {
 	BlobsReceived      uint64 `json:"blobs_received"`
 	AssembliesTracked  uint32 `json:"assemblies_tracked"`
 	EvictedEntries     uint64 `json:"evicted_entries"`
+	GCWatermark        uint64 `json:"gc_watermark"`
+	WatermarkResets    uint64 `json:"watermark_resets"`
+	StaleRejected      uint64 `json:"stale_rejected"`
 	PeerCount          uint32 `json:"peer_count"`
 }
 
@@ -110,8 +113,10 @@ type KVMesh struct {
 	authRej     atomic.Uint64
 	aeRepairs   atomic.Uint64
 	keysRep     atomic.Uint64
-	blobsRecv   atomic.Uint64
-	evictedCnt  atomic.Uint64
+	blobsRecv       atomic.Uint64
+	evictedCnt      atomic.Uint64
+	watermarkResets atomic.Uint64
+	staleRej        atomic.Uint64
 
 	completedTTL  time.Duration
 	incompleteTTL time.Duration
@@ -119,9 +124,10 @@ type KVMesh struct {
 	historyTTL    time.Duration
 	maxAssemblies int
 
-	mu        sync.RWMutex
-	lamport   uint64
-	lastToken uint64
+	mu          sync.RWMutex
+	lamport     uint64
+	gcWatermark uint64
+	lastToken   uint64
 	kv        map[string]kvEntry
 	locks     map[string]lockEntry
 
@@ -302,6 +308,9 @@ func (m *KVMesh) Sweep(now time.Time) uint64 {
 	}
 	for k, e := range m.kv {
 		if e.Deleted && !e.UpdatedAt.IsZero() && now.Sub(e.UpdatedAt) >= m.tombstoneTTL {
+			if e.Lamport > m.gcWatermark {
+				m.gcWatermark = e.Lamport
+			}
 			delete(m.kv, k)
 			evicted++
 		} else if !e.Deleted && len(k) > 11 && k[:11] == "adapt:hist:" && !e.UpdatedAt.IsZero() && now.Sub(e.UpdatedAt) >= m.historyTTL {
@@ -375,24 +384,33 @@ func (m *KVMesh) computeBucketDigests() (root uint64, buckets [KVMeshBuckets]uin
 	return root, buckets, liveCount, lamport
 }
 
-// TriggerGossip broadcasts a signed hierarchical digest (64-bit root + 16 x 32-bit bucket digests)
-// so peers identify and repair only divergent keyspace buckets.
+func (m *KVMesh) buildDigestPayload() (root uint64, buckets [KVMeshBuckets]uint32, lamport uint64, gcWatermark uint64, val []byte) {
+	root, buckets, _, lamport = m.computeBucketDigests()
+	m.mu.RLock()
+	gcWatermark = m.gcWatermark
+	m.mu.RUnlock()
+	var bval [KVMeshBuckets*4 + 8]byte
+	for b := 0; b < KVMeshBuckets; b++ {
+		binary.BigEndian.PutUint32(bval[b*4:b*4+4], buckets[b])
+	}
+	binary.BigEndian.PutUint64(bval[KVMeshBuckets*4:KVMeshBuckets*4+8], gcWatermark)
+	return root, buckets, lamport, gcWatermark, bval[:]
+}
+
+// TriggerGossip broadcasts a signed hierarchical digest (64-bit root + 16 x 32-bit bucket digests
+// + 64-bit Lamport GC watermark) so peers repair divergent buckets and fence stale partitioned nodes.
 func (m *KVMesh) TriggerGossip() {
 	if m.conn == nil || len(m.peers) == 0 {
 		return
 	}
-	root, buckets, _, lamport := m.computeBucketDigests()
-	var bval [KVMeshBuckets * 4]byte
-	for b := 0; b < KVMeshBuckets; b++ {
-		binary.BigEndian.PutUint32(bval[b*4:b*4+4], buckets[b])
-	}
+	root, _, lamport, _, bval := m.buildDigestPayload()
 	m.broadcast(wire.KVSyncMsg{
 		Op:        wire.KVSyncOpDigest,
 		MsgID:     m.msgSeq.Add(1),
 		LamportTS: lamport,
 		Token:     root,
 		OriginID:  m.nodeID,
-		Val:       bval[:],
+		Val:       bval,
 	})
 }
 
@@ -471,10 +489,39 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 	now := time.Now()
 	switch msg.Op {
 	case wire.KVSyncOpPut:
-		m.applyRemoteKV(string(msg.Key), msg.Val, msg.LamportTS, msg.OriginID, false)
+		if !m.applyRemoteKVFenced(string(msg.Key), msg.Val, msg.LamportTS, msg.OriginID, false, false) {
+			// Stale pre-GC write from a long-partitioned peer: send our GC watermark digest so it resets cleanly
+			root, _, lamport, _, bval := m.buildDigestPayload()
+			_ = m.sendTo(raddr, wire.KVSyncMsg{
+				Op:        wire.KVSyncOpDigest,
+				MsgID:     m.msgSeq.Add(1),
+				LamportTS: lamport,
+				Token:     root,
+				OriginID:  m.nodeID,
+				Val:       bval,
+			})
+		}
 
 	case wire.KVSyncOpDel:
-		m.applyRemoteKV(string(msg.Key), nil, msg.LamportTS, msg.OriginID, true)
+		if !m.applyRemoteKVFenced(string(msg.Key), nil, msg.LamportTS, msg.OriginID, true, false) {
+			root, _, lamport, _, bval := m.buildDigestPayload()
+			_ = m.sendTo(raddr, wire.KVSyncMsg{
+				Op:        wire.KVSyncOpDigest,
+				MsgID:     m.msgSeq.Add(1),
+				LamportTS: lamport,
+				Token:     root,
+				OriginID:  m.nodeID,
+				Val:       bval,
+			})
+		}
+
+	case wire.KVSyncOpFullSnapshot:
+		m.mu.Lock()
+		if msg.Token > m.gcWatermark {
+			m.gcWatermark = msg.Token
+		}
+		m.mu.Unlock()
+		m.applyRemoteKVFenced(string(msg.Key), msg.Val, msg.LamportTS, msg.OriginID, false, true)
 
 	case wire.KVSyncOpLockReq:
 		lockName := string(msg.Key)
@@ -553,6 +600,48 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 
 	case wire.KVSyncOpDigest:
 		localRoot, localBuckets, _, lamport := m.computeBucketDigests()
+		var remoteWatermark uint64
+		if len(msg.Val) >= KVMeshBuckets*4+8 {
+			remoteWatermark = binary.BigEndian.Uint64(msg.Val[KVMeshBuckets*4 : KVMeshBuckets*4+8])
+		}
+
+		// GC-watermark fence: if this node trailed behind the cluster's tombstone GC horizon,
+		// purge stale pre-watermark entries and request a clean live snapshot so deleted keys cannot resurrect.
+		needFullReset := false
+		if remoteWatermark > 0 {
+			m.mu.Lock()
+			if m.lamport < remoteWatermark && m.gcWatermark < remoteWatermark {
+				for k, e := range m.kv {
+					if e.Lamport <= remoteWatermark {
+						delete(m.kv, k)
+					}
+				}
+				m.gcWatermark = remoteWatermark
+				m.lamport = remoteWatermark
+				lamport = m.lamport
+				needFullReset = true
+			} else if remoteWatermark > m.gcWatermark {
+				m.gcWatermark = remoteWatermark
+			}
+			m.mu.Unlock()
+		}
+
+		if needFullReset {
+			m.watermarkResets.Add(1)
+			m.aeMu.Lock()
+			m.lastSyncReq[msg.OriginID] = now
+			m.aeMu.Unlock()
+			_ = m.sendTo(raddr, wire.KVSyncMsg{
+				Op:        wire.KVSyncOpSyncReq,
+				MsgID:     m.msgSeq.Add(1),
+				LamportTS: lamport,
+				Token:     0xFFFF,
+				OriginID:  m.nodeID,
+				Val:       []byte{1}, // 1 = full live snapshot replace
+			})
+			return
+		}
+
 		if msg.Token != localRoot {
 			var diffMask uint16
 			if len(msg.Val) >= KVMeshBuckets*4 {
@@ -585,14 +674,18 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		}
 
 	case wire.KVSyncOpSyncReq:
-		// Replay ONLY LWW entries belonging to the divergent buckets requested in diffMask
+		fullSnap := len(msg.Val) >= 1 && msg.Val[0] == 1
 		diffMask := uint16(msg.Token)
-		if diffMask == 0 {
+		if diffMask == 0 || fullSnap {
 			diffMask = 0xFFFF
 		}
 		m.mu.RLock()
+		curWM := m.gcWatermark
 		snapshot := make(map[string]kvEntry)
 		for k, e := range m.kv {
+			if fullSnap && e.Deleted {
+				continue // full snapshot replace sends only authoritative live entries
+			}
 			if (diffMask & (1 << keyBucket(k))) != 0 {
 				snapshot[k] = kvEntry{
 					Value:     append([]byte(nil), e.Value...),
@@ -606,13 +699,18 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		m.mu.RUnlock()
 		for k, e := range snapshot {
 			op := wire.KVSyncOpPut
+			tok := uint64(0)
 			if e.Deleted {
 				op = wire.KVSyncOpDel
+			} else if fullSnap || e.Lamport <= curWM {
+				op = wire.KVSyncOpFullSnapshot
+				tok = curWM
 			}
 			_ = m.sendTo(raddr, wire.KVSyncMsg{
 				Op:        op,
 				MsgID:     m.msgSeq.Add(1),
 				LamportTS: e.Lamport,
+				Token:     tok,
 				OriginID:  e.Origin,
 				Key:       []byte(k),
 				Val:       e.Value,
@@ -713,7 +811,16 @@ func (m *KVMesh) deliverVote(msgID uint32, v lockVote) {
 }
 
 func (m *KVMesh) applyRemoteKV(key string, val []byte, ts uint64, origin string, deleted bool) {
+	m.applyRemoteKVFenced(key, val, ts, origin, deleted, true)
+}
+
+func (m *KVMesh) applyRemoteKVFenced(key string, val []byte, ts uint64, origin string, deleted, bypassWatermark bool) bool {
 	m.mu.Lock()
+	if !bypassWatermark && m.gcWatermark > 0 && ts <= m.gcWatermark {
+		m.mu.Unlock()
+		m.staleRej.Add(1)
+		return false
+	}
 	if ts >= m.lamport {
 		m.lamport = ts + 1
 	}
@@ -729,6 +836,7 @@ func (m *KVMesh) applyRemoteKV(key string, val []byte, ts uint64, origin string,
 		m.appCnt.Add(1)
 	}
 	m.mu.Unlock()
+	return true
 }
 
 // Put writes a key-value entry locally with a monotonic Lamport timestamp and
@@ -989,6 +1097,7 @@ func (m *KVMesh) Stats() KVMeshStats {
 	root, _, liveCount, lamport := m.computeBucketDigests()
 
 	m.mu.RLock()
+	gcWM := m.gcWatermark
 	var activeLocks uint32
 	for _, l := range m.locks {
 		if l.Holder != "" && now.Before(l.ExpiresAt) {
@@ -1015,6 +1124,9 @@ func (m *KVMesh) Stats() KVMeshStats {
 		BlobsReceived:      m.blobsRecv.Load(),
 		AssembliesTracked:  asmCount,
 		EvictedEntries:     m.evictedCnt.Load(),
+		GCWatermark:        gcWM,
+		WatermarkResets:    m.watermarkResets.Load(),
+		StaleRejected:      m.staleRej.Load(),
 		PeerCount:          uint32(len(m.peers)),
 	}
 }

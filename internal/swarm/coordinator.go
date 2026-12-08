@@ -123,6 +123,7 @@ type KernelForwardReport struct {
 	ReplyFromIP    string  `json:"reply_from_ip"`
 	HoppedInKernel bool    `json:"hopped_in_kernel"`
 	FIBRouted      bool    `json:"fib_routed"`
+	ARPFallback    bool    `json:"arp_fallback"`
 	ACKVerified    bool    `json:"ack_verified"`
 	Hop1Pred       uint8   `json:"hop1_pred"`
 	Hop1Conf       uint8   `json:"hop1_conf"`
@@ -836,6 +837,7 @@ func (c *Coordinator) KernelForward(srcName, dstName string, peerSlot, srcModelI
 			ReplyFromIP:    raddr.IP.String(),
 			HoppedInKernel: resp.Body[12] == 1 && resp.Body[21] == 1,
 			FIBRouted:      resp.Body[22] == 1,
+			ARPFallback:    resp.Body[22] == 2,
 			ACKVerified:    true,
 			Hop1Pred:       resp.Body[16],
 			Hop1Conf:       resp.Body[17],

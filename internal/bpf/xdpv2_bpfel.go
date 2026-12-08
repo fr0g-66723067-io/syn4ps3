@@ -132,6 +132,7 @@ const (
 	xdpv2MapV2CtrlMap      = "v2_ctrl_map"
 	xdpv2MapV2EventsRb     = "v2_events_rb"
 	xdpv2MapV2FlowMap      = "v2_flow_map"
+	xdpv2MapV2FwdRb        = "v2_fwd_rb"
 	xdpv2MapV2LutMap       = "v2_lut_map"
 	xdpv2MapV2ModelMap     = "v2_model_map"
 	xdpv2MapV2PeerMap      = "v2_peer_map"
@@ -202,6 +203,7 @@ type xdpv2MapSpecs struct {
 	V2CtrlMap      *ebpf.MapSpec `ebpf:"v2_ctrl_map"`
 	V2EventsRb     *ebpf.MapSpec `ebpf:"v2_events_rb"`
 	V2FlowMap      *ebpf.MapSpec `ebpf:"v2_flow_map"`
+	V2FwdRb        *ebpf.MapSpec `ebpf:"v2_fwd_rb"`
 	V2LutMap       *ebpf.MapSpec `ebpf:"v2_lut_map"`
 	V2ModelMap     *ebpf.MapSpec `ebpf:"v2_model_map"`
 	V2PeerMap      *ebpf.MapSpec `ebpf:"v2_peer_map"`
@@ -242,6 +244,7 @@ type xdpv2Maps struct {
 	V2CtrlMap      *ebpf.Map `ebpf:"v2_ctrl_map"`
 	V2EventsRb     *ebpf.Map `ebpf:"v2_events_rb"`
 	V2FlowMap      *ebpf.Map `ebpf:"v2_flow_map"`
+	V2FwdRb        *ebpf.Map `ebpf:"v2_fwd_rb"`
 	V2LutMap       *ebpf.Map `ebpf:"v2_lut_map"`
 	V2ModelMap     *ebpf.Map `ebpf:"v2_model_map"`
 	V2PeerMap      *ebpf.Map `ebpf:"v2_peer_map"`
@@ -258,6 +261,7 @@ func (m *xdpv2Maps) Close() error {
 		m.V2CtrlMap,
 		m.V2EventsRb,
 		m.V2FlowMap,
+		m.V2FwdRb,
 		m.V2LutMap,
 		m.V2ModelMap,
 		m.V2PeerMap,

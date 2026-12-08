@@ -30,7 +30,8 @@ enum v2_stat_idx {
     V2_STAT_PLUGIN_MISS   = 17,
     V2_STAT_XDP_FWD       = 18,
     V2_STAT_FIB_HIT       = 19,
-    V2_STAT_MAX           = 20,
+    V2_STAT_FIB_FALLBACK  = 20,
+    V2_STAT_MAX           = 21,
 };
 
 /* struct v2_plugin_cfg and struct v2_model_ctrl are shared via v2_core.h */
@@ -107,6 +108,17 @@ struct v2_swarm_event {
 };
 
 _Static_assert(sizeof(struct v2_swarm_event) == 216, "v2_swarm_event must be 216 bytes");
+
+/* Zero-drop cold-neighbor fallback event carrying a complete 272B v2_msg to swarm-node UDP sender. */
+struct v2_fwd_fallback {
+    __u32 dst_ip;   /* IPv4 in network byte order */
+    __u16 dst_port; /* UDP port in network byte order */
+    __u8  hop;      /* 1 = Hop-1 forward to peer, 2 = Hop-2 signed reply to coordinator */
+    __u8  fib_rc;   /* bpf_fib_lookup() return code (e.g. BPF_FIB_LKUP_RET_NO_NEIGH = 7) */
+    __u8  frame[V2_FRAME_SIZE];
+};
+
+_Static_assert(sizeof(struct v2_fwd_fallback) == V2_FWD_FALLBACK_SIZE, "v2_fwd_fallback must be 280 bytes");
 
 struct v2_event {
     __u64 ts_ns;
@@ -207,6 +219,12 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 512 * 1024);
 } v2_swarm_rb SEC(".maps");
+
+/* Dedicated 256 KiB ring buffer staging complete 272B frames on cold-ARP BPF_FIB_LKUP_RET_NO_NEIGH. */
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 256 * 1024);
+} v2_fwd_rb SEC(".maps");
 
 static __always_inline void v2_inc_stat(__u32 idx) {
     __u64 *cnt = bpf_map_lookup_elem(&v2_stats_map, &idx);
@@ -623,6 +641,84 @@ static long v2_copy_operand_cb(__u64 idx, void *ctx) {
     d[6] = s[6];
     d[7] = s[7];
     return 0;
+}
+
+/* bpf_loop callback copying all 272 bytes (34 x 8-byte words) of v2_msg into v2_fwd_rb on FIB miss. */
+static long v2_copy_msg272_cb(__u64 idx, void *ctx) {
+    struct operand_copy_ctx *c = ctx;
+    if (idx >= (V2_FRAME_SIZE / 8))
+        return 1;
+    __u64 off = idx * 8ULL;
+    const __u8 *s = c->src + off;
+    if ((const void *)(s + 8) > c->data_end)
+        return 1;
+    __u8 *d = c->dst + off;
+    d[0] = s[0];
+    d[1] = s[1];
+    d[2] = s[2];
+    d[3] = s[3];
+    d[4] = s[4];
+    d[5] = s[5];
+    d[6] = s[6];
+    d[7] = s[7];
+    return 0;
+}
+
+static __always_inline int v2_emit_fwd_fallback(struct xdp_md *ctx,
+                                                const struct v2_msg *msg,
+                                                __u32 dst_ip,
+                                                __u16 dst_port,
+                                                __u8 hop,
+                                                __u8 fib_rc) {
+    struct v2_fwd_fallback *fb = bpf_ringbuf_reserve(&v2_fwd_rb, sizeof(*fb), 0);
+    if (!fb) {
+        v2_inc_stat(V2_STAT_RING_DROP);
+        return 0;
+    }
+    fb->dst_ip   = dst_ip;
+    fb->dst_port = dst_port;
+    fb->hop      = hop;
+    fb->fib_rc   = fib_rc;
+    struct operand_copy_ctx fctx = {
+        .src      = (const __u8 *)msg,
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+        .dst      = fb->frame,
+    };
+    bpf_loop(V2_FRAME_SIZE / 8, v2_copy_msg272_cb, &fctx, 0);
+    bpf_ringbuf_submit(fb, 0);
+    v2_inc_stat(V2_STAT_FIB_FALLBACK);
+    return 1;
+}
+
+static __always_inline void v2_recompute_l3_l4_csum(struct xdp_md *ctx,
+                                                    struct iphdr *ip,
+                                                    struct udphdr *udp,
+                                                    const struct v2_msg *msg) {
+    ip->ttl   = 64;
+    ip->check = 0;
+    ip->check = v2_ipv4_csum(ip);
+
+    udp->check = 0;
+    __u32 sum = 0;
+    sum += (ip->saddr & 0xFFFFU) + (ip->saddr >> 16);
+    sum += (ip->daddr & 0xFFFFU) + (ip->daddr >> 16);
+    sum += bpf_htons(IPPROTO_UDP);
+    sum += udp->len;
+    sum += udp->source;
+    sum += udp->dest;
+    sum += udp->len;
+
+    struct csum_loop_ctx lctx = {
+        .base     = (const __u8 *)msg,
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+        .sum      = sum,
+    };
+    bpf_loop(V2_FRAME_SIZE / 2, v2_csum_word_cb, &lctx, 0);
+    sum = lctx.sum;
+    sum = (sum & 0xFFFFU) + (sum >> 16);
+    sum = (sum & 0xFFFFU) + (sum >> 16);
+    __u16 res = (__u16)(~sum);
+    udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
 }
 
 /* ==================== STAGE 0: Entry, Live Inline Defense & Multi-Opcode Dispatcher ==================== */
@@ -1329,7 +1425,7 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
             return XDP_DROP;
         }
 
-        /* Save original client MAC in body[64..69] + hop metadata in body[71..74] before rewriting L2 */
+        /* Save original client MAC + IPv4:port in body[64..83] so Hop 1 can use local ip->saddr (rp_filter=1 safe!) */
 #pragma unroll
         for (int i = 0; i < ETH_ALEN; i++) {
             msg->body[64 + i] = eth->h_source[i];
@@ -1340,6 +1436,17 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         msg->body[73] = sc->active_slot;
         msg->body[74] = sc->model_id;
         msg->body[75] = (__u8)pslot;
+
+        __u32 orig_sip = ip->saddr;
+        __u16 orig_spt = udp->source;
+        __u32 local_ip = ip->daddr;
+        msg->body[77] = (__u8)(orig_sip & 0xFFU);
+        msg->body[78] = (__u8)((orig_sip >> 8) & 0xFFU);
+        msg->body[79] = (__u8)((orig_sip >> 16) & 0xFFU);
+        msg->body[80] = (__u8)((orig_sip >> 24) & 0xFFU);
+        msg->body[81] = (__u8)(orig_spt & 0xFFU);
+        msg->body[82] = (__u8)((orig_spt >> 8) & 0xFFU);
+        msg->body[83] = V2_FWD_COORD_MARKER;
 
         /* Pack Node 1's 64-D quantized neural representation (h1[32] || h2[16] || out[8] || meta[8]) */
 #pragma unroll
@@ -1363,24 +1470,25 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         msg->body[62] = 0;
         msg->body[63] = 0;
 
-        /* Rewrite message for peer's XDP OP_INFER while preserving seq, ip->saddr, udp->source */
+        /* Rewrite message for peer's XDP OP_INFER with source-IP-honest L3 header (passes strict rp_filter=1) */
         msg->opcode    = V2_OP_INFER;
         msg->model_id  = sc->subop & (V2_MAX_MODELS - 1);
         msg->batch_len = 1;
 
         __u8 resolved_fib = 0;
+        long frc = -1;
         if (peer->use_fib) {
             struct bpf_fib_lookup fib = {};
             fib.family      = AF_INET;
             fib.l4_protocol = IPPROTO_UDP;
-            fib.sport       = udp->source;
+            fib.sport       = bpf_htons(V2_PORT);
             fib.dport       = peer->dst_port;
             fib.tot_len     = bpf_ntohs(ip->tot_len);
-            fib.ipv4_src    = ip->daddr;
+            fib.ipv4_src    = local_ip;
             fib.ipv4_dst    = peer->dst_ip;
             fib.ifindex     = BPF_CORE_READ(ctx, ingress_ifindex);
 
-            long frc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+            frc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
             if (frc == BPF_FIB_LKUP_RET_SUCCESS) {
 #pragma unroll
                 for (int i = 0; i < ETH_ALEN; i++) {
@@ -1397,7 +1505,11 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
             __u8 has_static = peer->dst_mac[0] | peer->dst_mac[1] | peer->dst_mac[2] |
                               peer->dst_mac[3] | peer->dst_mac[4] | peer->dst_mac[5];
             if (!has_static) {
-                v2_inc_stat(V2_STAT_ERR);
+                /* Cold ARP / NO_NEIGH: hand off losslessly to swarm-node UDP fallback to warm ARP & deliver */
+                v2_emit_fwd_fallback(ctx, msg, peer->dst_ip, peer->dst_port, 1, (__u8)(frc & 0xFF));
+                v2_inc_stat(V2_STAT_XDP_FWD);
+                v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_XDP_FORWARD,
+                              V2_OP_SWARM_FORWARD, sc->model_id, sc->active_slot, pred, conf, out);
                 return XDP_DROP;
             }
 #pragma unroll
@@ -1406,33 +1518,12 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
                 eth->h_source[i] = peer->src_mac[i];
             }
         }
-        ip->daddr = peer->dst_ip;
-        ip->ttl   = 64;
-        ip->check = 0;
-        ip->check = v2_ipv4_csum(ip);
 
-        udp->dest  = peer->dst_port;
-        udp->check = 0;
-        __u32 sum = 0;
-        sum += (ip->saddr & 0xFFFFU) + (ip->saddr >> 16);
-        sum += (ip->daddr & 0xFFFFU) + (ip->daddr >> 16);
-        sum += bpf_htons(IPPROTO_UDP);
-        sum += udp->len;
-        sum += udp->source;
-        sum += udp->dest;
-        sum += udp->len;
-
-        struct csum_loop_ctx lctx = {
-            .base     = (const __u8 *)msg,
-            .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
-            .sum      = sum,
-        };
-        bpf_loop(V2_FRAME_SIZE / 2, v2_csum_word_cb, &lctx, 0);
-        sum = lctx.sum;
-        sum = (sum & 0xFFFFU) + (sum >> 16);
-        sum = (sum & 0xFFFFU) + (sum >> 16);
-        __u16 res = (__u16)(~sum);
-        udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
+        ip->saddr   = local_ip;
+        ip->daddr   = peer->dst_ip;
+        udp->source = bpf_htons(V2_PORT);
+        udp->dest   = peer->dst_port;
+        v2_recompute_l3_l4_csum(ctx, ip, udp, msg);
 
         v2_inc_stat(V2_STAT_XDP_FWD);
         v2_inc_stat(V2_STAT_TX_OK);
@@ -1457,10 +1548,13 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         return XDP_PASS;
     }
 
-    /* Detect triangular XDP-to-XDP forwarded OP_INFER: restore original client MAC + preserve hop-1 meta */
+    /* Detect triangular XDP-to-XDP forwarded OP_INFER: extract hop-1 meta + original coord IPv4:port */
     __u8 is_tri_fwd = (sc->opcode == V2_OP_INFER && sc->batch_len == 1 && msg->body[70] == V2_FWD_MAC_MARKER) ? 1 : 0;
     __u8 tri_mac[ETH_ALEN] = {};
     __u8 hop1_meta[5] = {};
+    __u32 coord_ip = ip->saddr;
+    __u16 coord_port = udp->source;
+    __u8 has_coord_addr = 0;
     if (is_tri_fwd) {
 #pragma unroll
         for (int i = 0; i < ETH_ALEN; i++) {
@@ -1471,6 +1565,14 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         hop1_meta[2] = msg->body[73];
         hop1_meta[3] = msg->body[74];
         hop1_meta[4] = msg->body[75];
+        if (msg->body[83] == V2_FWD_COORD_MARKER) {
+            coord_ip = ((__u32)msg->body[77])        |
+                       ((__u32)msg->body[78] << 8)   |
+                       ((__u32)msg->body[79] << 16)  |
+                       ((__u32)msg->body[80] << 24);
+            coord_port = ((__u16)msg->body[81]) | ((__u16)msg->body[82] << 8);
+            has_coord_addr = 1;
+        }
     }
 
     __u8 act = (sc->opcode == V2_OP_FLOW_INFER) ? V2_ACT_FLOW_INFER : V2_ACT_INFER;
@@ -1501,25 +1603,18 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
     }
 
     if (is_tri_fwd) {
-        __u8 fib_ret = 0;
-        /* Query live kernel FIB for return path to coordinator (works across L3 routed hops & L2) */
+        __u32 local_ip = ip->daddr;
         struct bpf_fib_lookup fib = {};
         fib.family      = AF_INET;
         fib.l4_protocol = IPPROTO_UDP;
-        fib.sport       = udp->dest;
-        fib.dport       = udp->source;
+        fib.sport       = bpf_htons(V2_PORT);
+        fib.dport       = coord_port;
         fib.tot_len     = bpf_ntohs(ip->tot_len);
-        fib.ipv4_src    = ip->daddr;
-        fib.ipv4_dst    = ip->saddr;
+        fib.ipv4_src    = local_ip;
+        fib.ipv4_dst    = coord_ip;
         fib.ifindex     = BPF_CORE_READ(ctx, ingress_ifindex);
-        if (bpf_fib_lookup(ctx, &fib, sizeof(fib), 0) == BPF_FIB_LKUP_RET_SUCCESS) {
-#pragma unroll
-            for (int i = 0; i < ETH_ALEN; i++) {
-                tri_mac[i] = fib.dmac[i];
-            }
-            fib_ret = 1;
-            v2_inc_stat(V2_STAT_FIB_HIT);
-        }
+
+        long frc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
 
         msg->body[16] = hop1_meta[0]; /* hop-1 pred */
         msg->body[17] = hop1_meta[1]; /* hop-1 conf */
@@ -1527,12 +1622,34 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         msg->body[19] = hop1_meta[3]; /* hop-1 model_id */
         msg->body[20] = hop1_meta[4]; /* hop-1 peer_slot */
         msg->body[21] = 1;            /* hopped = true */
-        msg->body[22] = fib_ret;      /* 1 = next-hop resolved dynamically via bpf_fib_lookup */
+        msg->body[22] = (frc == BPF_FIB_LKUP_RET_SUCCESS) ? 1 : 2; /* 1=XDP FIB fast path, 2=ARP fallback */
         msg->body[23] = 0;
         v2_sign_reply_32(ctrl, msg);
+
+        if (frc == BPF_FIB_LKUP_RET_SUCCESS) {
+#pragma unroll
+            for (int i = 0; i < ETH_ALEN; i++) {
+                eth->h_dest[i]   = fib.dmac[i];
+                eth->h_source[i] = fib.smac[i];
+            }
+            ip->saddr   = local_ip;
+            ip->daddr   = coord_ip;
+            udp->source = bpf_htons(V2_PORT);
+            udp->dest   = coord_port;
+            v2_recompute_l3_l4_csum(ctx, ip, udp, msg);
+            v2_inc_stat(V2_STAT_FIB_HIT);
+            v2_inc_stat(V2_STAT_TX_OK);
+            return XDP_TX;
+        }
+
+        if (has_coord_addr) {
+            /* Cold ARP on Hop 2 return: emit signed 272B reply to v2_fwd_rb so swarm-node sends via UDP & warms ARP */
+            v2_emit_fwd_fallback(ctx, msg, coord_ip, coord_port, 2, (__u8)(frc & 0xFF));
+            return XDP_DROP;
+        }
 #pragma unroll
         for (int i = 0; i < ETH_ALEN; i++) {
-            eth->h_source[i] = tri_mac[i]; /* v2_swap_and_csum will swap eth->h_source into eth->h_dest */
+            eth->h_source[i] = tri_mac[i];
         }
     }
 

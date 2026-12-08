@@ -48,6 +48,8 @@
 #define V2_MAX_PEERS         8
 #define V2_PLUGIN_NOT_LOADED 0xFE
 #define V2_FWD_MAC_MARKER    0xAA
+#define V2_FWD_COORD_MARKER  0x55
+#define V2_FWD_FALLBACK_SIZE 280
 
 /* Model behavior flags */
 #define V2_MFLAG_GELU_LUT    0x01
