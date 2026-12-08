@@ -55,6 +55,20 @@ func main() {
 		err = cmdProbe(os.Args[2:])
 	case "verify":
 		err = cmdVerify(os.Args[2:])
+	case "v2-train":
+		err = cmdV2Train(os.Args[2:])
+	case "v2-serve":
+		err = cmdV2Serve(os.Args[2:])
+	case "v2-send":
+		err = cmdV2Send(os.Args[2:])
+	case "v2-swap":
+		err = cmdV2Swap(os.Args[2:])
+	case "v2-stats":
+		err = cmdV2Stats(os.Args[2:])
+	case "v2-watch":
+		err = cmdV2Watch(os.Args[2:])
+	case "v2-bench":
+		err = cmdV2Bench(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -583,26 +597,38 @@ func cmdVerify(args []string) error {
 		return err
 	}
 
-	rep, err := synbpf.VerifyAll()
+	repV1, err := synbpf.VerifyAll()
+	if err != nil {
+		return err
+	}
+	repV2, err := synbpf.VerifyV2All()
 	if err != nil {
 		return err
 	}
 	if *asJSON {
+		out := struct {
+			V1 synbpf.VerifyReport `json:"v1"`
+			V2 synbpf.VerifyReport `json:"v2"`
+		}{V1: repV1, V2: repV2}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(rep)
+		return enc.Encode(out)
 	}
 
-	fmt.Printf("CO-RE BTF: .BTF=%d bytes .BTF.ext=%d bytes\n", rep.BTFBytes, rep.BTFExtBytes)
-	for _, p := range rep.Programs {
-		if p.VerifiedInKernel {
-			fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=true  processed=%-5d stack=%-3dB max_states=%d peak_states=%d\n",
-				p.Name, p.BytecodeInsns, p.FloatOps, p.ProcessedInsns, p.StackDepthBytes, p.MaxStatesPerInsn, p.PeakStates)
-		} else {
-			fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=static-only (run with sudo for kernel verifier proof)\n",
-				p.Name, p.BytecodeInsns, p.FloatOps)
+	printRep := func(tag string, rep synbpf.VerifyReport) {
+		fmt.Printf("[%s] CO-RE BTF: .BTF=%d bytes .BTF.ext=%d bytes\n", tag, rep.BTFBytes, rep.BTFExtBytes)
+		for _, p := range rep.Programs {
+			if p.VerifiedInKernel {
+				fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=true  processed=%-5d stack=%-3dB max_states=%d peak_states=%d\n",
+					p.Name, p.BytecodeInsns, p.FloatOps, p.ProcessedInsns, p.StackDepthBytes, p.MaxStatesPerInsn, p.PeakStates)
+			} else {
+				fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=static-only (run with sudo for kernel verifier proof)\n",
+					p.Name, p.BytecodeInsns, p.FloatOps)
+			}
 		}
 	}
+	printRep("v1", repV1)
+	printRep("v2", repV2)
 	return nil
 }
 

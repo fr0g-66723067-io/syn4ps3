@@ -1,37 +1,39 @@
 # syn4ps3
 
-CPU-only Linux eBPF CO-RE XDP + Go prototype that exchanges packed 29-byte binary frames over IPv4 UDP (`:9999`), runs a quantized fixed-point 2-layer MLP (`16 -> 8 -> 4`, zero floating-point ops) directly inside XDP hooks, streams asynchronous inference/drop telemetry over `BPF_MAP_TYPE_RINGBUF`, supports SmartNIC hardware offload (`XDP_FLAGS_HW_MODE`), and includes a static + UBSan/ASan + kernel verifier proof pipeline.
+CPU-only Linux eBPF CO-RE XDP + Go neural inference engine running quantized fixed-point MLPs directly inside XDP hooks over IPv4 UDP — spanning both a compact 2-layer v1 engine (`16 -> 8 -> 4`, port `:9999`) and a scalable 4-stage tail-called v2 engine (`64 -> 32 -> 16 -> 8`, 2,688 MACs, up to 4× batched = 10,752 MACs/pkt, port `:9998`).
 
 ## Architecture
 
-- **CO-RE Kernel space ([bpf/xdp_nn.c](bpf/xdp_nn.c), [bpf/nn_core.h](bpf/nn_core.h), [bpf/bpf_compat.h](bpf/bpf_compat.h))**:
-  - **CO-RE BTF portability**: compiled directly against kernel-generated `bpf/vmlinux.h` (`bpftool btf dump file /sys/kernel/btf/vmlinux format c`) using `BPF_CORE_READ` / `preserve_access_index` relocations embedded in `.BTF` + `.BTF.ext`.
-  - **Wire protocol**: 29-byte packed frame (`magic="SYN4"`, `seq`, `ack`, `flags`, `int8[16]` payload); strict verifier bounds checks; non-matching traffic passes via `XDP_PASS`.
-  - **Atomic double-buffered weight hot-swap**: full 216-byte model (`W1`, `B1`, `W2`, `B2`, `shift1`, `shift2`) stored in a 2-slot `BPF_MAP_TYPE_ARRAY` (`model_map`) indexed by `active_map[0]`.
-  - **Asynchronous ring buffer telemetry (`events_rb`)**: lock-free `BPF_MAP_TYPE_RINGBUF` (256 KiB) exporting 32-byte `syn_event` records (`ts_ns`, `src_ip`, `src_port`, `seq`, `ingress_ifindex`, `action`, `active_slot`, `out[4]`, `pred_class`) without blocking XDP (`--telemetry=true|false`).
-  - **Hardened hybrid deduplication**: `dedup_map` (`BPF_MAP_TYPE_HASH`, keyed by `(src_ip, src_port)`) with RFC 1982 signed 32-bit sequence wraparound.
-  - **Chained two-node XDP inference**: `xdp_stage1_in_prog` runs Layer 1 (`16 -> 8` + ReLU) on Node A and `bpf_redirect`s to Node B; `xdp_stage2_prog` runs Layer 2 (`8 -> 4`) and returns via `XDP_TX`; `xdp_stage1_out_prog` redirects the reply straight back to the client.
-  - **SmartNIC hardware offload (`xdp_nn_offload_prog`)**: dedicated hardware-offloadable XDP MLP using only `BPF_MAP_TYPE_ARRAY` (`offload_model_map`, `map_ifindex`) + `prog_ifindex` + `XDP_FLAGS_HW_MODE`, verified on Linux `netdevsim`.
-- **Userspace control plane & tooling ([cmd/syn4ps3/main.go](cmd/syn4ps3/main.go))**:
-  - `serve` (`generic`, `driver`, `offload`, `auto`), `serve-stage1`, `serve-stage2`, `serve-udp`, `stub`
-  - `watch`: asynchronous `BPF_MAP_TYPE_RINGBUF` telemetry subscriber (`--json` / human-readable)
-  - `swap` / `stats` / `send` / `bench` / `train`
-  - `probe`: enumerates NICs and probes `XDP_FLAGS_HW_MODE` offload capability
-  - `verify`: audits `.BTF`/`.BTF.ext` CO-RE sections, zero float ops, and kernel verifier proof stats across all 6 XDP programs
-- **Static & Sanitizer Verification ([verify/verify_core.c](verify/verify_core.c))**:
-  - Runs Clang Static Analyzer + host UBSan/ASan (`signed-integer-overflow,shift,bounds`) across 100,000 randomized MLP trials and 20,000 odd-byte IPv4/UDP checksum trials on the exact shared `bpf/nn_core.h` implementation.
+### v1 Engine ([bpf/xdp_nn.c](bpf/xdp_nn.c), [bpf/nn_core.h](bpf/nn_core.h), UDP `:9999`, `"SYN4"` 29B)
+- **2-layer fixed-point MLP (`16 -> 8 -> 4`, 160 MACs)** with zero float ops, `BPF_MAP_TYPE_ARRAY` double-buffered atomic hot-swap (`model_map` + `active_map`), composite `(src_ip, src_port)` hybrid deduplication with RFC 1982 wraparound, and lock-free `BPF_MAP_TYPE_RINGBUF` telemetry (`events_rb`).
+- **Chained two-node inference**: Node A executes Layer 1 and `bpf_redirect`s to Node B; Node B executes Layer 2 and returns via `XDP_TX`; Node A redirects the reply directly back to the client.
+- **Hardware offload program (`xdp_nn_offload_prog`)**: dedicated SmartNIC-offloadable XDP MLP (`map_ifindex` + `prog_ifindex` + `XDP_FLAGS_HW_MODE`), verified on Linux `netdevsim`.
+
+### v2 Scalable ML Engine ([bpf/xdp_v2.c](bpf/xdp_v2.c), [bpf/v2_core.h](bpf/v2_core.h), UDP `:9998`, `"SYN5"` 272B)
+- **Tail-called 3-layer residual GELU MLP (`64 -> 32 -> 16 -> 8`, 2,688 MACs — 17× larger)**:
+  - Split across 4 tail-called stages (`BPF_MAP_TYPE_PROG_ARRAY`: `xdp_v2_entry` → `xdp_v2_layer1` → `xdp_v2_layer2` → `xdp_v2_layer3`) using a per-CPU scratchpad (`v2_scratch_map`) and `bpf_loop()` so loop bodies are verified once regardless of layer width.
+  - Pooled residual skip connection (`32 -> 16`), 256-entry quantized **GELU LUT** (`v2_lut_map`), and 256-entry **exp LUT** computing pure-integer Softmax confidence (`0..255`).
+- **Multi-opcode command plane & multi-model routing (`model_id = 0..7`, 16 double-buffered slots)**:
+  - `OP_INFER` (`0x01`): single 64-feature inference returning 8 logits + `pred_class` + Softmax confidence.
+  - `OP_BATCH_INFER` (`0x02`): up to 4 × 64-byte vectors in a single UDP packet (**10,752 MACs across 12 tail calls** in one `XDP_TX` round-trip).
+  - `OP_POLICY_ENFORCE` (`0x03`): ML-driven XDP verdict — drops matching predicted classes (`policy_mask`) directly via `XDP_DROP`.
+  - `OP_FLOW_INFER` (`0x04`): extracts live 64-feature temporal windows (EWMA IAT, packet sizes, port transitions, 16-packet rolling history) tracked from passing L3/L4 traffic in `v2_flow_map` and classifies real flows inside XDP.
+  - `OP_PING` (`0x05`) & `OP_STATS` (`0x06`): in-band kernel timestamp & counter queries answered directly via `XDP_TX`.
+  - `OP_WEIGHT_DELTA` (`0x07`): authenticated, replay-protected (`auth_token` + monotonic `update_seq`) in-band online micro-updates that copy the active model to the inactive slot via `bpf_loop`, apply signed Layer-3 weight/bias deltas, and flip `active_slot` atomically in XDP.
 
 ## Build, Verify, Test & Benchmark
 
 ```bash
-make build         # generate bpf/vmlinux.h + bpf2go CO-RE object + bin/syn4ps3
-make train         # train & quantize 4-class telemetry MLP -> testdata/weights_trained.json
-make verify        # Clang Static Analyzer + UBSan/ASan (120k trials) + kernel verifier audit
+make build         # generate bpf/vmlinux.h + bpf2go CO-RE objects + bin/syn4ps3
+make train         # train & quantize v1 4-class telemetry MLP
+make v2-train      # train & quantize v2 8-class 3-layer residual GELU MLPs (model 0 & 1)
+make verify        # Clang Static Analyzer + UBSan/ASan (v1 + v2) + kernel verifier audit (10 progs)
 make test          # unprivileged Go unit tests (-race)
-make test-bpf      # privileged kernel BPF_PROG_TEST_RUN suite (checksums, wraparound, ringbuf, offload)
-make test-e2e      # sudo ./scripts/test_netns.sh (driver-mode E2E + live ringbuf watch)
-make test-chain    # sudo ./scripts/test_chain.sh (3-netns two-node chained XDP E2E)
+make test-bpf      # privileged kernel BPF_PROG_TEST_RUN suite (v1 + v2 tail-call suite)
+make test-e2e      # sudo ./scripts/test_netns.sh (v1 driver-mode E2E + ringbuf watch)
+make test-chain    # sudo ./scripts/test_chain.sh (v1 3-netns two-node chained XDP E2E)
 make test-offload  # sudo ./scripts/test_offload.sh (NIC probe + netdevsim xdpoffload test)
-make bench-e2e     # sudo ./scripts/bench_netns.sh (XDP driver/generic +/- ringbuf vs userspace UDP)
-make test-all      # run everything end to end
+make test-v2       # sudo ./scripts/test_v2_netns.sh (v2 tail-call, batch, policy, live flow, online delta, bench)
+make bench-e2e     # sudo ./scripts/bench_netns.sh (v1 XDP driver/generic +/- ringbuf vs userspace UDP)
+make test-all      # run the complete suite end to end
 ```

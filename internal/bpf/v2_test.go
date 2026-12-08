@@ -1,0 +1,230 @@
+package bpf
+
+import (
+	"encoding/binary"
+	"net"
+	"os"
+	"testing"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/rlimit"
+
+	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
+)
+
+func TestXDPV2TailCallSuite(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("skipping kernel v2 BPF_PROG_TEST_RUN test (requires root/CAP_BPF)")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	// Wire tail-call stages and LUTs
+	zero := uint32(0)
+	luts := nn.DefaultV2LUTs()
+	bluts := v2LutsToBPF(luts)
+	if err := objs.V2LutMap.Update(&zero, &bluts, ebpf.UpdateAny); err != nil {
+		t.Fatalf("populate V2LutMap: %v", err)
+	}
+	for idx, p := range map[uint32]*ebpf.Program{
+		v2StageL1: objs.XdpV2Layer1,
+		v2StageL2: objs.XdpV2Layer2,
+		v2StageL3: objs.XdpV2Layer3,
+	} {
+		fd := uint32(p.FD())
+		if err := objs.V2Progs.Update(&idx, &fd, ebpf.UpdateAny); err != nil {
+			t.Fatalf("wire V2Progs[%d]: %v", idx, err)
+		}
+	}
+
+	// Train two distinct v2 models (model_id=0 and model_id=1)
+	rep0, err := nn.TrainV2AndQuantize(2026, 80)
+	if err != nil {
+		t.Fatalf("TrainV2 0: %v", err)
+	}
+	rep1, err := nn.TrainV2AndQuantize(9999, 80)
+	if err != nil {
+		t.Fatalf("TrainV2 1: %v", err)
+	}
+
+	m0Idx := uint32(0)
+	bm0 := v2ModelToBPF(rep0.Model)
+	if err := objs.V2ModelMap.Update(&m0Idx, &bm0, ebpf.UpdateAny); err != nil {
+		t.Fatalf("init model 0: %v", err)
+	}
+	m1Idx := uint32(2) // model_id=1, slot 0
+	bm1 := v2ModelToBPF(rep1.Model)
+	if err := objs.V2ModelMap.Update(&m1Idx, &bm1, ebpf.UpdateAny); err != nil {
+		t.Fatalf("init model 1: %v", err)
+	}
+
+	const authTok = uint32(0x11223344)
+	// Set policy_mask on model 0 to drop class 1 (burst_ddos)
+	c0Key := uint32(0)
+	c0Val := xdpv2V2ModelCtrl{ActiveSlot: 0, PolicyMask: 1 << 1, AuthToken: authTok}
+	if err := objs.V2CtrlMap.Update(&c0Key, &c0Val, ebpf.UpdateAny); err != nil {
+		t.Fatalf("init ctrl 0: %v", err)
+	}
+	c1Key := uint32(1)
+	c1Val := xdpv2V2ModelCtrl{ActiveSlot: 0, PolicyMask: 0, AuthToken: authTok}
+	if err := objs.V2CtrlMap.Update(&c1Key, &c1Val, ebpf.UpdateAny); err != nil {
+		t.Fatalf("init ctrl 1: %v", err)
+	}
+
+	srcMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	dstMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	srcIP := net.IPv4(10, 99, 4, 1)
+	dstIP := net.IPv4(10, 99, 4, 2)
+
+	runPkt := func(frame wire.V2Frame) (uint32, []byte) {
+		pkt := buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 41000, wire.V2DefaultPort, frame.MarshalBinary())
+		ret, out, err := objs.XdpV2Entry.Test(pkt)
+		if err != nil {
+			t.Fatalf("XdpV2Entry.Test failed: %v", err)
+		}
+		return ret, out
+	}
+
+	// 1. OP_PING
+	ret, out := runPkt(wire.NewV2Ping(1, 0))
+	if ret != xdpTx {
+		t.Fatalf("OP_PING: ret=%d want XDP_TX", ret)
+	}
+	// Verify IPv4 + full 272-byte UDP checksum!
+	if cs := checksum16(out[14:34]); cs != 0 {
+		t.Fatalf("v2 IPv4 checksum invalid: 0x%04x", cs)
+	}
+	udpCopy := append([]byte(nil), out[34:]...)
+	gotCS := binary.BigEndian.Uint16(udpCopy[6:8])
+	udpCopy[6], udpCopy[7] = 0, 0
+	if wantCS := udpChecksum(out[26:30], out[30:34], udpCopy); gotCS != wantCS {
+		t.Fatalf("v2 UDP checksum mismatch: got 0x%04x want 0x%04x", gotCS, wantCS)
+	}
+	resp, err := wire.UnmarshalV2(out[42:])
+	if err != nil || resp.Ack != 1 || resp.Opcode != (wire.V2OpPing|wire.V2OpRespBit) {
+		t.Fatalf("OP_PING resp invalid: %+v err=%v", resp, err)
+	}
+	ktime, _, maxM := resp.DecodePing()
+	if ktime == 0 || maxM != wire.V2MaxModels {
+		t.Fatalf("OP_PING body invalid: ktime=%d maxM=%d", ktime, maxM)
+	}
+
+	// 2. OP_INFER on model 0 AND model 1 -> bit-exact 3-layer GELU + residual + softmax confidence!
+	s0 := rep0.EvalSubset[0]
+	ret, out = runPkt(wire.NewV2Infer(2, 0, s0.Features))
+	if ret != xdpTx {
+		t.Fatalf("OP_INFER model 0: ret=%d want XDP_TX", ret)
+	}
+	resp, err = wire.UnmarshalV2(out[42:])
+	if err != nil {
+		t.Fatalf("UnmarshalV2 infer: %v", err)
+	}
+	item0 := resp.DecodeInferResults()[0]
+	wantOut0, wantPred0, wantConf0 := rep0.Model.Forward(s0.Features, luts)
+	if item0.Logits != wantOut0 || item0.PredClass != wantPred0 || item0.Confidence != wantConf0 {
+		t.Fatalf("OP_INFER model 0 mismatch: kernel=(%v,%d,%d) ref=(%v,%d,%d)",
+			item0.Logits, item0.PredClass, item0.Confidence, wantOut0, wantPred0, wantConf0)
+	}
+
+	ret, out = runPkt(wire.NewV2Infer(3, 1, s0.Features))
+	if ret != xdpTx {
+		t.Fatalf("OP_INFER model 1: ret=%d want XDP_TX", ret)
+	}
+	resp, _ = wire.UnmarshalV2(out[42:])
+	item1 := resp.DecodeInferResults()[0]
+	wantOut1, wantPred1, wantConf1 := rep1.Model.Forward(s0.Features, luts)
+	if item1.Logits != wantOut1 || item1.PredClass != wantPred1 || item1.Confidence != wantConf1 {
+		t.Fatalf("OP_INFER model 1 mismatch: kernel=(%v,%d,%d) ref=(%v,%d,%d)",
+			item1.Logits, item1.PredClass, item1.Confidence, wantOut1, wantPred1, wantConf1)
+	}
+
+	// 3. OP_BATCH_INFER with 4 vectors (10,752 MACs across 12 tail calls in ONE packet!)
+	batchIn := [][wire.V2InDim]int8{
+		rep0.EvalSubset[0].Features,
+		rep0.EvalSubset[1].Features,
+		rep0.EvalSubset[2].Features,
+		rep0.EvalSubset[3].Features,
+	}
+	ret, out = runPkt(wire.NewV2BatchInfer(4, 0, batchIn))
+	if ret != xdpTx {
+		t.Fatalf("OP_BATCH_INFER: ret=%d want XDP_TX", ret)
+	}
+	resp, _ = wire.UnmarshalV2(out[42:])
+	bItems := resp.DecodeInferResults()
+	if len(bItems) != 4 {
+		t.Fatalf("expected 4 batch results, got %d", len(bItems))
+	}
+	for i := 0; i < 4; i++ {
+		wo, wp, wc := rep0.Model.Forward(batchIn[i], luts)
+		if bItems[i].Logits != wo || bItems[i].PredClass != wp || bItems[i].Confidence != wc {
+			t.Fatalf("batch[%d] mismatch: kernel=(%v,%d,%d) ref=(%v,%d,%d)",
+				i, bItems[i].Logits, bItems[i].PredClass, bItems[i].Confidence, wo, wp, wc)
+		}
+	}
+
+	// 4. OP_POLICY_ENFORCE: class 1 sample MUST return XDP_DROP; class 0 sample MUST return XDP_TX!
+	var cls0Sample, cls1Sample nn.V2Sample
+	for _, s := range rep0.EvalSubset {
+		_, p, _ := rep0.Model.Forward(s.Features, luts)
+		if p == 0 {
+			cls0Sample = s
+		}
+		if p == 1 {
+			cls1Sample = s
+		}
+	}
+	ret, _ = runPkt(wire.NewV2PolicyEnforce(5, 0, cls1Sample.Features))
+	if ret != xdpDrop {
+		t.Fatalf("OP_POLICY_ENFORCE class 1: got ret=%d want XDP_DROP (%d)", ret, xdpDrop)
+	}
+	ret, _ = runPkt(wire.NewV2PolicyEnforce(6, 0, cls0Sample.Features))
+	if ret != xdpTx {
+		t.Fatalf("OP_POLICY_ENFORCE class 0: got ret=%d want XDP_TX (%d)", ret, xdpTx)
+	}
+
+	// 5. OP_WEIGHT_DELTA: bad token -> XDP_DROP; valid token -> atomic slot flip; replay seq -> XDP_DROP!
+	var dw3 [16]int8
+	ret, _ = runPkt(wire.NewV2WeightDelta(7, 0, 0xDEADBEEF, 1, 7, dw3, 50000))
+	if ret != xdpDrop {
+		t.Fatalf("bad auth delta: got ret=%d want XDP_DROP", ret)
+	}
+	// Huge positive bias delta on class 7 forces class 7 to win for cls0Sample!
+	ret, out = runPkt(wire.NewV2WeightDelta(8, 0, authTok, 1, 7, dw3, 500000))
+	if ret != xdpTx {
+		t.Fatalf("valid auth delta: got ret=%d want XDP_TX", ret)
+	}
+	resp, _ = wire.UnmarshalV2(out[42:])
+	if resp.Body[0] != 1 { // new active_slot == 1
+		t.Fatalf("expected active_slot=1 after delta, got %d", resp.Body[0])
+	}
+	// Replay of update_seq=1 must be dropped!
+	ret, _ = runPkt(wire.NewV2WeightDelta(9, 0, authTok, 1, 7, dw3, 500000))
+	if ret != xdpDrop {
+		t.Fatalf("replayed delta seq: got ret=%d want XDP_DROP", ret)
+	}
+	// Inference on cls0Sample now predicts class 7 due to in-band online bias delta!
+	ret, out = runPkt(wire.NewV2Infer(10, 0, cls0Sample.Features))
+	if ret != xdpTx {
+		t.Fatalf("post-delta infer: ret=%d want XDP_TX", ret)
+	}
+	resp, _ = wire.UnmarshalV2(out[42:])
+	afterItem := resp.DecodeInferResults()[0]
+	if afterItem.PredClass != 7 || afterItem.ActiveSlot != 1 {
+		t.Fatalf("expected post-delta pred=7 slot=1, got pred=%d slot=%d logits=%v",
+			afterItem.PredClass, afterItem.ActiveSlot, afterItem.Logits)
+	}
+
+	// 6. VerifyV2All kernel verifier proofs
+	vrep, err := VerifyV2All()
+	if err != nil || len(vrep.Programs) != 4 {
+		t.Fatalf("VerifyV2All failed: rep=%+v err=%v", vrep, err)
+	}
+}

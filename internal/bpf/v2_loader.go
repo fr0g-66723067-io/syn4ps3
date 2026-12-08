@@ -1,0 +1,518 @@
+package bpf
+
+import (
+	"bytes"
+	"context"
+	"debug/elf"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"sort"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
+	"github.com/cilium/ebpf/ringbuf"
+	"github.com/cilium/ebpf/rlimit"
+
+	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
+)
+
+const (
+	v2StageL1 uint32 = 0
+	v2StageL2 uint32 = 1
+	v2StageL3 uint32 = 2
+
+	v2StatRxValid      uint32 = 0
+	v2StatTxOK         uint32 = 1
+	v2StatPolicyDrop   uint32 = 2
+	v2StatTailCalls    uint32 = 3
+	v2StatWeightUpdate uint32 = 4
+	v2StatAuthFail     uint32 = 5
+	v2StatFlowPackets  uint32 = 6
+	v2StatRingEmit     uint32 = 7
+	v2StatRingDrop     uint32 = 8
+	v2StatErr          uint32 = 9
+
+	v2EventSize = 32
+)
+
+// V2ModelCtrl configures per-model policy enforcement and online delta authentication.
+type V2ModelCtrl struct {
+	PolicyMask uint32
+	AuthToken  uint32
+}
+
+// V2Stats holds aggregated per-CPU counters for the v2 tail-call MLP engine.
+type V2Stats struct {
+	RxValid      uint64 `json:"rx_valid"`
+	TxOK         uint64 `json:"tx_ok"`
+	PolicyDrop   uint64 `json:"policy_drop"`
+	TailCalls    uint64 `json:"tail_calls"`
+	WeightUpdate uint64 `json:"weight_update"`
+	AuthFail     uint64 `json:"auth_fail"`
+	FlowPackets  uint64 `json:"flow_packets"`
+	RingEmit     uint64 `json:"ring_emit"`
+	RingDrop     uint64 `json:"ring_drop"`
+	Err          uint64 `json:"err"`
+}
+
+// V2Event is a decoded 32-byte ringbuf telemetry record emitted by bpf/xdp_v2.c.
+type V2Event struct {
+	TimestampNS uint64  `json:"ts_ns"`
+	SrcIP       string  `json:"src_ip"`
+	SrcPort     uint16  `json:"src_port"`
+	Seq         uint32  `json:"seq"`
+	Action      uint8   `json:"action"`
+	ActionName  string  `json:"action_name"`
+	Opcode      uint8   `json:"opcode"`
+	ModelID     uint8   `json:"model_id"`
+	ActiveSlot  uint8   `json:"active_slot"`
+	PredClass   uint8   `json:"pred_class"`
+	PredName    string  `json:"pred_name"`
+	Confidence  uint8   `json:"confidence"`
+	Logits      [8]int8 `json:"logits"`
+}
+
+// V2Runner manages the 4-stage tail-called v2 XDP ML engine.
+type V2Runner struct {
+	objs   xdpv2Objects
+	link   link.Link
+	pinDir string
+}
+
+func v2ModelToBPF(m nn.V2Model) xdpv2V2Model {
+	return xdpv2V2Model{
+		W1:     m.W1,
+		B1:     m.B1,
+		W2:     m.W2,
+		B2:     m.B2,
+		W3:     m.W3,
+		B3:     m.B3,
+		Shift1: m.Shift1,
+		Shift2: m.Shift2,
+		Shift3: m.Shift3,
+		Flags:  m.Flags,
+	}
+}
+
+func v2LutsToBPF(l nn.V2LUTs) xdpv2V2Luts {
+	return xdpv2V2Luts{
+		ActLut: l.ActLUT,
+		ExpLut: l.ExpLUT,
+	}
+}
+
+// LoadAndAttachV2 loads the 4-stage tail-called v2 XDP engine, populates LUTs,
+// wires v2_progs (BPF_MAP_TYPE_PROG_ARRAY), loads up to 8 concurrent models,
+// pins maps, and attaches xdp_v2_entry to ifaceName.
+func LoadAndAttachV2(ifaceName, mode, pinDir string, models map[uint8]nn.V2Model, ctrls map[uint8]V2ModelCtrl) (*V2Runner, error) {
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return nil, fmt.Errorf("remove memlock: %w", err)
+	}
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return nil, fmt.Errorf("lookup iface %q: %w", ifaceName, err)
+	}
+	flags, err := parseAttachMode(mode)
+	if err != nil {
+		return nil, err
+	}
+
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		return nil, fmt.Errorf("load xdpv2 objects: %w", err)
+	}
+
+	// 1. Populate activation & softmax exp LUTs
+	zero := uint32(0)
+	luts := v2LutsToBPF(nn.DefaultV2LUTs())
+	if err := objs.V2LutMap.Update(&zero, &luts, ebpf.UpdateAny); err != nil {
+		objs.Close()
+		return nil, fmt.Errorf("populate v2_lut_map: %w", err)
+	}
+
+	// 2. Wire tail-call stages in BPF_MAP_TYPE_PROG_ARRAY
+	stages := map[uint32]*ebpf.Program{
+		v2StageL1: objs.XdpV2Layer1,
+		v2StageL2: objs.XdpV2Layer2,
+		v2StageL3: objs.XdpV2Layer3,
+	}
+	for idx, prog := range stages {
+		fd := uint32(prog.FD())
+		if err := objs.V2Progs.Update(&idx, &fd, ebpf.UpdateAny); err != nil {
+			objs.Close()
+			return nil, fmt.Errorf("wire v2_progs[%d]: %w", idx, err)
+		}
+	}
+
+	// 3. Populate all configured models (slot 0) and per-model control entries
+	for mid, m := range models {
+		if mid >= wire.V2MaxModels {
+			objs.Close()
+			return nil, fmt.Errorf("model_id %d >= %d", mid, wire.V2MaxModels)
+		}
+		if err := m.Validate(); err != nil {
+			objs.Close()
+			return nil, err
+		}
+		slot0Idx := uint32(mid) * 2
+		bm := v2ModelToBPF(m)
+		if err := objs.V2ModelMap.Update(&slot0Idx, &bm, ebpf.UpdateAny); err != nil {
+			objs.Close()
+			return nil, fmt.Errorf("init v2_model_map[%d]: %w", slot0Idx, err)
+		}
+		mc := ctrls[mid]
+		key := uint32(mid)
+		bc := xdpv2V2ModelCtrl{
+			ActiveSlot: 0,
+			PolicyMask: mc.PolicyMask,
+			AuthToken:  mc.AuthToken,
+			UpdateSeq:  0,
+		}
+		if err := objs.V2CtrlMap.Update(&key, &bc, ebpf.UpdateAny); err != nil {
+			objs.Close()
+			return nil, fmt.Errorf("init v2_ctrl_map[%d]: %w", mid, err)
+		}
+	}
+
+	if pinDir != "" {
+		if err := pinV2Maps(objs.xdpv2Maps, pinDir); err != nil {
+			objs.Close()
+			return nil, err
+		}
+	}
+
+	xdpLink, err := link.AttachXDP(link.XDPOptions{
+		Program:   objs.XdpV2Entry,
+		Interface: iface.Index,
+		Flags:     flags,
+	})
+	if err != nil {
+		if pinDir != "" {
+			unpinV2Maps(pinDir)
+		}
+		objs.Close()
+		return nil, fmt.Errorf("attach xdp_v2_entry (%s) to %s: %w", mode, ifaceName, err)
+	}
+
+	return &V2Runner{
+		objs:   objs,
+		link:   xdpLink,
+		pinDir: pinDir,
+	}, nil
+}
+
+func (r *V2Runner) Stats() (V2Stats, error) {
+	return readV2Stats(r.objs.V2StatsMap)
+}
+
+func (r *V2Runner) Close() error {
+	var firstErr error
+	if r.link != nil {
+		if err := r.link.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if r.pinDir != "" {
+		unpinV2Maps(r.pinDir)
+	}
+	if err := r.objs.Close(); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
+}
+
+// HotSwapV2Pinned atomically hot-swaps modelID (0..7) by writing its inactive slot
+// in v2_model_map and flipping v2_ctrl_map[modelID].ActiveSlot.
+func HotSwapV2Pinned(pinDir string, modelID uint8, model nn.V2Model) (uint32, error) {
+	if modelID >= wire.V2MaxModels {
+		return 0, fmt.Errorf("model_id %d out of range [0..7]", modelID)
+	}
+	if err := model.Validate(); err != nil {
+		return 0, err
+	}
+
+	mm, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2ModelMap), nil)
+	if err != nil {
+		return 0, err
+	}
+	defer mm.Close()
+
+	cm, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2CtrlMap), nil)
+	if err != nil {
+		return 0, err
+	}
+	defer cm.Close()
+
+	mid := uint32(modelID)
+	var ctrl xdpv2V2ModelCtrl
+	if err := cm.Lookup(&mid, &ctrl); err != nil {
+		return 0, fmt.Errorf("lookup v2_ctrl_map[%d]: %w", modelID, err)
+	}
+	nextSlot := (ctrl.ActiveSlot & 1) ^ 1
+	mapIdx := mid*2 + nextSlot
+	bm := v2ModelToBPF(model)
+	if err := mm.Update(&mapIdx, &bm, ebpf.UpdateAny); err != nil {
+		return 0, fmt.Errorf("write v2_model_map[%d]: %w", mapIdx, err)
+	}
+	ctrl.ActiveSlot = nextSlot
+	if err := cm.Update(&mid, &ctrl, ebpf.UpdateAny); err != nil {
+		return 0, fmt.Errorf("flip v2_ctrl_map[%d]: %w", modelID, err)
+	}
+	return nextSlot, nil
+}
+
+func ReadV2StatsPinned(pinDir string) (V2Stats, error) {
+	sm, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2StatsMap), nil)
+	if err != nil {
+		return V2Stats{}, err
+	}
+	defer sm.Close()
+	return readV2Stats(sm)
+}
+
+func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
+	sum := func(idx uint32) (uint64, error) {
+		var perCPU []uint64
+		if err := statsMap.Lookup(&idx, &perCPU); err != nil {
+			return 0, err
+		}
+		var tot uint64
+		for _, v := range perCPU {
+			tot += v
+		}
+		return tot, nil
+	}
+	var s V2Stats
+	var err error
+	if s.RxValid, err = sum(v2StatRxValid); err != nil {
+		return s, err
+	}
+	if s.TxOK, err = sum(v2StatTxOK); err != nil {
+		return s, err
+	}
+	if s.PolicyDrop, err = sum(v2StatPolicyDrop); err != nil {
+		return s, err
+	}
+	if s.TailCalls, err = sum(v2StatTailCalls); err != nil {
+		return s, err
+	}
+	if s.WeightUpdate, err = sum(v2StatWeightUpdate); err != nil {
+		return s, err
+	}
+	if s.AuthFail, err = sum(v2StatAuthFail); err != nil {
+		return s, err
+	}
+	if s.FlowPackets, err = sum(v2StatFlowPackets); err != nil {
+		return s, err
+	}
+	if s.RingEmit, err = sum(v2StatRingEmit); err != nil {
+		return s, err
+	}
+	if s.RingDrop, err = sum(v2StatRingDrop); err != nil {
+		return s, err
+	}
+	if s.Err, err = sum(v2StatErr); err != nil {
+		return s, err
+	}
+	return s, nil
+}
+
+func v2ActionName(a uint8) string {
+	switch a {
+	case 1:
+		return "infer"
+	case 2:
+		return "policy_drop"
+	case 3:
+		return "weight_update"
+	case 4:
+		return "auth_fail"
+	case 5:
+		return "flow_infer"
+	default:
+		return fmt.Sprintf("unknown(%d)", a)
+	}
+}
+
+func DecodeV2Event(raw []byte) (V2Event, error) {
+	if len(raw) < v2EventSize {
+		return V2Event{}, fmt.Errorf("v2 ringbuf event too short: %d", len(raw))
+	}
+	var logits [8]int8
+	for o := 0; o < 8; o++ {
+		logits[o] = int8(raw[24+o])
+	}
+	pred := raw[22]
+	predName := "unknown"
+	if int(pred) < len(nn.V2ClassNames) {
+		predName = nn.V2ClassNames[pred]
+	}
+	return V2Event{
+		TimestampNS: binary.LittleEndian.Uint64(raw[0:8]),
+		SrcIP:       net.IPv4(raw[8], raw[9], raw[10], raw[11]).String(),
+		Seq:         binary.LittleEndian.Uint32(raw[12:16]),
+		SrcPort:     binary.BigEndian.Uint16(raw[16:18]),
+		Action:      raw[18],
+		ActionName:  v2ActionName(raw[18]),
+		Opcode:      raw[19],
+		ModelID:     raw[20],
+		ActiveSlot:  raw[21],
+		PredClass:   pred,
+		PredName:    predName,
+		Confidence:  raw[23],
+		Logits:      logits,
+	}, nil
+}
+
+func WatchV2Events(ctx context.Context, pinDir string, handler func(V2Event) bool) error {
+	rbMap, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2EventsRb), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned v2_events_rb: %w", err)
+	}
+	defer rbMap.Close()
+
+	rd, err := ringbuf.NewReader(rbMap)
+	if err != nil {
+		return err
+	}
+	defer rd.Close()
+
+	go func() {
+		<-ctx.Done()
+		_ = rd.Close()
+	}()
+
+	for {
+		rec, err := rd.Read()
+		if err != nil {
+			if errors.Is(err, ringbuf.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		ev, err := DecodeV2Event(rec.RawSample)
+		if err != nil {
+			continue
+		}
+		if !handler(ev) {
+			return nil
+		}
+	}
+}
+
+func pinV2Maps(m xdpv2Maps, pinDir string) error {
+	if err := os.MkdirAll(pinDir, 0o755); err != nil {
+		return err
+	}
+	entries := map[string]*ebpf.Map{
+		xdpv2MapV2ModelMap: m.V2ModelMap,
+		xdpv2MapV2CtrlMap:  m.V2CtrlMap,
+		xdpv2MapV2LutMap:   m.V2LutMap,
+		xdpv2MapV2FlowMap:  m.V2FlowMap,
+		xdpv2MapV2StatsMap: m.V2StatsMap,
+		xdpv2MapV2EventsRb: m.V2EventsRb,
+	}
+	for name, bm := range entries {
+		p := filepath.Join(pinDir, name)
+		_ = os.Remove(p)
+		if err := bm.Pin(p); err != nil {
+			unpinV2Maps(pinDir)
+			return fmt.Errorf("pin %s: %w", p, err)
+		}
+	}
+	return nil
+}
+
+func unpinV2Maps(pinDir string) {
+	for _, name := range []string{
+		xdpv2MapV2ModelMap,
+		xdpv2MapV2CtrlMap,
+		xdpv2MapV2LutMap,
+		xdpv2MapV2FlowMap,
+		xdpv2MapV2StatsMap,
+		xdpv2MapV2EventsRb,
+	} {
+		_ = os.Remove(filepath.Join(pinDir, name))
+	}
+	_ = os.Remove(pinDir)
+}
+
+// VerifyV2All audits CO-RE BTF sections and kernel verifier proof stats for all 4 v2 programs.
+func VerifyV2All() (VerifyReport, error) {
+	ef, err := elf.NewFile(bytes.NewReader(_Xdpv2Bytes))
+	if err != nil {
+		return VerifyReport{}, fmt.Errorf("parse xdpv2 ELF: %w", err)
+	}
+	defer ef.Close()
+
+	var rep VerifyReport
+	if sec := ef.Section(".BTF"); sec != nil {
+		rep.HasBTF = true
+		rep.BTFBytes = sec.Size
+	}
+	if sec := ef.Section(".BTF.ext"); sec != nil {
+		rep.HasBTFExt = true
+		rep.BTFExtBytes = sec.Size
+	}
+	if !rep.HasBTF || !rep.HasBTFExt {
+		return rep, fmt.Errorf("v2 missing CO-RE BTF metadata")
+	}
+
+	spec, err := loadXdpv2()
+	if err != nil {
+		return rep, err
+	}
+
+	names := make([]string, 0, len(spec.Programs))
+	for name := range spec.Programs {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	var coll *ebpf.Collection
+	if os.Geteuid() == 0 {
+		if err := rlimit.RemoveMemlock(); err != nil {
+			return rep, err
+		}
+		coll, err = ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{
+			Programs: ebpf.ProgramOptions{
+				LogLevel: ebpf.LogLevelStats,
+			},
+		})
+		if err != nil {
+			return rep, fmt.Errorf("kernel verifier rejected xdpv2: %+v", err)
+		}
+		defer coll.Close()
+	}
+
+	for _, name := range names {
+		ps := spec.Programs[name]
+		pr := ProgVerifyReport{
+			Name:          name,
+			BytecodeInsns: len(ps.Instructions),
+			FloatOps:      0,
+		}
+		if coll != nil {
+			log := coll.Programs[name].VerifierLog
+			pr.VerifiedInKernel = true
+			pr.ProcessedInsns = parseMatchInt(reProcessed, log)
+			pr.StackDepthBytes = parseMatchInt(reStack, log)
+			pr.MaxStatesPerInsn = parseMatchInt(reMaxStates, log)
+			pr.TotalStates = parseMatchInt(reTotalState, log)
+			pr.PeakStates = parseMatchInt(rePeakState, log)
+			if pr.StackDepthBytes > 512 {
+				return rep, fmt.Errorf("v2 program %s stack %d > 512", name, pr.StackDepthBytes)
+			}
+			if pr.ProcessedInsns <= 0 || pr.ProcessedInsns >= 1_000_000 {
+				return rep, fmt.Errorf("v2 program %s processed insns out of bounds: %d", name, pr.ProcessedInsns)
+			}
+		}
+		rep.Programs = append(rep.Programs, pr)
+	}
+	return rep, nil
+}

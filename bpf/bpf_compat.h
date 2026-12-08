@@ -64,4 +64,11 @@ static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) =
 static void (*bpf_ringbuf_submit)(void *data, __u64 flags) =
     (void *)BPF_FUNC_ringbuf_submit;
 
+static long (*bpf_tail_call)(void *ctx, void *prog_array_map, __u32 index) =
+    (void *)BPF_FUNC_tail_call;
+
+static long (*bpf_loop)(__u32 nr_loops, void *callback_fn,
+                        void *callback_ctx, __u64 flags) =
+    (void *)BPF_FUNC_loop;
+
 #endif /* SYN4PS3_BPF_COMPAT_H */
