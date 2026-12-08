@@ -67,6 +67,16 @@ type xdpv2V2ModelCtrl struct {
 	AuthK1        uint64
 }
 
+type xdpv2V2PeerRoute struct {
+	_       structs.HostLayout
+	Active  uint32
+	DstIp   uint32
+	DstPort uint16
+	DstMac  [6]uint8
+	SrcMac  [6]uint8
+	Pad     uint16
+}
+
 type xdpv2V2PluginCfg struct {
 	_           structs.HostLayout
 	Active      uint32
@@ -122,6 +132,7 @@ const (
 	xdpv2MapV2FlowMap      = "v2_flow_map"
 	xdpv2MapV2LutMap       = "v2_lut_map"
 	xdpv2MapV2ModelMap     = "v2_model_map"
+	xdpv2MapV2PeerMap      = "v2_peer_map"
 	xdpv2MapV2PluginCfgMap = "v2_plugin_cfg_map"
 	xdpv2MapV2Plugins      = "v2_plugins"
 	xdpv2MapV2Progs        = "v2_progs"
@@ -191,6 +202,7 @@ type xdpv2MapSpecs struct {
 	V2FlowMap      *ebpf.MapSpec `ebpf:"v2_flow_map"`
 	V2LutMap       *ebpf.MapSpec `ebpf:"v2_lut_map"`
 	V2ModelMap     *ebpf.MapSpec `ebpf:"v2_model_map"`
+	V2PeerMap      *ebpf.MapSpec `ebpf:"v2_peer_map"`
 	V2PluginCfgMap *ebpf.MapSpec `ebpf:"v2_plugin_cfg_map"`
 	V2Plugins      *ebpf.MapSpec `ebpf:"v2_plugins"`
 	V2Progs        *ebpf.MapSpec `ebpf:"v2_progs"`
@@ -230,6 +242,7 @@ type xdpv2Maps struct {
 	V2FlowMap      *ebpf.Map `ebpf:"v2_flow_map"`
 	V2LutMap       *ebpf.Map `ebpf:"v2_lut_map"`
 	V2ModelMap     *ebpf.Map `ebpf:"v2_model_map"`
+	V2PeerMap      *ebpf.Map `ebpf:"v2_peer_map"`
 	V2PluginCfgMap *ebpf.Map `ebpf:"v2_plugin_cfg_map"`
 	V2Plugins      *ebpf.Map `ebpf:"v2_plugins"`
 	V2Progs        *ebpf.Map `ebpf:"v2_progs"`
@@ -245,6 +258,7 @@ func (m *xdpv2Maps) Close() error {
 		m.V2FlowMap,
 		m.V2LutMap,
 		m.V2ModelMap,
+		m.V2PeerMap,
 		m.V2PluginCfgMap,
 		m.V2Plugins,
 		m.V2Progs,

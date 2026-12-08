@@ -314,6 +314,37 @@ func (s *Server) toolSpecs() []toolSpec {
 				},
 			},
 		},
+		{
+			Name:        "swarm_kernel_forward",
+			Description: "Zero-copy XDP-to-XDP 2-node neural inference: SourceNode runs its 3-layer MLP in XDP and forwards the 64-D quantized tensor directly to TargetNode's XDP hook without crossing userspace on either node.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"source_node", "target_node"},
+				"properties": map[string]any{
+					"source_node":  map[string]any{"type": "string"},
+					"target_node":  map[string]any{"type": "string"},
+					"peer_slot":    map[string]any{"type": "integer", "minimum": 0, "maximum": 7, "default": 0},
+					"source_model": map[string]any{"type": "integer", "default": 0},
+					"target_model": map[string]any{"type": "integer", "default": 1},
+					"action":       map[string]any{"type": "string", "default": "sys_metrics"},
+					"latent_vec":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+				},
+			},
+		},
+		{
+			Name:        "swarm_blob_sync",
+			Description: "Stream a multi-KB binary blob (sandboxed file) or live 2,928-byte quantized v2_model from source_node to all peer nodes over SipHash-signed chunked SYNK frames, atomically hot-swapping received models.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"source_node", "kind"},
+				"properties": map[string]any{
+					"source_node": map[string]any{"type": "string"},
+					"kind":        map[string]any{"type": "string", "enum": []string{"model", "file"}},
+					"model_id":    map[string]any{"type": "integer", "default": 0},
+					"path":        map[string]any{"type": "string"},
+				},
+			},
+		},
 	}
 }
 
@@ -538,6 +569,48 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			return nil, err
 		}
 		return s.coord.AdaptControl(a.Nodes, a.Mode, a.Slot, a.AdaptThresh, a.AdaptStep, a.TargetClass, a.BiasDelta, a.ConfStep)
+
+	case "swarm_kernel_forward":
+		var a struct {
+			SourceNode  string `json:"source_node"`
+			TargetNode  string `json:"target_node"`
+			PeerSlot    uint8  `json:"peer_slot"`
+			SourceModel uint8  `json:"source_model"`
+			TargetModel uint8  `json:"target_model"`
+			Action      string `json:"action"`
+			LatentVec   []int  `json:"latent_vec"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		var latent [wire.V2InDim]int8
+		if len(a.LatentVec) == wire.V2InDim {
+			for i := 0; i < wire.V2InDim; i++ {
+				latent[i] = int8(a.LatentVec[i])
+			}
+		} else {
+			if a.Action == "" {
+				a.Action = "sys_metrics"
+			}
+			act, err := nn.ParseSwarmAction(a.Action)
+			if err != nil {
+				return nil, err
+			}
+			latent = nn.EncodeLatentIntent(act, 0, 0)
+		}
+		return s.coord.KernelForward(a.SourceNode, a.TargetNode, a.PeerSlot, a.SourceModel, a.TargetModel, latent)
+
+	case "swarm_blob_sync":
+		var a struct {
+			SourceNode string `json:"source_node"`
+			Kind       string `json:"kind"`
+			ModelID    uint8  `json:"model_id"`
+			Path       string `json:"path"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		return s.coord.BlobSync(a.SourceNode, a.Kind, a.Path, a.ModelID)
 
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)

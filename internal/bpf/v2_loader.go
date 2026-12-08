@@ -45,6 +45,7 @@ const (
 	v2StatSwarmRej     uint32 = 15
 	v2StatPluginCall   uint32 = 16
 	v2StatPluginMiss   uint32 = 17
+	v2StatXDPFwd       uint32 = 18
 
 	v2EventSize      = 32
 	v2SwarmEventSize = 216
@@ -96,6 +97,7 @@ type V2Stats struct {
 	SwarmReject   uint64 `json:"swarm_reject"`
 	PluginCalls   uint64 `json:"plugin_calls"`
 	PluginMisses  uint64 `json:"plugin_misses"`
+	XDPForward    uint64 `json:"xdp_forward"`
 }
 
 // SwarmEvent is a decoded 216-byte binary dispatch record streamed from XDP v2_swarm_rb
@@ -424,6 +426,9 @@ func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
 	if s.PluginMisses, err = sum(v2StatPluginMiss); err != nil {
 		return s, err
 	}
+	if s.XDPForward, err = sum(v2StatXDPFwd); err != nil {
+		return s, err
+	}
 	return s, nil
 }
 
@@ -644,6 +649,7 @@ func pinV2Maps(m xdpv2Maps, pinDir string) error {
 		xdpv2MapV2SwarmRb:      m.V2SwarmRb,
 		xdpv2MapV2Plugins:      m.V2Plugins,
 		xdpv2MapV2PluginCfgMap: m.V2PluginCfgMap,
+		xdpv2MapV2PeerMap:      m.V2PeerMap,
 	}
 	for name, bm := range entries {
 		p := filepath.Join(pinDir, name)
@@ -667,6 +673,7 @@ func unpinV2Maps(pinDir string) {
 		xdpv2MapV2SwarmRb,
 		xdpv2MapV2Plugins,
 		xdpv2MapV2PluginCfgMap,
+		xdpv2MapV2PeerMap,
 	} {
 		_ = os.Remove(filepath.Join(pinDir, name))
 	}

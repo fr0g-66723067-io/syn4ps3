@@ -56,7 +56,7 @@ func NewWorkerWithMesh(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 u
 	if err != nil {
 		return nil, fmt.Errorf("init binary KV/lock mesh: %w", err)
 	}
-	return &Worker{
+	w := &Worker{
 		nodeID:    nodeID,
 		rootDir:   filepath.Clean(absRoot),
 		runner:    runner,
@@ -64,7 +64,46 @@ func NewWorkerWithMesh(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 u
 		k1:        k1,
 		mesh:      mesh,
 		autoAdapt: autoAdapt,
-	}, nil
+	}
+	mesh.SetBlobHandler(w.handleIncomingBlob)
+	return w, nil
+}
+
+func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byte) error {
+	switch kind {
+	case wire.BlobKindModel:
+		if w.runner == nil {
+			return fmt.Errorf("no live V2Runner for model blob %q", name)
+		}
+		nextSlot, err := w.runner.HotSwapModelRaw(modelID, data)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		w.mesh.Put("blob:model:"+w.nodeID, []byte(fmt.Sprintf("model=%d,slot=%d,bytes=%d,sha=%x", modelID, nextSlot, len(data), sum[:4])))
+		return nil
+
+	default: // wire.BlobKindFile
+		rel := filepath.Join("blobs", filepath.Base(name))
+		full, err := w.resolveSandboxed(rel)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			return err
+		}
+		tmp := full + ".tmp"
+		if err := os.WriteFile(tmp, data, 0o644); err != nil {
+			return err
+		}
+		if err := os.Rename(tmp, full); err != nil {
+			_ = os.Remove(tmp)
+			return err
+		}
+		sum := sha256.Sum256(data)
+		w.mesh.Put("blob:file:"+w.nodeID+":"+filepath.Base(name), []byte(fmt.Sprintf("bytes=%d,sha=%x", len(data), sum[:4])))
+		return nil
+	}
 }
 
 // Mesh exposes the worker's binary KV/lock replication mesh for diagnostics or tests.
@@ -474,6 +513,60 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			copyData(&res, out[:])
 			res.StateVec = bytesToLatent(out[:], int64(newConf), int64(nextSlot))
 			return res
+
+		case wire.SwarmSubopBlobSync:
+			key, val, err := wire.DecodeBinaryOperand(ev.Operand)
+			if err != nil || len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			kStr := string(key)
+			var blobKind uint8
+			var modelID uint8
+			var blobName string
+			var payload []byte
+			if kStr == "model" {
+				blobKind = wire.BlobKindModel
+				if len(val) >= 1 {
+					modelID = val[0] & (wire.V2MaxModels - 1)
+				}
+				blobName = fmt.Sprintf("model-%d.bin", modelID)
+				payload, err = w.runner.ExportModelRaw(modelID)
+				if err != nil {
+					res.Status = wire.SwarmStatusIO
+					copyData(&res, []byte(err.Error()))
+					return res
+				}
+			} else if strings.HasPrefix(kStr, "file:") {
+				rel := strings.TrimPrefix(kStr, "file:")
+				full, rerr := w.resolveSandboxed(rel)
+				if rerr != nil {
+					res.Status = wire.SwarmStatusSandbox
+					return res
+				}
+				payload, err = os.ReadFile(full)
+				if err != nil {
+					res.Status = wire.SwarmStatusNotFound
+					return res
+				}
+				blobKind = wire.BlobKindFile
+				blobName = filepath.Base(rel)
+			} else {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+
+			acked, hashHex, chunks, serr := w.mesh.SendBlob(context.Background(), blobName, blobKind, modelID, payload)
+			if serr != nil {
+				res.Status = wire.SwarmStatusIO
+				copyData(&res, []byte(serr.Error()))
+				return res
+			}
+			ack := fmt.Sprintf("blob_synced:name=%s,kind=%d,bytes=%d,chunks=%d,acked=%d,sha=%s",
+				blobName, blobKind, len(payload), chunks, acked, hashHex)
+			copyData(&res, []byte(ack))
+			res.StateVec = hashToLatent([]byte(ack))
+			return res
 		}
 
 		if st, err := w.runner.Stats(); err == nil {
@@ -567,7 +660,7 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 
 		case wire.SwarmSubopKVDigest:
 			st := w.mesh.Stats()
-			var buf [52]byte
+			var buf [68]byte
 			binary.BigEndian.PutUint32(buf[0:4], st.LiveKeys)
 			binary.BigEndian.PutUint32(buf[4:8], st.ActiveLocks)
 			binary.BigEndian.PutUint64(buf[8:16], st.LamportTS)
@@ -576,6 +669,8 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			binary.BigEndian.PutUint64(buf[32:40], st.SyncApplied)
 			binary.BigEndian.PutUint64(buf[40:48], st.AuthRejected)
 			binary.BigEndian.PutUint32(buf[48:52], st.PeerCount)
+			binary.BigEndian.PutUint64(buf[52:60], st.AntiEntropyRepairs)
+			binary.BigEndian.PutUint64(buf[60:68], st.BlobsReceived)
 			copyData(&res, buf[:])
 			res.StateVec = hashToLatent(buf[:])
 

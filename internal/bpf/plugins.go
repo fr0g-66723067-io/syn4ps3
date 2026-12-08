@@ -3,7 +3,9 @@ package bpf
 import (
 	"bytes"
 	"debug/elf"
+	"encoding/binary"
 	"fmt"
+	"net"
 	"os"
 	"sort"
 
@@ -229,6 +231,148 @@ func (r *V2Runner) ApplyMicroUpdate(modelID, neuron uint8, w3Delta [nn.V2H2Dim]i
 		return 0, 0, fmt.Errorf("atomic flip v2_ctrl_map[%d]: %w", mid, err)
 	}
 	return nextSlot, ctrl.ConfThreshold, nil
+}
+
+// V2ModelRawSize is the exact binary size of struct v2_model (2,928 bytes).
+const V2ModelRawSize = 2928
+
+// SetForwardPeer installs an L2/L3 peer forwarding entry in v2_peer_map[slot] for zero-copy
+// XDP-to-XDP neural forwarding (OP_SWARM_FORWARD).
+func (r *V2Runner) SetForwardPeer(slot uint32, dstIP net.IP, dstPort uint16, dstMAC, srcMAC net.HardwareAddr) error {
+	if slot >= 8 {
+		return fmt.Errorf("peer slot %d out of range [0..7]", slot)
+	}
+	ip4 := dstIP.To4()
+	if ip4 == nil {
+		return fmt.Errorf("peer dst IP must be IPv4: %v", dstIP)
+	}
+	if len(dstMAC) != 6 || len(srcMAC) != 6 {
+		return fmt.Errorf("peer MACs must be 6 bytes")
+	}
+	if dstPort == 0 {
+		dstPort = wire.V2DefaultPort
+	}
+	var pbe [2]byte
+	binary.BigEndian.PutUint16(pbe[:], dstPort)
+	route := xdpv2V2PeerRoute{
+		Active:  1,
+		DstIp:   binary.NativeEndian.Uint32(ip4),
+		DstPort: binary.NativeEndian.Uint16(pbe[:]),
+	}
+	copy(route.DstMac[:], dstMAC)
+	copy(route.SrcMac[:], srcMAC)
+	return r.objs.V2PeerMap.Update(&slot, &route, ebpf.UpdateAny)
+}
+
+// ExportModelRaw serializes modelID's currently active 2,928-byte v2_model into deterministic
+// little-endian binary bytes for zero-JSON peer-to-peer weight sync over SYNK.
+func (r *V2Runner) ExportModelRaw(modelID uint8) ([]byte, error) {
+	if modelID >= wire.V2MaxModels {
+		return nil, fmt.Errorf("model_id %d out of range", modelID)
+	}
+	mid := uint32(modelID)
+	var ctrl xdpv2V2ModelCtrl
+	if err := r.objs.V2CtrlMap.Lookup(&mid, &ctrl); err != nil {
+		return nil, err
+	}
+	idx := mid*2 + (ctrl.ActiveSlot & 1)
+	var m xdpv2V2Model
+	if err := r.objs.V2ModelMap.Lookup(&idx, &m); err != nil {
+		return nil, err
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, V2ModelRawSize))
+	for h := 0; h < nn.V2H1Dim; h++ {
+		for i := 0; i < wire.V2InDim; i++ {
+			buf.WriteByte(byte(m.W1[h][i]))
+		}
+	}
+	for h := 0; h < nn.V2H1Dim; h++ {
+		_ = binary.Write(buf, binary.LittleEndian, m.B1[h])
+	}
+	for j := 0; j < nn.V2H2Dim; j++ {
+		for h := 0; h < nn.V2H1Dim; h++ {
+			buf.WriteByte(byte(m.W2[j][h]))
+		}
+	}
+	for j := 0; j < nn.V2H2Dim; j++ {
+		_ = binary.Write(buf, binary.LittleEndian, m.B2[j])
+	}
+	for o := 0; o < wire.V2OutDim; o++ {
+		for j := 0; j < nn.V2H2Dim; j++ {
+			buf.WriteByte(byte(m.W3[o][j]))
+		}
+	}
+	for o := 0; o < wire.V2OutDim; o++ {
+		_ = binary.Write(buf, binary.LittleEndian, m.B3[o])
+	}
+	_ = binary.Write(buf, binary.LittleEndian, m.Shift1)
+	_ = binary.Write(buf, binary.LittleEndian, m.Shift2)
+	_ = binary.Write(buf, binary.LittleEndian, m.Shift3)
+	_ = binary.Write(buf, binary.LittleEndian, m.Flags)
+	return buf.Bytes(), nil
+}
+
+// HotSwapModelRaw decodes a 2,928-byte binary v2_model received over the SYNK mesh, writes it into
+// modelID's inactive double-buffered slot, and flips ActiveSlot atomically with zero packet drop.
+func (r *V2Runner) HotSwapModelRaw(modelID uint8, raw []byte) (uint32, error) {
+	if modelID >= wire.V2MaxModels {
+		return 0, fmt.Errorf("model_id %d out of range", modelID)
+	}
+	if len(raw) != V2ModelRawSize {
+		return 0, fmt.Errorf("raw v2_model must be %d bytes, got %d", V2ModelRawSize, len(raw))
+	}
+	rd := bytes.NewReader(raw)
+	var m xdpv2V2Model
+	for h := 0; h < nn.V2H1Dim; h++ {
+		for i := 0; i < wire.V2InDim; i++ {
+			b, _ := rd.ReadByte()
+			m.W1[h][i] = int8(b)
+		}
+	}
+	for h := 0; h < nn.V2H1Dim; h++ {
+		_ = binary.Read(rd, binary.LittleEndian, &m.B1[h])
+	}
+	for j := 0; j < nn.V2H2Dim; j++ {
+		for h := 0; h < nn.V2H1Dim; h++ {
+			b, _ := rd.ReadByte()
+			m.W2[j][h] = int8(b)
+		}
+	}
+	for j := 0; j < nn.V2H2Dim; j++ {
+		_ = binary.Read(rd, binary.LittleEndian, &m.B2[j])
+	}
+	for o := 0; o < wire.V2OutDim; o++ {
+		for j := 0; j < nn.V2H2Dim; j++ {
+			b, _ := rd.ReadByte()
+			m.W3[o][j] = int8(b)
+		}
+	}
+	for o := 0; o < wire.V2OutDim; o++ {
+		_ = binary.Read(rd, binary.LittleEndian, &m.B3[o])
+	}
+	_ = binary.Read(rd, binary.LittleEndian, &m.Shift1)
+	_ = binary.Read(rd, binary.LittleEndian, &m.Shift2)
+	_ = binary.Read(rd, binary.LittleEndian, &m.Shift3)
+	_ = binary.Read(rd, binary.LittleEndian, &m.Flags)
+
+	r.plugMu.Lock()
+	defer r.plugMu.Unlock()
+
+	mid := uint32(modelID)
+	var ctrl xdpv2V2ModelCtrl
+	if err := r.objs.V2CtrlMap.Lookup(&mid, &ctrl); err != nil {
+		return 0, err
+	}
+	nextSlot := (ctrl.ActiveSlot & 1) ^ 1
+	nextIdx := mid*2 + nextSlot
+	if err := r.objs.V2ModelMap.Update(&nextIdx, &m, ebpf.UpdateAny); err != nil {
+		return 0, fmt.Errorf("write inactive v2_model_map[%d]: %w", nextIdx, err)
+	}
+	ctrl.ActiveSlot = nextSlot
+	if err := r.objs.V2CtrlMap.Update(&mid, &ctrl, ebpf.UpdateAny); err != nil {
+		return 0, fmt.Errorf("flip v2_ctrl_map[%d]: %w", mid, err)
+	}
+	return nextSlot, nil
 }
 
 // UnloadPlugin removes the dynamically loaded eBPF module from v2_plugins[slot] live.

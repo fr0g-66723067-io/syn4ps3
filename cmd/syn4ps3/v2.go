@@ -434,8 +434,8 @@ func cmdV2Stats(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d tail_calls=%d weight_upd=%d policy_set=%d flow_reset=%d auth_fail=%d flow_pkts=%d ring_emit=%d ring_drop=%d err=%d\n",
-		st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.TailCalls, st.WeightUpdate, st.PolicySet, st.FlowReset, st.AuthFail, st.FlowPackets, st.RingEmit, st.RingDrop, st.Err)
+	fmt.Printf("rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d tail_calls=%d weight_upd=%d policy_set=%d flow_reset=%d auth_fail=%d flow_pkts=%d ring_emit=%d ring_drop=%d xdp_fwd=%d err=%d\n",
+		st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.TailCalls, st.WeightUpdate, st.PolicySet, st.FlowReset, st.AuthFail, st.FlowPackets, st.RingEmit, st.RingDrop, st.XDPForward, st.Err)
 	return nil
 }
 

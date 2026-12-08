@@ -7,20 +7,23 @@ import (
 )
 
 const (
-	V2OpSwarmIntent uint8 = 0x0A
-	V2OpPluginExec  uint8 = 0x0B
+	V2OpSwarmIntent  uint8 = 0x0A
+	V2OpPluginExec   uint8 = 0x0B
+	V2OpSwarmForward uint8 = 0x0C
 
 	SwarmOperandOffset = 80
 	SwarmOperandMax    = 176
 	V2MaxPlugins       = 8
+	V2MaxPeers         = 8
 	V2PluginNotLoaded  = 0xFE
 
-	// Subops on SwarmActNetPolicy (class 6) for dynamic eBPF module lifecycle & autonomous adaptation
+	// Subops on SwarmActNetPolicy (class 6) for dynamic eBPF module lifecycle, adaptation & blob sync
 	SwarmSubopStats           uint8 = 0
 	SwarmSubopPluginLoad      uint8 = 2
 	SwarmSubopPluginUnload    uint8 = 3
 	SwarmSubopPluginTelemetry uint8 = 4
 	SwarmSubopAdaptTrigger    uint8 = 5
+	SwarmSubopBlobSync        uint8 = 6
 
 	// Subops on SwarmActKVState (class 7) for replicated binary KV & distributed quorum locking
 	SwarmSubopKVGet       uint8 = 0
@@ -106,6 +109,27 @@ func NewV2PluginExec(seq uint32, modelID uint8, k0, k1 uint64, taskSeq uint32, s
 	binary.BigEndian.PutUint32(f.Body[8:12], taskSeq)
 	binary.BigEndian.PutUint16(f.Body[12:14], uint16(pLen))
 	copy(f.Body[SwarmOperandOffset:SwarmOperandOffset+pLen], payload[:pLen])
+	SignV2Control(k0, k1, &f)
+	return f
+}
+
+// NewV2SwarmForward constructs a full-frame SipHash-2-4 authenticated OP_SWARM_FORWARD frame
+// that executes Node 1's 3-layer MLP in XDP and zero-copy forwards the resulting 64-D neural
+// tensor straight into peerSlot's XDP hook (dstModelID) without crossing userspace.
+func NewV2SwarmForward(seq uint32, srcModelID uint8, k0, k1 uint64, taskSeq uint32, peerSlot, dstModelID uint8, latent [V2InDim]int8) V2Frame {
+	f := V2Frame{
+		Magic:    V2Magic,
+		Version:  V2Version,
+		Opcode:   V2OpSwarmForward,
+		ModelID:  srcModelID & (V2MaxModels - 1),
+		BatchLen: peerSlot & (V2MaxPeers - 1),
+		Seq:      seq,
+	}
+	binary.BigEndian.PutUint32(f.Body[8:12], taskSeq)
+	f.Body[12] = dstModelID & (V2MaxModels - 1)
+	for i := 0; i < V2InDim; i++ {
+		f.Body[16+i] = byte(latent[i])
+	}
 	SignV2Control(k0, k1, &f)
 	return f
 }

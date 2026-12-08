@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -54,6 +56,7 @@ func cmdSwarmNode(args []string) error {
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_swarm", "bpffs pin directory")
 	syncListen := fs.String("sync-listen", "", "optional UDP listen addr for binary SYNK KV/lock peer replication (e.g. 10.99.5.2:9997)")
 	peersSpec := fs.String("peers", "", "optional comma-separated peer sync addresses: id=ip:port,...")
+	fwdPeersSpec := fs.String("fwd-peers", "", "optional comma-separated XDP forward routes: slot=ip:port@mac,...")
 	autoAdapt := fs.Bool("auto-adapt", false, "enable background plugin-telemetry-driven autonomous micro-updates")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -94,6 +97,40 @@ func cmdSwarmNode(args []string) error {
 		return err
 	}
 	defer runner.Close()
+
+	if strings.TrimSpace(*fwdPeersSpec) != "" {
+		ifc, err := net.InterfaceByName(*iface)
+		if err != nil {
+			return fmt.Errorf("lookup iface %s for fwd-peers: %w", *iface, err)
+		}
+		for _, entry := range strings.Split(*fwdPeersSpec, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				continue
+			}
+			// format: slot=ip:port@aa:bb:cc:dd:ee:ff
+			eq := strings.IndexByte(entry, '=')
+			at := strings.IndexByte(entry, '@')
+			if eq <= 0 || at <= eq+1 {
+				return fmt.Errorf("invalid --fwd-peers entry %q (want slot=ip:port@mac)", entry)
+			}
+			slotN, err := strconv.ParseUint(entry[:eq], 10, 32)
+			if err != nil {
+				return fmt.Errorf("parse fwd peer slot in %q: %w", entry, err)
+			}
+			ua, err := net.ResolveUDPAddr("udp4", entry[eq+1:at])
+			if err != nil {
+				return fmt.Errorf("parse fwd peer addr in %q: %w", entry, err)
+			}
+			dstMAC, err := net.ParseMAC(entry[at+1:])
+			if err != nil {
+				return fmt.Errorf("parse fwd peer MAC in %q: %w", entry, err)
+			}
+			if err := runner.SetForwardPeer(uint32(slotN), ua.IP, uint16(ua.Port), dstMAC, ifc.HardwareAddr); err != nil {
+				return fmt.Errorf("set forward peer slot %d: %w", slotN, err)
+			}
+		}
+	}
 
 	var peers []swarm.PeerSyncEndpoint
 	if strings.TrimSpace(*peersSpec) != "" {

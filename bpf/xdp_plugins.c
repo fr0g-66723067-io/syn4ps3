@@ -365,22 +365,23 @@ struct pattern_ctx {
     const __u8 *base;
     const void *data_end;
     __u32       len;
-    __u8        sig[4];
+    __u32       pat;
+    __u32       win;
     __u32       matches;
     __u32       first_off;
 };
 
 static long pattern_cb(__u64 idx, void *ctx) {
     struct pattern_ctx *c = ctx;
-    if (c->len < 4 || idx > (c->len - 4) || idx > (V2_SWARM_OPERAND_MAX - 4))
+    if (idx >= c->len || idx >= V2_SWARM_OPERAND_MAX)
         return 1;
     const __u8 *p = c->base + idx;
-    if ((const void *)(p + 4) > c->data_end)
+    if ((const void *)(p + 1) > c->data_end)
         return 1;
-    __u8 diff = (p[0] ^ c->sig[0]) | (p[1] ^ c->sig[1]) | (p[2] ^ c->sig[2]) | (p[3] ^ c->sig[3]);
-    if (diff == 0) {
+    c->win = (c->win << 8) | (__u32)(*p);
+    if (idx >= 3 && c->win == c->pat) {
         if (c->matches == 0)
-            c->first_off = (__u32)idx;
+            c->first_off = (__u32)(idx - 3);
         c->matches++;
     }
     return 0;
@@ -413,7 +414,7 @@ int mod_pattern_guard(struct xdp_md *ctx) {
         .base     = &msg->body[V2_SWARM_OPERAND_OFF],
         .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
         .len      = plen,
-        .sig      = {(__u8)(pat >> 24), (__u8)(pat >> 16), (__u8)(pat >> 8), (__u8)pat},
+        .pat      = pat,
     };
     bpf_loop(V2_SWARM_OPERAND_MAX, pattern_cb, &pctx, 0);
 

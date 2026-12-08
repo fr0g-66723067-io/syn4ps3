@@ -38,13 +38,16 @@
 #define V2_OP_FLOW_RESET     0x09
 #define V2_OP_SWARM_INTENT   0x0A /* SipHash-authenticated int8[64] latent intent + binary operand */
 #define V2_OP_PLUGIN_EXEC    0x0B /* SipHash-authenticated tail-call into dynamic BPF plugin slot (0..7) */
+#define V2_OP_SWARM_FORWARD  0x0C /* SipHash-authenticated zero-copy XDP-to-XDP 2-node neural forward */
 #define V2_OP_INLINE_AUTO    0x7F /* internal sentinel for autonomous live-flow XDP classification */
 #define V2_OP_RESP_BIT       0x80
 
 #define V2_SWARM_OPERAND_OFF 80
 #define V2_SWARM_OPERAND_MAX 176
 #define V2_MAX_PLUGINS       8
+#define V2_MAX_PEERS         8
 #define V2_PLUGIN_NOT_LOADED 0xFE
+#define V2_FWD_MAC_MARKER    0xAA
 
 /* Model behavior flags */
 #define V2_MFLAG_GELU_LUT    0x01
@@ -66,6 +69,7 @@
 #define V2_ACT_FLOW_RESET     9
 #define V2_ACT_SWARM_DISPATCH 10
 #define V2_ACT_SWARM_REJECT   11
+#define V2_ACT_XDP_FORWARD    12
 
 struct v2_msg {
     __be32 magic;
@@ -125,6 +129,16 @@ struct v2_plugin_cfg {
     __u32 adapt_thresh; /* if > 0 and anomaly_hits >= adapt_thresh, auto-tighten model conf_threshold */
     __u32 adapt_step;   /* conf_threshold increment per kernel adaptation trigger (default 16) */
     __u32 adapt_events; /* count of autonomous in-kernel threshold tightenings triggered */
+};
+
+/* Peer L2/L3 route entry for zero-copy XDP-to-XDP latent tensor forwarding (OP_SWARM_FORWARD). */
+struct v2_peer_route {
+    __u32 active;
+    __u32 dst_ip;       /* IPv4 address in network byte order */
+    __u16 dst_port;     /* UDP port in network byte order */
+    __u8  dst_mac[6];
+    __u8  src_mac[6];
+    __u16 pad;
 };
 
 static __always_inline __s8 v2_clamp_s8(__s32 v) {

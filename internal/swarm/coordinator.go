@@ -97,17 +97,38 @@ type NodeLockReport struct {
 
 // NodeKVDigestReport summarizes a node's binary KV replication mesh state and convergence digest.
 type NodeKVDigestReport struct {
-	Node           string `json:"node"`
-	LiveKeys       uint32 `json:"live_keys"`
-	ActiveLocks    uint32 `json:"active_locks"`
-	LamportTS      uint64 `json:"lamport_ts"`
-	StateDigestHex string `json:"state_digest_hex"`
-	SyncSent       uint64 `json:"sync_sent"`
-	SyncApplied    uint64 `json:"sync_applied"`
-	AuthRejected   uint64 `json:"auth_rejected"`
-	PeerCount      uint32 `json:"peer_count"`
-	TotalRTTUS     int64  `json:"total_rtt_us"`
-	Error          string `json:"error,omitempty"`
+	Node               string `json:"node"`
+	LiveKeys           uint32 `json:"live_keys"`
+	ActiveLocks        uint32 `json:"active_locks"`
+	LamportTS          uint64 `json:"lamport_ts"`
+	StateDigestHex     string `json:"state_digest_hex"`
+	SyncSent           uint64 `json:"sync_sent"`
+	SyncApplied        uint64 `json:"sync_applied"`
+	AuthRejected       uint64 `json:"auth_rejected"`
+	AntiEntropyRepairs uint64 `json:"anti_entropy_repairs"`
+	BlobsReceived      uint64 `json:"blobs_received"`
+	PeerCount          uint32 `json:"peer_count"`
+	TotalRTTUS         int64  `json:"total_rtt_us"`
+	Error              string `json:"error,omitempty"`
+}
+
+// KernelForwardReport captures a zero-copy XDP-to-XDP 2-node triangular neural inference
+// (coord -> SourceNode XDP -> TargetNode XDP -> coord) with zero userspace hops on either node.
+type KernelForwardReport struct {
+	SourceNode     string  `json:"source_node"`
+	TargetNode     string  `json:"target_node"`
+	ReplyFromIP    string  `json:"reply_from_ip"`
+	HoppedInKernel bool    `json:"hopped_in_kernel"`
+	ACKVerified    bool    `json:"ack_verified"`
+	Hop1Pred       uint8   `json:"hop1_pred"`
+	Hop1Conf       uint8   `json:"hop1_conf"`
+	Hop1Slot       uint8   `json:"hop1_slot"`
+	Hop1Model      uint8   `json:"hop1_model"`
+	Hop2Pred       uint8   `json:"hop2_pred"`
+	Hop2Class      string  `json:"hop2_class"`
+	Hop2Conf       uint8   `json:"hop2_conf"`
+	Hop2Logits     [8]int8 `json:"hop2_logits"`
+	TotalRTTUS     int64   `json:"total_rtt_us"`
 }
 
 // NodePluginTelemetryReport captures live in-kernel plugin telemetry and active model state.
@@ -206,7 +227,13 @@ func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, 
 		delivered: make(map[pendingKey]bool),
 		done:      make(chan struct{}),
 	}
-	c.taskSeq.Store(1)
+	// Seed taskSeq from monotonic millisecond clock so restarted coordinators stay strictly
+	// ahead of XDP's per-node update_seq anti-replay guard.
+	seed := uint32(time.Now().UnixMilli() & 0x3FFFFFFF)
+	if seed < 1000 {
+		seed = 1000
+	}
+	c.taskSeq.Store(seed)
 	go c.recvLoop()
 	return c, nil
 }
@@ -660,11 +687,117 @@ func (c *Coordinator) KVDigest(targets []string) ([]NodeKVDigestReport, error) {
 				d.SyncApplied = binary.BigEndian.Uint64(raw[32:40])
 				d.AuthRejected = binary.BigEndian.Uint64(raw[40:48])
 				d.PeerCount = binary.BigEndian.Uint32(raw[48:52])
+				if len(raw) >= 68 {
+					d.AntiEntropyRepairs = binary.BigEndian.Uint64(raw[52:60])
+					d.BlobsReceived = binary.BigEndian.Uint64(raw[60:68])
+				}
 			}
 		}
 		out[i] = d
 	}
 	return out, nil
+}
+
+// KernelForward executes a zero-copy XDP-to-XDP 2-node triangular neural pipeline:
+// Coordinator -> SourceNode (3-layer MLP in XDP, rewrites L2/L3/L4) -> TargetNode (3-layer MLP in XDP)
+// -> Coordinator directly from TargetNode's IP (zero userspace hops on either swarm node).
+func (c *Coordinator) KernelForward(srcName, dstName string, peerSlot, srcModelID, dstModelID uint8, latent [wire.V2InDim]int8) (KernelForwardReport, error) {
+	srcNodes, err := c.selectNodes([]string{srcName})
+	if err != nil {
+		return KernelForwardReport{}, fmt.Errorf("source node: %w", err)
+	}
+	dstNodes, err := c.selectNodes([]string{dstName})
+	if err != nil {
+		return KernelForwardReport{}, fmt.Errorf("target node: %w", err)
+	}
+	srcUDP, err := net.ResolveUDPAddr("udp4", srcNodes[0].Addr)
+	if err != nil {
+		return KernelForwardReport{}, err
+	}
+
+	// Unconnected UDP socket accepts the triangular XDP_TX reply arriving directly from TargetNode's IP!
+	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	if err != nil {
+		return KernelForwardReport{}, fmt.Errorf("open triangular UDP socket: %w", err)
+	}
+	defer sock.Close()
+
+	tseq := c.taskSeq.Add(1)
+	req := wire.NewV2SwarmForward(tseq, srcModelID, c.k0, c.k1, tseq, peerSlot, dstModelID, latent)
+	rawReq := req.MarshalBinary()
+
+	start := time.Now()
+	buf := make([]byte, 512)
+	for attempt := 0; attempt <= c.retries; attempt++ {
+		if _, err := sock.WriteToUDP(rawReq, srcUDP); err != nil {
+			return KernelForwardReport{}, err
+		}
+		_ = sock.SetReadDeadline(time.Now().Add(c.timeout))
+		n, raddr, rerr := sock.ReadFromUDP(buf)
+		if rerr != nil {
+			if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+				continue
+			}
+			return KernelForwardReport{}, rerr
+		}
+		resp, uerr := wire.UnmarshalV2(buf[:n])
+		if uerr != nil || resp.Ack != tseq {
+			continue
+		}
+		verified := wire.VerifyV2ReplyMAC32(c.k0, c.k1, resp)
+		if !verified {
+			c.xdpRejected.Add(1)
+			return KernelForwardReport{}, fmt.Errorf("kernel forward reply SipHash-2-4 verification failed")
+		}
+		c.xdpVerified.Add(1)
+
+		item := resp.DecodeInferResults()[0]
+		clsName := "unknown"
+		if int(item.PredClass) < len(nn.V2ClassNames) {
+			clsName = nn.V2ClassNames[item.PredClass]
+		}
+		return KernelForwardReport{
+			SourceNode:     srcNodes[0].Name,
+			TargetNode:     dstNodes[0].Name,
+			ReplyFromIP:    raddr.IP.String(),
+			HoppedInKernel: resp.Body[12] == 1 && resp.Body[21] == 1,
+			ACKVerified:    true,
+			Hop1Pred:       resp.Body[16],
+			Hop1Conf:       resp.Body[17],
+			Hop1Slot:       resp.Body[18],
+			Hop1Model:      resp.Body[19],
+			Hop2Pred:       item.PredClass,
+			Hop2Class:      clsName,
+			Hop2Conf:       item.Confidence,
+			Hop2Logits:     item.Logits,
+			TotalRTTUS:     time.Since(start).Microseconds(),
+		}, nil
+	}
+	return KernelForwardReport{}, fmt.Errorf("kernel forward timed out waiting for triangular reply from %s", dstNodes[0].Addr)
+}
+
+// BlobSync triggers a multi-KB signed binary transfer (live 2,928-byte v2_model weight hot-swap
+// or sandboxed file) from sourceNode to all peer nodes over the binary SYNK mesh.
+func (c *Coordinator) BlobSync(sourceNode, kind, filePath string, modelID uint8) ([]NodeActionReport, error) {
+	var key string
+	var val []byte
+	switch kind {
+	case "model":
+		key = "model"
+		val = []byte{modelID & (wire.V2MaxModels - 1)}
+	case "file":
+		if filePath == "" {
+			return nil, fmt.Errorf("blob_sync kind=file requires path")
+		}
+		key = "file:" + filePath
+	default:
+		return nil, fmt.Errorf("unsupported blob_sync kind %q (use model or file)", kind)
+	}
+	operand, err := wire.EncodeBinaryOperand([]byte(key), val)
+	if err != nil {
+		return nil, err
+	}
+	return c.DispatchLatent([]string{sourceNode}, 0, wire.SwarmSubopBlobSync, nn.EncodeLatentIntent(nn.SwarmActNetPolicy, 0, 0), operand)
 }
 
 // LockOp executes a distributed quorum lock acquire, release, or status inspection via XDP.

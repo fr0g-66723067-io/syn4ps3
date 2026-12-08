@@ -28,7 +28,8 @@ enum v2_stat_idx {
     V2_STAT_SWARM_REJ     = 15,
     V2_STAT_PLUGIN_CALL   = 16,
     V2_STAT_PLUGIN_MISS   = 17,
-    V2_STAT_MAX           = 18,
+    V2_STAT_XDP_FWD       = 18,
+    V2_STAT_MAX           = 19,
 };
 
 /* struct v2_plugin_cfg and struct v2_model_ctrl are shared via v2_core.h */
@@ -172,6 +173,14 @@ struct {
     __type(key, __u32);
     __type(value, struct v2_plugin_cfg);
 } v2_plugin_cfg_map SEC(".maps");
+
+/* Peer L2/L3 routing table for zero-copy XDP-to-XDP neural tensor forwarding (OP_SWARM_FORWARD). */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, V2_MAX_PEERS);
+    __type(key, __u32);
+    __type(value, struct v2_peer_route);
+} v2_peer_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -946,6 +955,47 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         return XDP_TX;
     }
 
+    /* SipHash-2-4 authenticated zero-copy XDP-to-XDP 2-node neural forward */
+    if (op == V2_OP_SWARM_FORWARD) {
+        __u32 task_seq = 0;
+        if (!v2_verify_control_mac(ctx, ctrl, msg, &task_seq)) {
+            v2_inc_stat(V2_STAT_AUTH_FAIL);
+            v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
+                          (__u8)model_id, (__u8)ctrl->active_slot, 0, 0, zero_out);
+            return XDP_DROP;
+        }
+        ctrl->update_seq = task_seq;
+
+        __u32 zero = 0;
+        struct v2_scratch *sc = bpf_map_lookup_elem(&v2_scratch_map, &zero);
+        if (!sc) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_PASS;
+        }
+
+        sc->seq             = seq;
+        sc->task_seq        = task_seq;
+        sc->src_ip          = ip->saddr;
+        sc->src_port        = udp->source;
+        sc->ingress_ifindex = BPF_CORE_READ(ctx, ingress_ifindex);
+        sc->opcode          = V2_OP_SWARM_FORWARD;
+        sc->model_id        = (__u8)model_id;
+        sc->active_slot     = (__u8)(ctrl->active_slot & 1U);
+        sc->subop           = msg->body[12] & (V2_MAX_MODELS - 1); /* target model_id on peer */
+        sc->swarm_flags     = msg->batch_len & (V2_MAX_PEERS - 1); /* peer_slot in v2_peer_map */
+        sc->batch_len       = 1;
+        sc->batch_idx       = 0;
+
+        for (int i = 0; i < V2_IN_DIM; i++) {
+            sc->inputs[0][i] = (__s8)msg->body[16 + i];
+        }
+
+        v2_inc_stat(V2_STAT_TAIL_CALLS);
+        bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
+        v2_inc_stat(V2_STAT_ERR);
+        return XDP_PASS;
+    }
+
     /* Inference opcodes: stage input(s) into per-CPU scratchpad and tail-call Layer 1 */
     if (op != V2_OP_INFER && op != V2_OP_BATCH_INFER &&
         op != V2_OP_POLICY_ENFORCE && op != V2_OP_FLOW_INFER) {
@@ -1260,6 +1310,103 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         return XDP_TX;
     }
 
+    /* Zero-copy XDP-to-XDP 2-node neural forward: pack 64-D tensor + triangular return MAC, XDP_TX to peer */
+    if (sc->opcode == V2_OP_SWARM_FORWARD) {
+        struct ethhdr *eth;
+        struct iphdr *ip;
+        struct udphdr *udp;
+        struct v2_msg *msg;
+        if (v2_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_PASS;
+        }
+
+        __u32 pslot = (__u32)(sc->swarm_flags & (V2_MAX_PEERS - 1));
+        struct v2_peer_route *peer = bpf_map_lookup_elem(&v2_peer_map, &pslot);
+        if (!peer || !peer->active) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_DROP;
+        }
+
+        /* Save original client MAC in body[64..69] + hop metadata in body[71..74] before rewriting L2 */
+#pragma unroll
+        for (int i = 0; i < ETH_ALEN; i++) {
+            msg->body[64 + i] = eth->h_source[i];
+        }
+        msg->body[70] = V2_FWD_MAC_MARKER;
+        msg->body[71] = pred;
+        msg->body[72] = conf;
+        msg->body[73] = sc->active_slot;
+        msg->body[74] = sc->model_id;
+        msg->body[75] = (__u8)pslot;
+
+        /* Pack Node 1's 64-D quantized neural representation (h1[32] || h2[16] || out[8] || meta[8]) */
+#pragma unroll
+        for (int i = 0; i < V2_H1_DIM; i++) {
+            msg->body[i] = (__u8)sc->h1[i];
+        }
+#pragma unroll
+        for (int i = 0; i < V2_H2_DIM; i++) {
+            msg->body[32 + i] = (__u8)sc->h2[i];
+        }
+#pragma unroll
+        for (int i = 0; i < V2_OUT_DIM; i++) {
+            msg->body[48 + i] = (__u8)out[i];
+        }
+        msg->body[56] = pred;
+        msg->body[57] = conf;
+        msg->body[58] = sc->active_slot;
+        msg->body[59] = sc->model_id;
+        msg->body[60] = (__u8)pslot;
+        msg->body[61] = 1;
+        msg->body[62] = 0;
+        msg->body[63] = 0;
+
+        /* Rewrite message for peer's XDP OP_INFER while preserving seq, ip->saddr, udp->source */
+        msg->opcode    = V2_OP_INFER;
+        msg->model_id  = sc->subop & (V2_MAX_MODELS - 1);
+        msg->batch_len = 1;
+
+#pragma unroll
+        for (int i = 0; i < ETH_ALEN; i++) {
+            eth->h_dest[i]   = peer->dst_mac[i];
+            eth->h_source[i] = peer->src_mac[i];
+        }
+        ip->daddr = peer->dst_ip;
+        ip->ttl   = 64;
+        ip->check = 0;
+        ip->check = v2_ipv4_csum(ip);
+
+        udp->dest  = peer->dst_port;
+        udp->check = 0;
+        __u32 sum = 0;
+        sum += (ip->saddr & 0xFFFFU) + (ip->saddr >> 16);
+        sum += (ip->daddr & 0xFFFFU) + (ip->daddr >> 16);
+        sum += bpf_htons(IPPROTO_UDP);
+        sum += udp->len;
+        sum += udp->source;
+        sum += udp->dest;
+        sum += udp->len;
+
+        struct csum_loop_ctx lctx = {
+            .base     = (const __u8 *)msg,
+            .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+            .sum      = sum,
+        };
+        bpf_loop(V2_FRAME_SIZE / 2, v2_csum_word_cb, &lctx, 0);
+        sum = lctx.sum;
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+        __u16 res = (__u16)(~sum);
+        udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
+
+        v2_inc_stat(V2_STAT_XDP_FWD);
+        v2_inc_stat(V2_STAT_TX_OK);
+        v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_XDP_FORWARD,
+                      V2_OP_SWARM_FORWARD, sc->model_id, sc->active_slot, pred, conf, out);
+        return XDP_TX;
+    }
+
     if (sc->opcode == V2_OP_POLICY_ENFORCE && (ctrl->policy_mask & (1U << pred))) {
         v2_inc_stat(V2_STAT_POLICY_DROP);
         v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_POLICY_DROP,
@@ -1274,6 +1421,22 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
     if (v2_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0) {
         v2_inc_stat(V2_STAT_ERR);
         return XDP_PASS;
+    }
+
+    /* Detect triangular XDP-to-XDP forwarded OP_INFER: restore original client MAC + preserve hop-1 meta */
+    __u8 is_tri_fwd = (sc->opcode == V2_OP_INFER && sc->batch_len == 1 && msg->body[70] == V2_FWD_MAC_MARKER) ? 1 : 0;
+    __u8 tri_mac[ETH_ALEN] = {};
+    __u8 hop1_meta[5] = {};
+    if (is_tri_fwd) {
+#pragma unroll
+        for (int i = 0; i < ETH_ALEN; i++) {
+            tri_mac[i] = msg->body[64 + i];
+        }
+        hop1_meta[0] = msg->body[71];
+        hop1_meta[1] = msg->body[72];
+        hop1_meta[2] = msg->body[73];
+        hop1_meta[3] = msg->body[74];
+        hop1_meta[4] = msg->body[75];
     }
 
     __u8 act = (sc->opcode == V2_OP_FLOW_INFER) ? V2_ACT_FLOW_INFER : V2_ACT_INFER;
@@ -1297,10 +1460,26 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         msg->body[off + 9]  = sc->batch_confs[i];
         msg->body[off + 10] = sc->active_slot;
         msg->body[off + 11] = sc->model_id;
-        msg->body[off + 12] = 0;
+        msg->body[off + 12] = is_tri_fwd;
         msg->body[off + 13] = 0;
         msg->body[off + 14] = 0;
         msg->body[off + 15] = 0;
+    }
+
+    if (is_tri_fwd) {
+        msg->body[16] = hop1_meta[0]; /* hop-1 pred */
+        msg->body[17] = hop1_meta[1]; /* hop-1 conf */
+        msg->body[18] = hop1_meta[2]; /* hop-1 active_slot */
+        msg->body[19] = hop1_meta[3]; /* hop-1 model_id */
+        msg->body[20] = hop1_meta[4]; /* hop-1 peer_slot */
+        msg->body[21] = 1;            /* hopped = true */
+        msg->body[22] = 0;
+        msg->body[23] = 0;
+        v2_sign_reply_32(ctrl, msg);
+#pragma unroll
+        for (int i = 0; i < ETH_ALEN; i++) {
+            eth->h_source[i] = tri_mac[i]; /* v2_swap_and_csum will swap eth->h_source into eth->h_dest */
+        }
     }
 
     if (sc->opcode == V2_OP_FLOW_INFER) {

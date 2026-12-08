@@ -21,9 +21,18 @@ const (
 	KVSyncOpDel         uint8 = 2 // Replicated LWW KV tombstone delete
 	KVSyncOpLockReq     uint8 = 3 // Quorum distributed lock proposal
 	KVSyncOpLockGrant   uint8 = 4 // Peer vote: GRANT lock
-	KVSyncOpLockDeny    uint8 = 5 // Peer vote: DENY lock (carries current holder + fencing token)
-	KVSyncOpLockRelease uint8 = 6 // Replicated lock release
-	KVSyncOpDigest      uint8 = 7 // 64-bit state digest gossip
+	KVSyncOpLockDeny    uint8 = 5  // Peer vote: DENY lock (carries current holder + fencing token)
+	KVSyncOpLockRelease uint8 = 6  // Replicated lock release
+	KVSyncOpDigest      uint8 = 7  // 64-bit state digest gossip
+	KVSyncOpSyncReq     uint8 = 8  // Anti-entropy snapshot pull on digest mismatch
+	KVSyncOpBlobChunk   uint8 = 9  // Chunked multi-KB binary blob / live model transfer
+	KVSyncOpBlobAck     uint8 = 10 // Verified blob completion ACK
+
+	BlobKindFile  uint8 = 0 // Write reassembled blob atomically under sandbox blobs/<name>
+	BlobKindModel uint8 = 1 // Hot-swap reassembled 2,928-byte v2_model into live XDP v2_model_map
+
+	BlobChunkHeaderLen = 14
+	BlobChunkMaxData   = KVSyncMaxVal - BlobChunkHeaderLen // 162 bytes/chunk
 )
 
 var (
@@ -131,4 +140,42 @@ func UnmarshalKVSyncVerified(buf []byte, k0, k1 uint64) (KVSyncMsg, error) {
 	}
 	m.MAC = provided
 	return m, nil
+}
+
+// BlobChunkPayload packs one chunk of a multi-KB binary blob or 2,928-byte v2_model inside KVSyncMsg.Val.
+type BlobChunkPayload struct {
+	Kind        uint8
+	ModelID     uint8
+	ChunkIdx    uint16
+	TotalChunks uint16
+	HashPrefix  uint64
+	Data        []byte
+}
+
+func EncodeBlobChunk(c BlobChunkPayload) ([]byte, error) {
+	if len(c.Data) > BlobChunkMaxData {
+		return nil, fmt.Errorf("wire: blob chunk data %d > %d", len(c.Data), BlobChunkMaxData)
+	}
+	out := make([]byte, BlobChunkHeaderLen+len(c.Data))
+	out[0] = c.Kind
+	out[1] = c.ModelID
+	binary.BigEndian.PutUint16(out[2:4], c.ChunkIdx)
+	binary.BigEndian.PutUint16(out[4:6], c.TotalChunks)
+	binary.BigEndian.PutUint64(out[6:14], c.HashPrefix)
+	copy(out[14:], c.Data)
+	return out, nil
+}
+
+func DecodeBlobChunk(raw []byte) (BlobChunkPayload, error) {
+	if len(raw) < BlobChunkHeaderLen {
+		return BlobChunkPayload{}, fmt.Errorf("wire: truncated blob chunk (%d bytes)", len(raw))
+	}
+	return BlobChunkPayload{
+		Kind:        raw[0],
+		ModelID:     raw[1],
+		ChunkIdx:    binary.BigEndian.Uint16(raw[2:4]),
+		TotalChunks: binary.BigEndian.Uint16(raw[4:6]),
+		HashPrefix:  binary.BigEndian.Uint64(raw[6:14]),
+		Data:        append([]byte(nil), raw[14:]...),
+	}, nil
 }
