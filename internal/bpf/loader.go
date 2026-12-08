@@ -21,16 +21,19 @@ const (
 	statReplayDup uint32 = 3
 	statPassOther uint32 = 4
 	statErrMap    uint32 = 5
+	statChainFwd  uint32 = 6
 )
 
-// Stats holds aggregated per-CPU counters from stats_map.
+// Stats holds aggregated per-CPU counters from stats_map plus the active model slot.
 type Stats struct {
-	RxValid   uint64 `json:"rx_valid"`
-	TxOK      uint64 `json:"tx_ok"`
-	DropDup   uint64 `json:"drop_dup"`
-	ReplayDup uint64 `json:"replay_dup"`
-	PassOther uint64 `json:"pass_other"`
-	ErrMap    uint64 `json:"err_map"`
+	RxValid    uint64 `json:"rx_valid"`
+	TxOK       uint64 `json:"tx_ok"`
+	DropDup    uint64 `json:"drop_dup"`
+	ReplayDup  uint64 `json:"replay_dup"`
+	PassOther  uint64 `json:"pass_other"`
+	ErrMap     uint64 `json:"err_map"`
+	ChainFwd   uint64 `json:"chain_fwd"`
+	ActiveSlot uint32 `json:"active_slot"`
 }
 
 // PeerState mirrors struct peer_state in dedup_map.
@@ -39,38 +42,85 @@ type PeerState struct {
 	LastOut [4]int8 `json:"last_out"`
 }
 
-// Runner manages the loaded XDP program, BPF maps, and interface attachment.
+// ChainConfig holds L2/L3 routing parameters for Node A in chained two-node inference.
+type ChainConfig struct {
+	InIface    string
+	OutIface   string
+	LocalInIP  net.IP
+	LocalOutIP net.IP
+	NextIP     net.IP
+	NextMAC    net.HardwareAddr
+	ClientMAC  net.HardwareAddr
+}
+
+// Runner manages loaded XDP program(s), BPF maps, and interface attachment(s).
 type Runner struct {
 	objs   xdpnnObjects
-	link   link.Link
+	links  []link.Link
 	pinDir string
 }
 
-// LoadAndAttach loads the embedded XDP eBPF object, populates weights/biases,
-// optionally pins maps for live hot-swapping/stats, and attaches XDP to ifaceName.
+func parseAttachMode(mode string) (link.XDPAttachFlags, error) {
+	switch mode {
+	case "generic", "":
+		return link.XDPGenericMode, nil
+	case "driver":
+		return link.XDPDriverMode, nil
+	case "auto":
+		return 0, nil
+	default:
+		return 0, fmt.Errorf("unsupported XDP attach mode %q (want generic, driver, or auto)", mode)
+	}
+}
+
+func modelToBPF(m nn.Model) xdpnnNnModel {
+	return xdpnnNnModel{
+		W1:     m.W1,
+		B1:     m.B1,
+		W2:     m.W2,
+		B2:     m.B2,
+		Shift1: m.Shift1,
+		Shift2: m.Shift2,
+	}
+}
+
+func ipv4ToNativeBE(ip net.IP) (uint32, error) {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return 0, fmt.Errorf("invalid IPv4 address: %v", ip)
+	}
+	return binary.NativeEndian.Uint32(ip4), nil
+}
+
+// LoadAndAttach loads the standalone XDP MLP program, initializes double-buffered
+// model_map[0], optionally pins maps, and attaches XDP to ifaceName.
 func LoadAndAttach(ifaceName, mode, pinDir string, model nn.Model) (*Runner, error) {
+	return loadSingleProgram(ifaceName, mode, pinDir, model, func(o *xdpnnObjects) *ebpf.Program {
+		return o.XdpNnProg
+	})
+}
+
+// LoadAndAttachStage2 loads Node B's Layer-2 XDP program onto ifaceName.
+func LoadAndAttachStage2(ifaceName, mode, pinDir string, model nn.Model) (*Runner, error) {
+	return loadSingleProgram(ifaceName, mode, pinDir, model, func(o *xdpnnObjects) *ebpf.Program {
+		return o.XdpStage2Prog
+	})
+}
+
+func loadSingleProgram(ifaceName, mode, pinDir string, model nn.Model, pick func(*xdpnnObjects) *ebpf.Program) (*Runner, error) {
 	if err := model.Validate(); err != nil {
 		return nil, err
 	}
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
 	}
-
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return nil, fmt.Errorf("lookup interface %q: %w", ifaceName, err)
 	}
-
-	var flags link.XDPAttachFlags
-	switch mode {
-	case "generic", "":
-		flags = link.XDPGenericMode
-	case "driver":
-		flags = link.XDPDriverMode
-	case "auto":
-		flags = 0
-	default:
-		return nil, fmt.Errorf("unsupported XDP attach mode %q (want generic, driver, or auto)", mode)
+	flags, err := parseAttachMode(mode)
+	if err != nil {
+		return nil, err
 	}
 
 	var objs xdpnnObjects
@@ -78,7 +128,7 @@ func LoadAndAttach(ifaceName, mode, pinDir string, model nn.Model) (*Runner, err
 		return nil, fmt.Errorf("load eBPF objects: %w", err)
 	}
 
-	if err := writeModelMaps(objs.W1Map, objs.B1Map, objs.W2Map, objs.B2Map, objs.CfgMap, model); err != nil {
+	if err := initModelMaps(objs.ModelMap, objs.ActiveMap, model); err != nil {
 		objs.Close()
 		return nil, err
 	}
@@ -91,7 +141,7 @@ func LoadAndAttach(ifaceName, mode, pinDir string, model nn.Model) (*Runner, err
 	}
 
 	xdpLink, err := link.AttachXDP(link.XDPOptions{
-		Program:   objs.XdpNnProg,
+		Program:   pick(&objs),
 		Interface: iface.Index,
 		Flags:     flags,
 	})
@@ -105,30 +155,181 @@ func LoadAndAttach(ifaceName, mode, pinDir string, model nn.Model) (*Runner, err
 
 	return &Runner{
 		objs:   objs,
-		link:   xdpLink,
+		links:  []link.Link{xdpLink},
 		pinDir: pinDir,
 	}, nil
 }
 
-// UpdateModel hot-swaps weights, biases, and shifts in the live BPF_MAP_TYPE_ARRAY maps.
-func (r *Runner) UpdateModel(model nn.Model) error {
+// LoadAndAttachStage1 loads Node A's chained Layer-1 forwarder (inIface -> outIface)
+// and return redirector (outIface -> inIface) sharing the same double-buffered model maps.
+func LoadAndAttachStage1(cfg ChainConfig, mode, pinDir string, model nn.Model) (*Runner, error) {
 	if err := model.Validate(); err != nil {
-		return err
+		return nil, err
 	}
-	return writeModelMaps(r.objs.W1Map, r.objs.B1Map, r.objs.W2Map, r.objs.B2Map, r.objs.CfgMap, model)
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
+	}
+
+	inIf, err := net.InterfaceByName(cfg.InIface)
+	if err != nil {
+		return nil, fmt.Errorf("lookup in-iface %q: %w", cfg.InIface, err)
+	}
+	outIf, err := net.InterfaceByName(cfg.OutIface)
+	if err != nil {
+		return nil, fmt.Errorf("lookup out-iface %q: %w", cfg.OutIface, err)
+	}
+	if len(inIf.HardwareAddr) != 6 || len(outIf.HardwareAddr) != 6 {
+		return nil, fmt.Errorf("interfaces must have 6-byte MAC addresses")
+	}
+	if len(cfg.NextMAC) != 6 || len(cfg.ClientMAC) != 6 {
+		return nil, fmt.Errorf("next-mac and client-mac must be 6-byte MAC addresses")
+	}
+
+	localInIP, err := ipv4ToNativeBE(cfg.LocalInIP)
+	if err != nil {
+		return nil, fmt.Errorf("local-in-ip: %w", err)
+	}
+	localOutIP, err := ipv4ToNativeBE(cfg.LocalOutIP)
+	if err != nil {
+		return nil, fmt.Errorf("local-out-ip: %w", err)
+	}
+	nextIP, err := ipv4ToNativeBE(cfg.NextIP)
+	if err != nil {
+		return nil, fmt.Errorf("next-ip: %w", err)
+	}
+
+	flags, err := parseAttachMode(mode)
+	if err != nil {
+		return nil, err
+	}
+
+	var objs xdpnnObjects
+	if err := loadXdpnnObjects(&objs, nil); err != nil {
+		return nil, fmt.Errorf("load eBPF objects: %w", err)
+	}
+
+	if err := initModelMaps(objs.ModelMap, objs.ActiveMap, model); err != nil {
+		objs.Close()
+		return nil, err
+	}
+
+	cc := xdpnnChainCfg{
+		OutIfindex: uint32(outIf.Index),
+		InIfindex:  uint32(inIf.Index),
+		LocalOutIp: localOutIP,
+		NextIp:     nextIP,
+		LocalInIp:  localInIP,
+	}
+	copy(cc.LocalOutMac[:], outIf.HardwareAddr)
+	copy(cc.NextMac[:], cfg.NextMAC)
+	copy(cc.LocalInMac[:], inIf.HardwareAddr)
+	copy(cc.ClientMac[:], cfg.ClientMAC)
+
+	zero := uint32(0)
+	if err := objs.ChainMap.Update(&zero, &cc, ebpf.UpdateAny); err != nil {
+		objs.Close()
+		return nil, fmt.Errorf("update chain_map: %w", err)
+	}
+
+	if pinDir != "" {
+		if err := pinMaps(objs.xdpnnMaps, pinDir); err != nil {
+			objs.Close()
+			return nil, err
+		}
+	}
+
+	inLink, err := link.AttachXDP(link.XDPOptions{
+		Program:   objs.XdpStage1InProg,
+		Interface: inIf.Index,
+		Flags:     flags,
+	})
+	if err != nil {
+		if pinDir != "" {
+			unpinMaps(pinDir)
+		}
+		objs.Close()
+		return nil, fmt.Errorf("attach stage1-in XDP to %s: %w", cfg.InIface, err)
+	}
+
+	outLink, err := link.AttachXDP(link.XDPOptions{
+		Program:   objs.XdpStage1OutProg,
+		Interface: outIf.Index,
+		Flags:     flags,
+	})
+	if err != nil {
+		_ = inLink.Close()
+		if pinDir != "" {
+			unpinMaps(pinDir)
+		}
+		objs.Close()
+		return nil, fmt.Errorf("attach stage1-out XDP to %s: %w", cfg.OutIface, err)
+	}
+
+	return &Runner{
+		objs:   objs,
+		links:  []link.Link{inLink, outLink},
+		pinDir: pinDir,
+	}, nil
 }
 
-// Stats returns aggregated per-CPU kernel counters.
+// AttachPassStub attaches the minimal XDP_PASS program to ifaceName (used on the
+// peer veth end so native XDPDriverMode XDP_TX/bpf_redirect works on veth pairs).
+func AttachPassStub(ifaceName, mode string) (*Runner, error) {
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return nil, fmt.Errorf("remove memlock rlimit: %w", err)
+	}
+	iface, err := net.InterfaceByName(ifaceName)
+	if err != nil {
+		return nil, fmt.Errorf("lookup interface %q: %w", ifaceName, err)
+	}
+	flags, err := parseAttachMode(mode)
+	if err != nil {
+		return nil, err
+	}
+
+	var objs xdpnnObjects
+	if err := loadXdpnnObjects(&objs, nil); err != nil {
+		return nil, fmt.Errorf("load eBPF objects: %w", err)
+	}
+
+	xdpLink, err := link.AttachXDP(link.XDPOptions{
+		Program:   objs.XdpPassProg,
+		Interface: iface.Index,
+		Flags:     flags,
+	})
+	if err != nil {
+		objs.Close()
+		return nil, fmt.Errorf("attach XDP pass stub (%s) to %s: %w", mode, ifaceName, err)
+	}
+
+	return &Runner{
+		objs:  objs,
+		links: []link.Link{xdpLink},
+	}, nil
+}
+
+// UpdateModel atomically hot-swaps the full model by writing the inactive slot
+// of model_map and flipping active_map[0]. Returns the newly active slot (0 or 1).
+func (r *Runner) UpdateModel(model nn.Model) (uint32, error) {
+	if err := model.Validate(); err != nil {
+		return 0, err
+	}
+	return atomicSwapModel(r.objs.ModelMap, r.objs.ActiveMap, model)
+}
+
+// Stats returns aggregated per-CPU kernel counters and active slot.
 func (r *Runner) Stats() (Stats, error) {
-	return readStats(r.objs.StatsMap)
+	return readStats(r.objs.StatsMap, r.objs.ActiveMap)
 }
 
-// Close detaches the XDP program, removes pinned maps (if pinned), and closes all FDs.
+// Close detaches all XDP links, removes pinned maps (if pinned), and closes all FDs.
 func (r *Runner) Close() error {
 	var firstErr error
-	if r.link != nil {
-		if err := r.link.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	for _, l := range r.links {
+		if l != nil {
+			if err := l.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 	if r.pinDir != "" {
@@ -140,53 +341,28 @@ func (r *Runner) Close() error {
 	return firstErr
 }
 
-// HotSwapPinned updates weights, biases, and shifts on a running serve instance via pinned maps.
-func HotSwapPinned(pinDir string, model nn.Model) error {
+// HotSwapPinned atomically swaps weights, biases, and shifts on a running instance
+// via its pinned double-buffered maps. Returns the newly active slot (0 or 1).
+func HotSwapPinned(pinDir string, model nn.Model) (uint32, error) {
 	if err := model.Validate(); err != nil {
-		return err
+		return 0, err
 	}
-	open := func(name string) (*ebpf.Map, error) {
-		m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, name), nil)
-		if err != nil {
-			return nil, fmt.Errorf("open pinned map %s: %w", name, err)
-		}
-		return m, nil
-	}
-
-	w1, err := open(xdpnnMapW1Map)
+	modelMap, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpnnMapModelMap), nil)
 	if err != nil {
-		return err
+		return 0, fmt.Errorf("open pinned model_map: %w", err)
 	}
-	defer w1.Close()
+	defer modelMap.Close()
 
-	b1, err := open(xdpnnMapB1Map)
+	activeMap, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpnnMapActiveMap), nil)
 	if err != nil {
-		return err
+		return 0, fmt.Errorf("open pinned active_map: %w", err)
 	}
-	defer b1.Close()
+	defer activeMap.Close()
 
-	w2, err := open(xdpnnMapW2Map)
-	if err != nil {
-		return err
-	}
-	defer w2.Close()
-
-	b2, err := open(xdpnnMapB2Map)
-	if err != nil {
-		return err
-	}
-	defer b2.Close()
-
-	cfg, err := open(xdpnnMapCfgMap)
-	if err != nil {
-		return err
-	}
-	defer cfg.Close()
-
-	return writeModelMaps(w1, b1, w2, b2, cfg, model)
+	return atomicSwapModel(modelMap, activeMap, model)
 }
 
-// ReadStatsPinned reads aggregated counters and peer dedup states from pinned maps.
+// ReadStatsPinned reads aggregated counters and composite peer dedup states from pinned maps.
 func ReadStatsPinned(pinDir string) (Stats, map[string]PeerState, error) {
 	sm, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpnnMapStatsMap), nil)
 	if err != nil {
@@ -194,7 +370,13 @@ func ReadStatsPinned(pinDir string) (Stats, map[string]PeerState, error) {
 	}
 	defer sm.Close()
 
-	st, err := readStats(sm)
+	am, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpnnMapActiveMap), nil)
+	if err != nil {
+		return Stats{}, nil, fmt.Errorf("open pinned active_map: %w", err)
+	}
+	defer am.Close()
+
+	st, err := readStats(sm, am)
 	if err != nil {
 		return Stats{}, nil, err
 	}
@@ -206,13 +388,17 @@ func ReadStatsPinned(pinDir string) (Stats, map[string]PeerState, error) {
 	defer dm.Close()
 
 	peers := make(map[string]PeerState)
-	var key uint32
+	var key xdpnnPeerKey
 	var val xdpnnPeerState
 	iter := dm.Iterate()
 	for iter.Next(&key, &val) {
 		var ipBytes [4]byte
-		binary.NativeEndian.PutUint32(ipBytes[:], key)
-		peers[net.IP(ipBytes[:]).String()] = PeerState{
+		binary.NativeEndian.PutUint32(ipBytes[:], key.SrcIp)
+		var portBytes [2]byte
+		binary.NativeEndian.PutUint16(portBytes[:], key.SrcPort)
+		port := binary.BigEndian.Uint16(portBytes[:])
+		endpoint := fmt.Sprintf("%s:%d", net.IP(ipBytes[:]).String(), port)
+		peers[endpoint] = PeerState{
 			LastSeq: val.LastSeq,
 			LastOut: val.LastOut,
 		}
@@ -224,33 +410,36 @@ func ReadStatsPinned(pinDir string) (Stats, map[string]PeerState, error) {
 	return st, peers, nil
 }
 
-func writeModelMaps(w1Map, b1Map, w2Map, b2Map, cfgMap *ebpf.Map, model nn.Model) error {
-	zero := uint32(0)
-
-	w1 := xdpnnW1Mat{W: model.W1}
-	if err := w1Map.Update(&zero, &w1, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("update w1_map: %w", err)
+func initModelMaps(modelMap, activeMap *ebpf.Map, model nn.Model) error {
+	slot0 := uint32(0)
+	bm := modelToBPF(model)
+	if err := modelMap.Update(&slot0, &bm, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("init model_map[0]: %w", err)
 	}
-	b1 := xdpnnB1Vec{B: model.B1}
-	if err := b1Map.Update(&zero, &b1, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("update b1_map: %w", err)
-	}
-	w2 := xdpnnW2Mat{W: model.W2}
-	if err := w2Map.Update(&zero, &w2, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("update w2_map: %w", err)
-	}
-	b2 := xdpnnB2Vec{B: model.B2}
-	if err := b2Map.Update(&zero, &b2, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("update b2_map: %w", err)
-	}
-	cfg := xdpnnNnCfg{Shift1: model.Shift1, Shift2: model.Shift2}
-	if err := cfgMap.Update(&zero, &cfg, ebpf.UpdateAny); err != nil {
-		return fmt.Errorf("update cfg_map: %w", err)
+	if err := activeMap.Update(&slot0, &slot0, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("init active_map[0]: %w", err)
 	}
 	return nil
 }
 
-func readStats(statsMap *ebpf.Map) (Stats, error) {
+func atomicSwapModel(modelMap, activeMap *ebpf.Map, model nn.Model) (uint32, error) {
+	zero := uint32(0)
+	var curSlot uint32
+	if err := activeMap.Lookup(&zero, &curSlot); err != nil {
+		return 0, fmt.Errorf("lookup active_map[0]: %w", err)
+	}
+	nextSlot := (curSlot & 1) ^ 1
+	bm := modelToBPF(model)
+	if err := modelMap.Update(&nextSlot, &bm, ebpf.UpdateAny); err != nil {
+		return 0, fmt.Errorf("write inactive model_map[%d]: %w", nextSlot, err)
+	}
+	if err := activeMap.Update(&zero, &nextSlot, ebpf.UpdateAny); err != nil {
+		return 0, fmt.Errorf("flip active_map[0] -> %d: %w", nextSlot, err)
+	}
+	return nextSlot, nil
+}
+
+func readStats(statsMap, activeMap *ebpf.Map) (Stats, error) {
 	sumKey := func(idx uint32) (uint64, error) {
 		var perCPU []uint64
 		if err := statsMap.Lookup(&idx, &perCPU); err != nil {
@@ -283,18 +472,21 @@ func readStats(statsMap *ebpf.Map) (Stats, error) {
 	if s.ErrMap, err = sumKey(statErrMap); err != nil {
 		return s, err
 	}
+	if s.ChainFwd, err = sumKey(statChainFwd); err != nil {
+		return s, err
+	}
+	zero := uint32(0)
+	_ = activeMap.Lookup(&zero, &s.ActiveSlot)
 	return s, nil
 }
 
 func pinnedMapEntries(m xdpnnMaps) map[string]*ebpf.Map {
 	return map[string]*ebpf.Map{
-		xdpnnMapW1Map:    m.W1Map,
-		xdpnnMapB1Map:    m.B1Map,
-		xdpnnMapW2Map:    m.W2Map,
-		xdpnnMapB2Map:    m.B2Map,
-		xdpnnMapCfgMap:   m.CfgMap,
-		xdpnnMapDedupMap: m.DedupMap,
-		xdpnnMapStatsMap: m.StatsMap,
+		xdpnnMapModelMap:  m.ModelMap,
+		xdpnnMapActiveMap: m.ActiveMap,
+		xdpnnMapChainMap:  m.ChainMap,
+		xdpnnMapDedupMap:  m.DedupMap,
+		xdpnnMapStatsMap:  m.StatsMap,
 	}
 }
 
@@ -315,11 +507,9 @@ func pinMaps(m xdpnnMaps, pinDir string) error {
 
 func unpinMaps(pinDir string) {
 	names := []string{
-		xdpnnMapW1Map,
-		xdpnnMapB1Map,
-		xdpnnMapW2Map,
-		xdpnnMapB2Map,
-		xdpnnMapCfgMap,
+		xdpnnMapModelMap,
+		xdpnnMapActiveMap,
+		xdpnnMapChainMap,
 		xdpnnMapDedupMap,
 		xdpnnMapStatsMap,
 	}

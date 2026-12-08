@@ -16,9 +16,12 @@ IP_TX="10.99.0.1"
 IP_RX="10.99.0.2"
 BPFFS_MNT="/run/syn4ps3-bpffs-$$"
 PIN_DIR="${BPFFS_MNT}/maps"
-XDP_MODE="${XDP_MODE:-generic}"
+XDP_MODE="${XDP_MODE:-driver}"
 SERVE_LOG="$(mktemp /tmp/syn4ps3-serve.XXXXXX.log)"
+STUB_LOG="$(mktemp /tmp/syn4ps3-stub.XXXXXX.log)"
+STUB_READY="/tmp/syn4ps3-stub-ready-$$"
 SERVE_PID=""
+STUB_PID=""
 
 if [[ ! -x "${BIN}" ]]; then
     echo "error: ${BIN} not found; run 'make build' first" >&2
@@ -27,11 +30,13 @@ fi
 
 cleanup() {
     local rc=$?
-    if [[ -n "${SERVE_PID}" ]] && kill -0 "${SERVE_PID}" 2>/dev/null; then
-        kill -TERM "${SERVE_PID}" 2>/dev/null || true
-        wait "${SERVE_PID}" 2>/dev/null || true
-    fi
-    rm -rf "${PIN_DIR}" 2>/dev/null || true
+    for pid in "${SERVE_PID}" "${STUB_PID}"; do
+        if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+            kill -TERM "${pid}" 2>/dev/null || true
+            wait "${pid}" 2>/dev/null || true
+        fi
+    done
+    rm -rf "${PIN_DIR}" "${STUB_READY}" 2>/dev/null || true
     if mountpoint -q "${BPFFS_MNT}" 2>/dev/null; then
         umount "${BPFFS_MNT}" 2>/dev/null || true
     fi
@@ -39,23 +44,23 @@ cleanup() {
     ip netns del "${NS_TX}" 2>/dev/null || true
     ip netns del "${NS_RX}" 2>/dev/null || true
     if [[ "${rc}" -ne 0 ]]; then
-        echo "--- serve log (${SERVE_LOG}) ---" >&2
+        echo "--- serve log ---" >&2
         cat "${SERVE_LOG}" >&2 || true
+        echo "--- stub log ---" >&2
+        cat "${STUB_LOG}" >&2 || true
     fi
-    rm -f "${SERVE_LOG}"
+    rm -f "${SERVE_LOG}" "${STUB_LOG}"
     exit "${rc}"
 }
 trap cleanup EXIT
 
-# Mount a dedicated bpffs under /run so ip netns exec (which remounts /sys) shares pinned maps
 mkdir -p "${BPFFS_MNT}"
 mount -t bpf bpffs "${BPFFS_MNT}"
 
-# Clean any leftover namespaces from prior aborted runs
 ip netns del "${NS_TX}" 2>/dev/null || true
 ip netns del "${NS_RX}" 2>/dev/null || true
 
-echo "[1/6] Setting up network namespaces (${NS_TX} <-> ${NS_RX}) and veth pair..."
+echo "[1/7] Setting up network namespaces (${NS_TX} <-> ${NS_RX}) and veth pair..."
 ip netns add "${NS_TX}"
 ip netns add "${NS_RX}"
 ip link add "${VETH_TX}" type veth peer name "${VETH_RX}"
@@ -69,10 +74,21 @@ ip -n "${NS_RX}" addr add "${IP_RX}/24" dev "${VETH_RX}"
 ip -n "${NS_TX}" link set "${VETH_TX}" up
 ip -n "${NS_RX}" link set "${VETH_RX}" up
 
-# Verify baseline IPv4 connectivity
 ip netns exec "${NS_TX}" ping -c 1 -W 2 "${IP_RX}" >/dev/null
 
-echo "[2/6] Attaching XDP MLP program in ${NS_RX} (iface=${VETH_RX}, mode=${XDP_MODE})..."
+if [[ "${XDP_MODE}" == "driver" ]]; then
+    echo "[2/7] Attaching XDP_PASS stub on ${VETH_TX} (${NS_TX}) + XDP MLP on ${VETH_RX} (${NS_RX}) in native driver mode..."
+    ip netns exec "${NS_TX}" "${BIN}" stub --iface "${VETH_TX}" --mode driver --ready-file "${STUB_READY}" >"${STUB_LOG}" 2>&1 &
+    STUB_PID=$!
+    for _ in $(seq 1 50); do
+        [[ -e "${STUB_READY}" ]] && break
+        kill -0 "${STUB_PID}" 2>/dev/null || { echo "error: stub exited prematurely" >&2; exit 1; }
+        sleep 0.05
+    done
+else
+    echo "[2/7] Attaching XDP MLP on ${VETH_RX} (${NS_RX}) in ${XDP_MODE} mode..."
+fi
+
 ip netns exec "${NS_RX}" "${BIN}" serve \
     --iface "${VETH_RX}" \
     --mode "${XDP_MODE}" \
@@ -81,24 +97,16 @@ ip netns exec "${NS_RX}" "${BIN}" serve \
 SERVE_PID=$!
 
 for _ in $(seq 1 50); do
-    if [[ -e "${PIN_DIR}/stats_map" ]]; then
-        break
-    fi
-    if ! kill -0 "${SERVE_PID}" 2>/dev/null; then
-        echo "error: syn4ps3 serve exited prematurely" >&2
-        exit 1
-    fi
+    [[ -e "${PIN_DIR}/stats_map" ]] && break
+    kill -0 "${SERVE_PID}" 2>/dev/null || { echo "error: syn4ps3 serve exited prematurely" >&2; exit 1; }
     sleep 0.1
 done
-if [[ ! -e "${PIN_DIR}/stats_map" ]]; then
-    echo "error: timed out waiting for pinned BPF maps at ${PIN_DIR}" >&2
-    exit 1
-fi
+[[ -e "${PIN_DIR}/stats_map" ]] || { echo "error: timed out waiting for ${PIN_DIR}/stats_map" >&2; exit 1; }
 
 # Confirm non-UDP traffic still passes via XDP_PASS
 ip netns exec "${NS_TX}" ping -c 1 -W 2 "${IP_RX}" >/dev/null
 
-echo "[3/6] Verifying fixed-point MLP inference parity across 5 test vectors..."
+echo "[3/7] Verifying fixed-point MLP inference parity across 5 test vectors (pinned local port 45000)..."
 VECTORS=(
     "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
     "10,20,30,40,50,60,70,80,15,25,35,45,55,65,75,85"
@@ -112,6 +120,7 @@ seq5_out=""
 for vec in "${VECTORS[@]}"; do
     out="$(ip netns exec "${NS_TX}" "${BIN}" send \
         --addr "${IP_RX}:9999" \
+        --local-port 45000 \
         --seq "${seq_num}" \
         --input "${vec}" \
         --weights "${ROOT_DIR}/testdata/weights_default.json")"
@@ -122,22 +131,33 @@ for vec in "${VECTORS[@]}"; do
     seq_num=$((seq_num + 1))
 done
 
-echo "[4/6] Verifying hybrid replay (seq=5 repeat) and stale duplicate drop (seq=3 < 5)..."
-# Re-send seq=5 with a completely different payload; XDP must replay cached seq=5 output without recomputing
+echo "[4/7] Verifying composite (ip,port) dedup, hybrid replay (seq=5), and stale drop (seq=3 < 5)..."
+# Re-send seq=5 on same local port 45000 with different payload -> must replay cached seq=5 output
 replay_line="$(ip netns exec "${NS_TX}" "${BIN}" send \
     --addr "${IP_RX}:9999" \
+    --local-port 45000 \
     --seq 5 \
     --input "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0")"
 replay_out="$(grep -o 'out=\[[^]]*\]' <<<"${replay_line}")"
-echo "  replay seq=5: ${replay_line}"
+echo "  replay seq=5 (port 45000): ${replay_line}"
 if [[ "${replay_out}" != "${seq5_out}" ]]; then
     echo "error: seq=5 replay output ${replay_out} did not match cached ${seq5_out}" >&2
     exit 1
 fi
 
-# Stale seq=3 (< last_seq=5) must be dropped by XDP_DROP and exhaust retries
+# Independent port 45001 with seq=1 must succeed (no collision with port 45000!)
+other_port="$(ip netns exec "${NS_TX}" "${BIN}" send \
+    --addr "${IP_RX}:9999" \
+    --local-port 45001 \
+    --seq 1 \
+    --input "${VECTORS[1]}" \
+    --weights "${ROOT_DIR}/testdata/weights_default.json")"
+echo "  independent port 45001 seq=1: ${other_port}"
+
+# Stale seq=3 (< last_seq=5) on port 45000 must be dropped by XDP_DROP
 if ip netns exec "${NS_TX}" "${BIN}" send \
     --addr "${IP_RX}:9999" \
+    --local-port 45000 \
     --seq 3 \
     --retries 1 \
     --timeout 150ms \
@@ -148,19 +168,14 @@ fi
 
 stats_mid="$(ip netns exec "${NS_RX}" "${BIN}" stats --pin-dir "${PIN_DIR}")"
 echo "  stats after dedup checks: ${stats_mid}"
-if ! grep -q "replay_dup=1" <<<"${stats_mid}"; then
-    echo "error: expected replay_dup=1 in stats: ${stats_mid}" >&2
-    exit 1
-fi
-if ! grep -q "drop_dup=2" <<<"${stats_mid}"; then
-    echo "error: expected drop_dup=2 in stats: ${stats_mid}" >&2
-    exit 1
-fi
+grep -q "replay_dup=1" <<<"${stats_mid}" || { echo "error: expected replay_dup=1" >&2; exit 1; }
+grep -q "drop_dup=2" <<<"${stats_mid}" || { echo "error: expected drop_dup=2" >&2; exit 1; }
 
-echo "[5/6] Verifying client retransmission recovery under packet loss..."
+echo "[5/7] Verifying client retransmission recovery under 50% packet loss..."
 if ip netns exec "${NS_TX}" tc qdisc add dev "${VETH_TX}" root netem loss 50% 2>/dev/null; then
     retry_out="$(ip netns exec "${NS_TX}" "${BIN}" send \
         --addr "${IP_RX}:9999" \
+        --local-port 45000 \
         --seq 6 \
         --retries 20 \
         --timeout 120ms \
@@ -169,12 +184,13 @@ if ip netns exec "${NS_TX}" tc qdisc add dev "${VETH_TX}" root netem loss 50% 2>
     ip netns exec "${NS_TX}" tc qdisc del dev "${VETH_TX}" root
     echo "  netem recovery seq=6: ${retry_out}"
 else
-    echo "  warning: tc netem unavailable in kernel; skipping netem loss injection"
+    echo "  warning: tc netem unavailable; skipping netem loss injection"
 fi
 
-echo "[6/6] Verifying live BPF_MAP_TYPE_ARRAY weight hot-swap without detaching XDP..."
+echo "[6/7] Verifying atomic double-buffered weight hot-swap (slot 0 -> slot 1)..."
 before_out="$(ip netns exec "${NS_TX}" "${BIN}" send \
     --addr "${IP_RX}:9999" \
+    --local-port 45000 \
     --seq 7 \
     --input "${VECTORS[1]}" \
     --weights "${ROOT_DIR}/testdata/weights_default.json" | grep -o 'out=\[[^]]*\]')"
@@ -185,18 +201,25 @@ ip netns exec "${NS_RX}" "${BIN}" swap \
 
 after_line="$(ip netns exec "${NS_TX}" "${BIN}" send \
     --addr "${IP_RX}:9999" \
+    --local-port 45000 \
     --seq 8 \
     --input "${VECTORS[1]}" \
     --weights "${ROOT_DIR}/testdata/weights_alt.json")"
 after_out="$(grep -o 'out=\[[^]]*\]' <<<"${after_line}")"
-echo "  before hot-swap: ${before_out}"
-echo "  after hot-swap:  ${after_out}"
+echo "  before hot-swap (slot 0): ${before_out}"
+echo "  after hot-swap  (slot 1): ${after_out}"
+[[ "${before_out}" != "${after_out}" ]] || { echo "error: output did not change after hot-swap" >&2; exit 1; }
 
-if [[ "${before_out}" == "${after_out}" ]]; then
-    echo "error: output did not change after hot-swapping weights" >&2
-    exit 1
-fi
+echo "[7/7] Hot-swapping to trained INT8 telemetry classifier (slot 1 -> slot 0) and classifying held-out samples..."
+ip netns exec "${NS_RX}" "${BIN}" swap \
+    --pin-dir "${PIN_DIR}" \
+    --weights "${ROOT_DIR}/testdata/weights_trained.json"
+
+ip netns exec "${NS_TX}" "${BIN}" send \
+    --addr "${IP_RX}:9999" \
+    --samples "${ROOT_DIR}/testdata/samples_trained.json" \
+    --weights "${ROOT_DIR}/testdata/weights_trained.json"
 
 echo "--- final kernel stats ---"
 ip netns exec "${NS_RX}" "${BIN}" stats --pin-dir "${PIN_DIR}"
-echo "ALL E2E CHECKS PASSED"
+echo "ALL SINGLE-NODE E2E CHECKS PASSED (mode=${XDP_MODE})"

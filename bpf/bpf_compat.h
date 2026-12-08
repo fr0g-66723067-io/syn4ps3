@@ -34,4 +34,7 @@ static long (*bpf_map_update_elem)(void *map, const void *key,
                                    const void *value, __u64 flags) =
     (void *)BPF_FUNC_map_update_elem;
 
+static long (*bpf_redirect)(__u32 ifindex, __u64 flags) =
+    (void *)BPF_FUNC_redirect;
+
 #endif /* SYN4PS3_BPF_COMPAT_H */

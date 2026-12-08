@@ -31,6 +31,11 @@ type Client struct {
 
 // Dial opens a connected IPv4 UDP socket to remoteAddr (e.g. "10.99.0.2:9999").
 func Dial(remoteAddr string, timeout time.Duration, maxRetries int, startSeq uint32) (*Client, error) {
+	return DialLocalPort(remoteAddr, 0, timeout, maxRetries, startSeq)
+}
+
+// DialLocalPort opens a connected IPv4 UDP socket optionally bound to localPort (0 = ephemeral).
+func DialLocalPort(remoteAddr string, localPort int, timeout time.Duration, maxRetries int, startSeq uint32) (*Client, error) {
 	if timeout <= 0 {
 		timeout = 200 * time.Millisecond
 	}
@@ -45,7 +50,11 @@ func Dial(remoteAddr string, timeout time.Duration, maxRetries int, startSeq uin
 	if err != nil {
 		return nil, fmt.Errorf("resolve udp4 %q: %w", remoteAddr, err)
 	}
-	conn, err := net.DialUDP("udp4", nil, raddr)
+	var laddr *net.UDPAddr
+	if localPort > 0 {
+		laddr = &net.UDPAddr{Port: localPort}
+	}
+	conn, err := net.DialUDP("udp4", laddr, raddr)
 	if err != nil {
 		return nil, fmt.Errorf("dial udp4 %q: %w", remoteAddr, err)
 	}
@@ -66,10 +75,14 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-// Send transmits input with the next monotonically increasing sequence number.
+// Send transmits input with the next monotonically increasing sequence number
+// (wrapping 0xFFFFFFFF -> 1 per RFC 1982 while reserving 0 as invalid).
 func (c *Client) Send(input [wire.PayloadLen]int8) (Reply, error) {
 	seq := c.nextSeq
 	c.nextSeq++
+	if c.nextSeq == 0 {
+		c.nextSeq = 1
+	}
 	return c.SendSeq(seq, input)
 }
 

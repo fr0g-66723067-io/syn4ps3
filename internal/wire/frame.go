@@ -10,8 +10,10 @@ const (
 	Magic       uint32 = 0x53594E34 // "SYN4"
 	DefaultPort uint16 = 9999
 
-	FlagReq  uint8 = 0x01
-	FlagResp uint8 = 0x02
+	FlagReq        uint8 = 0x01
+	FlagResp       uint8 = 0x02
+	FlagStage2     uint8 = 0x04
+	FlagStage2Resp uint8 = 0x08
 
 	PayloadLen = 16
 	OutputLen  = 4

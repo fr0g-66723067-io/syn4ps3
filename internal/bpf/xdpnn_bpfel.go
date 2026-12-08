@@ -13,20 +13,34 @@ import (
 	"github.com/cilium/ebpf"
 )
 
-type xdpnnB1Vec struct {
-	_ structs.HostLayout
-	B [8]int32
+type xdpnnChainCfg struct {
+	_           structs.HostLayout
+	OutIfindex  uint32
+	InIfindex   uint32
+	LocalOutIp  uint32
+	NextIp      uint32
+	LocalInIp   uint32
+	LocalOutMac [6]uint8
+	NextMac     [6]uint8
+	LocalInMac  [6]uint8
+	ClientMac   [6]uint8
 }
 
-type xdpnnB2Vec struct {
-	_ structs.HostLayout
-	B [4]int32
-}
-
-type xdpnnNnCfg struct {
+type xdpnnNnModel struct {
 	_      structs.HostLayout
+	W1     [8][16]int8
+	B1     [8]int32
+	W2     [4][8]int8
+	B2     [4]int32
 	Shift1 uint32
 	Shift2 uint32
+}
+
+type xdpnnPeerKey struct {
+	_       structs.HostLayout
+	SrcIp   uint32
+	SrcPort uint16
+	Pad     uint16
 }
 
 type xdpnnPeerState struct {
@@ -35,28 +49,20 @@ type xdpnnPeerState struct {
 	LastOut [4]int8
 }
 
-type xdpnnW1Mat struct {
-	_ structs.HostLayout
-	W [8][16]int8
-}
-
-type xdpnnW2Mat struct {
-	_ structs.HostLayout
-	W [4][8]int8
-}
-
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	xdpnnMapB1Map      = "b1_map"
-	xdpnnMapB2Map      = "b2_map"
-	xdpnnMapCfgMap     = "cfg_map"
-	xdpnnMapDedupMap   = "dedup_map"
-	xdpnnMapStatsMap   = "stats_map"
-	xdpnnMapW1Map      = "w1_map"
-	xdpnnMapW2Map      = "w2_map"
-	xdpnnProgXdpNnProg = "xdp_nn_prog"
+	xdpnnMapActiveMap         = "active_map"
+	xdpnnMapChainMap          = "chain_map"
+	xdpnnMapDedupMap          = "dedup_map"
+	xdpnnMapModelMap          = "model_map"
+	xdpnnMapStatsMap          = "stats_map"
+	xdpnnProgXdpNnProg        = "xdp_nn_prog"
+	xdpnnProgXdpPassProg      = "xdp_pass_prog"
+	xdpnnProgXdpStage1InProg  = "xdp_stage1_in_prog"
+	xdpnnProgXdpStage1OutProg = "xdp_stage1_out_prog"
+	xdpnnProgXdpStage2Prog    = "xdp_stage2_prog"
 )
 
 // loadXdpnn returns the embedded CollectionSpec for xdpnn.
@@ -101,20 +107,22 @@ type xdpnnSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpnnProgramSpecs struct {
-	XdpNnProg *ebpf.ProgramSpec `ebpf:"xdp_nn_prog"`
+	XdpNnProg        *ebpf.ProgramSpec `ebpf:"xdp_nn_prog"`
+	XdpPassProg      *ebpf.ProgramSpec `ebpf:"xdp_pass_prog"`
+	XdpStage1InProg  *ebpf.ProgramSpec `ebpf:"xdp_stage1_in_prog"`
+	XdpStage1OutProg *ebpf.ProgramSpec `ebpf:"xdp_stage1_out_prog"`
+	XdpStage2Prog    *ebpf.ProgramSpec `ebpf:"xdp_stage2_prog"`
 }
 
 // xdpnnMapSpecs contains maps before they are loaded into the kernel.
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpnnMapSpecs struct {
-	B1Map    *ebpf.MapSpec `ebpf:"b1_map"`
-	B2Map    *ebpf.MapSpec `ebpf:"b2_map"`
-	CfgMap   *ebpf.MapSpec `ebpf:"cfg_map"`
-	DedupMap *ebpf.MapSpec `ebpf:"dedup_map"`
-	StatsMap *ebpf.MapSpec `ebpf:"stats_map"`
-	W1Map    *ebpf.MapSpec `ebpf:"w1_map"`
-	W2Map    *ebpf.MapSpec `ebpf:"w2_map"`
+	ActiveMap *ebpf.MapSpec `ebpf:"active_map"`
+	ChainMap  *ebpf.MapSpec `ebpf:"chain_map"`
+	DedupMap  *ebpf.MapSpec `ebpf:"dedup_map"`
+	ModelMap  *ebpf.MapSpec `ebpf:"model_map"`
+	StatsMap  *ebpf.MapSpec `ebpf:"stats_map"`
 }
 
 // xdpnnVariableSpecs contains global variables before they are loaded into the kernel.
@@ -143,24 +151,20 @@ func (o *xdpnnObjects) Close() error {
 //
 // It can be passed to loadXdpnnObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpnnMaps struct {
-	B1Map    *ebpf.Map `ebpf:"b1_map"`
-	B2Map    *ebpf.Map `ebpf:"b2_map"`
-	CfgMap   *ebpf.Map `ebpf:"cfg_map"`
-	DedupMap *ebpf.Map `ebpf:"dedup_map"`
-	StatsMap *ebpf.Map `ebpf:"stats_map"`
-	W1Map    *ebpf.Map `ebpf:"w1_map"`
-	W2Map    *ebpf.Map `ebpf:"w2_map"`
+	ActiveMap *ebpf.Map `ebpf:"active_map"`
+	ChainMap  *ebpf.Map `ebpf:"chain_map"`
+	DedupMap  *ebpf.Map `ebpf:"dedup_map"`
+	ModelMap  *ebpf.Map `ebpf:"model_map"`
+	StatsMap  *ebpf.Map `ebpf:"stats_map"`
 }
 
 func (m *xdpnnMaps) Close() error {
 	return _XdpnnClose(
-		m.B1Map,
-		m.B2Map,
-		m.CfgMap,
+		m.ActiveMap,
+		m.ChainMap,
 		m.DedupMap,
+		m.ModelMap,
 		m.StatsMap,
-		m.W1Map,
-		m.W2Map,
 	)
 }
 
@@ -174,12 +178,20 @@ type xdpnnVariables struct {
 //
 // It can be passed to loadXdpnnObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpnnPrograms struct {
-	XdpNnProg *ebpf.Program `ebpf:"xdp_nn_prog"`
+	XdpNnProg        *ebpf.Program `ebpf:"xdp_nn_prog"`
+	XdpPassProg      *ebpf.Program `ebpf:"xdp_pass_prog"`
+	XdpStage1InProg  *ebpf.Program `ebpf:"xdp_stage1_in_prog"`
+	XdpStage1OutProg *ebpf.Program `ebpf:"xdp_stage1_out_prog"`
+	XdpStage2Prog    *ebpf.Program `ebpf:"xdp_stage2_prog"`
 }
 
 func (p *xdpnnPrograms) Close() error {
 	return _XdpnnClose(
 		p.XdpNnProg,
+		p.XdpPassProg,
+		p.XdpStage1InProg,
+		p.XdpStage1OutProg,
+		p.XdpStage2Prog,
 	)
 }
 
