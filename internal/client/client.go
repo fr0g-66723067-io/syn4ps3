@@ -1,0 +1,125 @@
+package client
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"time"
+
+	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
+)
+
+// ErrRetriesExhausted is returned when no matching ack == seq reply arrives within maxRetries.
+var ErrRetriesExhausted = errors.New("client: max retries exhausted without matching ack")
+
+// Reply contains the decoded kernel-generated XDP_TX inference response.
+type Reply struct {
+	Seq     uint32
+	Ack     uint32
+	Output  [wire.OutputLen]int8
+	Retries int
+	RTT     time.Duration
+}
+
+// Client implements a lightweight stop-and-wait reliability layer over IPv4 UDP.
+type Client struct {
+	conn       *net.UDPConn
+	timeout    time.Duration
+	maxRetries int
+	nextSeq    uint32
+}
+
+// Dial opens a connected IPv4 UDP socket to remoteAddr (e.g. "10.99.0.2:9999").
+func Dial(remoteAddr string, timeout time.Duration, maxRetries int, startSeq uint32) (*Client, error) {
+	if timeout <= 0 {
+		timeout = 200 * time.Millisecond
+	}
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	if startSeq == 0 {
+		startSeq = 1
+	}
+
+	raddr, err := net.ResolveUDPAddr("udp4", remoteAddr)
+	if err != nil {
+		return nil, fmt.Errorf("resolve udp4 %q: %w", remoteAddr, err)
+	}
+	conn, err := net.DialUDP("udp4", nil, raddr)
+	if err != nil {
+		return nil, fmt.Errorf("dial udp4 %q: %w", remoteAddr, err)
+	}
+
+	return &Client{
+		conn:       conn,
+		timeout:    timeout,
+		maxRetries: maxRetries,
+		nextSeq:    startSeq,
+	}, nil
+}
+
+// Close closes the underlying UDP socket.
+func (c *Client) Close() error {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+// Send transmits input with the next monotonically increasing sequence number.
+func (c *Client) Send(input [wire.PayloadLen]int8) (Reply, error) {
+	seq := c.nextSeq
+	c.nextSeq++
+	return c.SendSeq(seq, input)
+}
+
+// SendSeq transmits input using an explicit sequence number, retransmitting on
+// timeout up to maxRetries until an XDP_TX reply with ack == seq arrives.
+func (c *Client) SendSeq(seq uint32, input [wire.PayloadLen]int8) (Reply, error) {
+	reqBytes := wire.NewRequest(seq, input).MarshalBinary()
+	buf := make([]byte, 256)
+	start := time.Now()
+
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if _, err := c.conn.Write(reqBytes); err != nil {
+			return Reply{}, fmt.Errorf("udp write seq=%d attempt=%d: %w", seq, attempt, err)
+		}
+
+		deadline := time.Now().Add(c.timeout)
+		for {
+			if err := c.conn.SetReadDeadline(deadline); err != nil {
+				return Reply{}, fmt.Errorf("set read deadline: %w", err)
+			}
+
+			n, err := c.conn.Read(buf)
+			if err != nil {
+				var netErr net.Error
+				if errors.As(err, &netErr) && netErr.Timeout() {
+					break // retransmit on timeout
+				}
+				return Reply{}, fmt.Errorf("udp read seq=%d attempt=%d: %w", seq, attempt, err)
+			}
+
+			resp, err := wire.UnmarshalBinary(buf[:n])
+			if err != nil {
+				continue // ignore malformed frames
+			}
+			if (resp.Flags & wire.FlagResp) == 0 {
+				continue
+			}
+			if resp.Ack != seq {
+				continue // ignore stale or mismatched ack
+			}
+
+			return Reply{
+				Seq:     seq,
+				Ack:     resp.Ack,
+				Output:  resp.Result(),
+				Retries: attempt,
+				RTT:     time.Since(start),
+			}, nil
+		}
+	}
+
+	return Reply{}, fmt.Errorf("%w (seq=%d, attempts=%d)", ErrRetriesExhausted, seq, c.maxRetries+1)
+}
