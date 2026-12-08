@@ -2,7 +2,7 @@ BIN := bin/syn4ps3
 VERIFY_BIN := bin/verify_core
 VERIFY_V2_BIN := bin/verify_v2
 
-.PHONY: all vmlinux generate build train v2-train verify test test-bpf test-e2e test-chain test-offload test-v2 bench-e2e test-all clean
+.PHONY: all vmlinux generate build train v2-train verify test test-bpf test-e2e test-chain test-offload test-v2 test-swarm bench-e2e test-all clean
 
 all: build
 
@@ -25,6 +25,7 @@ v2-train: build
 	./$(BIN) v2-train --seed 2026 --epochs 200 --out-weights testdata/v2_weights_0.json --out-samples testdata/v2_samples.json
 	./$(BIN) v2-train --seed 9999 --epochs 200 --out-weights testdata/v2_weights_1.json --out-samples ""
 	./$(BIN) v2-train-flow --seed 4242 --epochs 220 --out-weights testdata/v2_flow_model.json
+	./$(BIN) v2-train-swarm --seed 7777 --epochs 200 --out-weights testdata/v2_swarm_model.json
 
 verify: build
 	@echo "[1/4] Running Clang Static Analyzer on bpf/nn_core.h + bpf/v2_core.h..."
@@ -57,10 +58,13 @@ test-offload: build
 test-v2: build
 	sudo ./scripts/test_v2_netns.sh
 
+test-swarm: build
+	sudo ./scripts/test_swarm.sh
+
 bench-e2e: build
 	sudo ./scripts/bench_netns.sh
 
-test-all: verify test test-bpf test-e2e test-chain test-offload test-v2 bench-e2e
+test-all: verify test test-bpf test-e2e test-chain test-offload test-v2 test-swarm bench-e2e
 
 clean:
 	rm -rf bin bpf/vmlinux.h internal/bpf/xdpnn_bpfel.go internal/bpf/xdpnn_bpfel.o internal/bpf/xdpv2_bpfel.go internal/bpf/xdpv2_bpfel.o

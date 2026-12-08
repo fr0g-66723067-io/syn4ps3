@@ -59,6 +59,8 @@ func main() {
 		err = cmdV2Train(os.Args[2:])
 	case "v2-train-flow":
 		err = cmdV2TrainFlow(os.Args[2:])
+	case "v2-train-swarm":
+		err = cmdV2TrainSwarm(os.Args[2:])
 	case "v2-serve":
 		err = cmdV2Serve(os.Args[2:])
 	case "v2-send":
@@ -75,6 +77,12 @@ func main() {
 		err = cmdV2Adapt(os.Args[2:])
 	case "v2-bench":
 		err = cmdV2Bench(os.Args[2:])
+	case "swarm-node":
+		err = cmdSwarmNode(os.Args[2:])
+	case "swarm-exec":
+		err = cmdSwarmExec(os.Args[2:])
+	case "mcp-serve":
+		err = cmdMCPServe(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)

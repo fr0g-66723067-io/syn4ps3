@@ -1,0 +1,366 @@
+package mcp
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+
+	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/swarm"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
+)
+
+// Server exposes the syn4ps3 XDP neural swarm to any LLM via MCP JSON-RPC 2.0 over stdio.
+type Server struct {
+	coord *swarm.Coordinator
+}
+
+func NewServer(coord *swarm.Coordinator) *Server {
+	return &Server{coord: coord}
+}
+
+type rpcRequest struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id,omitempty"`
+	Result  any             `json:"result,omitempty"`
+	Error   *rpcError       `json:"error,omitempty"`
+}
+
+type toolSpec struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	InputSchema any    `json:"inputSchema"`
+}
+
+type toolCallParams struct {
+	Name      string          `json:"name"`
+	Arguments json.RawMessage `json:"arguments"`
+}
+
+// ServeStdio reads newline-delimited JSON-RPC 2.0 MCP requests from r and writes responses to w.
+func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	enc := json.NewEncoder(w)
+
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var req rpcRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			_ = enc.Encode(rpcResponse{
+				JSONRPC: "2.0",
+				Error:   &rpcError{Code: -32700, Message: fmt.Sprintf("parse error: %v", err)},
+			})
+			continue
+		}
+		// Notifications have no id and require no response
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			continue
+		}
+		resp := s.handleRequest(req)
+		if err := enc.Encode(resp); err != nil {
+			return err
+		}
+	}
+	return sc.Err()
+}
+
+func (s *Server) handleRequest(req rpcRequest) rpcResponse {
+	switch req.Method {
+	case "initialize":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"protocolVersion": "2024-11-05",
+				"capabilities": map[string]any{
+					"tools": map[string]any{},
+				},
+				"serverInfo": map[string]any{
+					"name":    "syn4ps3-xdp-swarm",
+					"version": "2.0.0",
+				},
+			},
+		}
+
+	case "ping":
+		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
+
+	case "tools/list":
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{"tools": s.toolSpecs()},
+		}
+
+	case "tools/call":
+		var p toolCallParams
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32602, Message: fmt.Sprintf("invalid params: %v", err)},
+			}
+		}
+		payload, err := s.callTool(p.Name, p.Arguments)
+		if err != nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Result: map[string]any{
+					"isError": true,
+					"content": []map[string]any{{"type": "text", "text": err.Error()}},
+				},
+			}
+		}
+		raw, _ := json.Marshal(payload)
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result: map[string]any{
+				"content": []map[string]any{{"type": "text", "text": string(raw)}},
+			},
+		}
+
+	default:
+		return rpcResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)},
+		}
+	}
+}
+
+func (s *Server) toolSpecs() []toolSpec {
+	return []toolSpec{
+		{
+			Name:        "swarm_ping",
+			Description: "Wire-speed XDP liveness ping across swarm nodes (answered directly in kernel XDP_TX).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"nodes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+			},
+		},
+		{
+			Name:        "swarm_dispatch_latent",
+			Description: "Dispatch a raw 64-D int8 latent intent vector (or named action) + binary operand across swarm nodes via SipHash-2-4 authenticated XDP OP_SWARM_INTENT.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"nodes":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"action":     map[string]any{"type": "string", "description": "optional action name (noop_heartbeat, fs_stat, fs_write, fs_read, fs_list, sys_metrics, net_policy, kv_state) used if latent_vec omitted"},
+					"latent_vec": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "optional raw 64-element int8 latent embedding"},
+					"key":        map[string]any{"type": "string"},
+					"value":      map[string]any{"type": "string"},
+					"subop":      map[string]any{"type": "integer"},
+					"model_id":   map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			Name:        "swarm_fs_op",
+			Description: "Execute sandboxed filesystem operations (write, read, stat, list) across swarm nodes using pure binary latent vectors over XDP.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"op"},
+				"properties": map[string]any{
+					"nodes":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"op":      map[string]any{"type": "string", "enum": []string{"write", "read", "stat", "list"}},
+					"path":    map[string]any{"type": "string"},
+					"content": map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			Name:        "swarm_sys_metrics",
+			Description: "Harvest real Linux kernel /proc telemetry quantized into 64-D int8 latent vectors from swarm nodes.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"nodes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+			},
+		},
+		{
+			Name:        "swarm_kv",
+			Description: "Put or get binary KV state across swarm nodes via XDP latent intent routing.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"op", "key"},
+				"properties": map[string]any{
+					"nodes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"op":    map[string]any{"type": "string", "enum": []string{"get", "put"}},
+					"key":   map[string]any{"type": "string"},
+					"value": map[string]any{"type": "string"},
+				},
+			},
+		},
+		{
+			Name:        "swarm_latent_relay",
+			Description: "Zero-human-language model-to-model relay: reads source_node's quantized int8[64] state vector and pipes it directly into target_node's XDP 3-layer MLP.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"source_node", "target_node"},
+				"properties": map[string]any{
+					"source_node":   map[string]any{"type": "string"},
+					"target_node":   map[string]any{"type": "string"},
+					"source_action": map[string]any{"type": "string", "default": "sys_metrics"},
+					"path":          map[string]any{"type": "string"},
+					"target_model":  map[string]any{"type": "integer", "default": 1},
+				},
+			},
+		},
+	}
+}
+
+func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
+	switch name {
+	case "swarm_ping":
+		var a struct {
+			Nodes []string `json:"nodes"`
+		}
+		_ = json.Unmarshal(rawArgs, &a)
+		return s.coord.PingAll(a.Nodes)
+
+	case "swarm_dispatch_latent":
+		var a struct {
+			Nodes     []string `json:"nodes"`
+			Action    string   `json:"action"`
+			LatentVec []int    `json:"latent_vec"`
+			Key       string   `json:"key"`
+			Value     string   `json:"value"`
+			Subop     uint8    `json:"subop"`
+			ModelID   uint8    `json:"model_id"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		var latent [wire.V2InDim]int8
+		if len(a.LatentVec) == wire.V2InDim {
+			for i := 0; i < wire.V2InDim; i++ {
+				latent[i] = int8(a.LatentVec[i])
+			}
+		} else if a.Action != "" {
+			act, err := nn.ParseSwarmAction(a.Action)
+			if err != nil {
+				return nil, err
+			}
+			latent = nn.EncodeLatentIntent(act, 0, 0)
+		} else {
+			return nil, fmt.Errorf("provide either 64-element latent_vec or action")
+		}
+		var operand []byte
+		if a.Key != "" || a.Value != "" {
+			var err error
+			operand, err = wire.EncodeBinaryOperand([]byte(a.Key), []byte(a.Value))
+			if err != nil {
+				return nil, err
+			}
+		}
+		return s.coord.DispatchLatent(a.Nodes, a.ModelID, a.Subop, latent, operand)
+
+	case "swarm_fs_op":
+		var a struct {
+			Nodes   []string `json:"nodes"`
+			Op      string   `json:"op"`
+			Path    string   `json:"path"`
+			Content string   `json:"content"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		var act uint8
+		switch a.Op {
+		case "stat":
+			act = nn.SwarmActFSStat
+		case "write":
+			act = nn.SwarmActFSWrite
+		case "read":
+			act = nn.SwarmActFSRead
+		case "list":
+			act = nn.SwarmActFSList
+		default:
+			return nil, fmt.Errorf("unsupported fs op %q", a.Op)
+		}
+		operand, err := wire.EncodeBinaryOperand([]byte(a.Path), []byte(a.Content))
+		if err != nil {
+			return nil, err
+		}
+		return s.coord.DispatchLatent(a.Nodes, 0, 0, nn.EncodeLatentIntent(act, 0, 0), operand)
+
+	case "swarm_sys_metrics":
+		var a struct {
+			Nodes []string `json:"nodes"`
+		}
+		_ = json.Unmarshal(rawArgs, &a)
+		return s.coord.DispatchLatent(a.Nodes, 0, 0, nn.EncodeLatentIntent(nn.SwarmActSysMetrics, 0, 0), nil)
+
+	case "swarm_kv":
+		var a struct {
+			Nodes []string `json:"nodes"`
+			Op    string   `json:"op"`
+			Key   string   `json:"key"`
+			Value string   `json:"value"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		var subop uint8
+		if a.Op == "put" {
+			subop = 1
+		}
+		operand, err := wire.EncodeBinaryOperand([]byte(a.Key), []byte(a.Value))
+		if err != nil {
+			return nil, err
+		}
+		return s.coord.DispatchLatent(a.Nodes, 0, subop, nn.EncodeLatentIntent(nn.SwarmActKVState, 0, 0), operand)
+
+	case "swarm_latent_relay":
+		var a struct {
+			SourceNode   string `json:"source_node"`
+			TargetNode   string `json:"target_node"`
+			SourceAction string `json:"source_action"`
+			Path         string `json:"path"`
+			TargetModel  uint8  `json:"target_model"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		if a.SourceAction == "" {
+			a.SourceAction = "sys_metrics"
+		}
+		act, err := nn.ParseSwarmAction(a.SourceAction)
+		if err != nil {
+			return nil, err
+		}
+		var operand []byte
+		if a.Path != "" {
+			operand, err = wire.EncodeBinaryOperand([]byte(a.Path), nil)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return s.coord.LatentRelay(a.SourceNode, a.TargetNode, 0, a.TargetModel, act, operand)
+
+	default:
+		return nil, fmt.Errorf("unknown tool %q", name)
+	}
+}

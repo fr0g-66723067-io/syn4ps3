@@ -91,7 +91,12 @@ type xdpv2V2Scratch struct {
 	FlowEwmaIatUs   uint32
 	FlowEwmaLen     uint32
 	FlowPortChanges uint32
-	FlowPad         uint32
+	TaskSeq         uint32
+	ReplyPort       uint16
+	OperandLen      uint16
+	Subop           uint8
+	SwarmFlags      uint8
+	SwarmPad        uint16
 }
 
 // Names of all BPF objects in the ELF.
@@ -106,6 +111,7 @@ const (
 	xdpv2MapV2Progs      = "v2_progs"
 	xdpv2MapV2ScratchMap = "v2_scratch_map"
 	xdpv2MapV2StatsMap   = "v2_stats_map"
+	xdpv2MapV2SwarmRb    = "v2_swarm_rb"
 	xdpv2ProgXdpV2Entry  = "xdp_v2_entry"
 	xdpv2ProgXdpV2Layer1 = "xdp_v2_layer1"
 	xdpv2ProgXdpV2Layer2 = "xdp_v2_layer2"
@@ -172,6 +178,7 @@ type xdpv2MapSpecs struct {
 	V2Progs      *ebpf.MapSpec `ebpf:"v2_progs"`
 	V2ScratchMap *ebpf.MapSpec `ebpf:"v2_scratch_map"`
 	V2StatsMap   *ebpf.MapSpec `ebpf:"v2_stats_map"`
+	V2SwarmRb    *ebpf.MapSpec `ebpf:"v2_swarm_rb"`
 }
 
 // xdpv2VariableSpecs contains global variables before they are loaded into the kernel.
@@ -208,6 +215,7 @@ type xdpv2Maps struct {
 	V2Progs      *ebpf.Map `ebpf:"v2_progs"`
 	V2ScratchMap *ebpf.Map `ebpf:"v2_scratch_map"`
 	V2StatsMap   *ebpf.Map `ebpf:"v2_stats_map"`
+	V2SwarmRb    *ebpf.Map `ebpf:"v2_swarm_rb"`
 }
 
 func (m *xdpv2Maps) Close() error {
@@ -220,6 +228,7 @@ func (m *xdpv2Maps) Close() error {
 		m.V2Progs,
 		m.V2ScratchMap,
 		m.V2StatsMap,
+		m.V2SwarmRb,
 	)
 }
 

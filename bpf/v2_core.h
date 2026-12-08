@@ -36,8 +36,12 @@
 #define V2_OP_WEIGHT_DELTA   0x07
 #define V2_OP_POLICY_SET     0x08
 #define V2_OP_FLOW_RESET     0x09
+#define V2_OP_SWARM_INTENT   0x0A /* SipHash-authenticated int8[64] latent intent + binary operand */
 #define V2_OP_INLINE_AUTO    0x7F /* internal sentinel for autonomous live-flow XDP classification */
 #define V2_OP_RESP_BIT       0x80
+
+#define V2_SWARM_OPERAND_OFF 80
+#define V2_SWARM_OPERAND_MAX 176
 
 /* Model behavior flags */
 #define V2_MFLAG_GELU_LUT    0x01
@@ -48,15 +52,17 @@
 #define V2_VERDICT_DROP      1
 
 /* Ringbuf event action codes */
-#define V2_ACT_INFER         1
-#define V2_ACT_POLICY_DROP   2
-#define V2_ACT_WEIGHT_UPDATE 3
-#define V2_ACT_AUTH_FAIL     4
-#define V2_ACT_FLOW_INFER    5
-#define V2_ACT_INLINE_ALLOW  6
-#define V2_ACT_INLINE_DROP   7
-#define V2_ACT_POLICY_SET    8
-#define V2_ACT_FLOW_RESET    9
+#define V2_ACT_INFER          1
+#define V2_ACT_POLICY_DROP    2
+#define V2_ACT_WEIGHT_UPDATE  3
+#define V2_ACT_AUTH_FAIL      4
+#define V2_ACT_FLOW_INFER     5
+#define V2_ACT_INLINE_ALLOW   6
+#define V2_ACT_INLINE_DROP    7
+#define V2_ACT_POLICY_SET     8
+#define V2_ACT_FLOW_RESET     9
+#define V2_ACT_SWARM_DISPATCH 10
+#define V2_ACT_SWARM_REJECT   11
 
 struct v2_msg {
     __be32 magic;

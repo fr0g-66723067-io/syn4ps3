@@ -40,8 +40,11 @@ const (
 	v2StatInlineDrop   uint32 = 11
 	v2StatPolicySet    uint32 = 12
 	v2StatFlowReset    uint32 = 13
+	v2StatSwarmDisp    uint32 = 14
+	v2StatSwarmRej     uint32 = 15
 
-	v2EventSize = 32
+	v2EventSize      = 32
+	v2SwarmEventSize = 216
 )
 
 // V2ModelCtrl configures per-model policy enforcement, autonomous inline defense,
@@ -82,10 +85,32 @@ type V2Stats struct {
 	RingEmit     uint64 `json:"ring_emit"`
 	RingDrop     uint64 `json:"ring_drop"`
 	Err          uint64 `json:"err"`
-	InlineAllow  uint64 `json:"inline_allow"`
-	InlineDrop   uint64 `json:"inline_drop"`
-	PolicySet    uint64 `json:"policy_set"`
-	FlowReset    uint64 `json:"flow_reset"`
+	InlineAllow   uint64 `json:"inline_allow"`
+	InlineDrop    uint64 `json:"inline_drop"`
+	PolicySet     uint64 `json:"policy_set"`
+	FlowReset     uint64 `json:"flow_reset"`
+	SwarmDispatch uint64 `json:"swarm_dispatch"`
+	SwarmReject   uint64 `json:"swarm_reject"`
+}
+
+// SwarmEvent is a decoded 216-byte binary dispatch record streamed from XDP v2_swarm_rb
+// directly to the local sandboxed node actuator.
+type SwarmEvent struct {
+	TimestampNS uint64
+	SrcIP       net.IP
+	Seq         uint32
+	TaskSeq     uint32
+	SrcPort     uint16
+	ReplyPort   uint16
+	ModelID     uint8
+	ActiveSlot  uint8
+	PredClass   uint8
+	Confidence  uint8
+	OperandLen  uint16
+	Subop       uint8
+	Flags       uint8
+	Logits      [8]int8
+	Operand     []byte
 }
 
 // V2Event is a decoded 32-byte ringbuf telemetry record emitted by bpf/xdp_v2.c.
@@ -372,6 +397,12 @@ func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
 	if s.FlowReset, err = sum(v2StatFlowReset); err != nil {
 		return s, err
 	}
+	if s.SwarmDispatch, err = sum(v2StatSwarmDisp); err != nil {
+		return s, err
+	}
+	if s.SwarmReject, err = sum(v2StatSwarmRej); err != nil {
+		return s, err
+	}
 	return s, nil
 }
 
@@ -437,6 +468,10 @@ func v2ActionName(a uint8) string {
 		return "policy_set"
 	case 9:
 		return "flow_reset"
+	case 10:
+		return "swarm_dispatch"
+	case 11:
+		return "swarm_reject"
 	default:
 		return fmt.Sprintf("unknown(%d)", a)
 	}
@@ -508,6 +543,72 @@ func WatchV2Events(ctx context.Context, pinDir string, handler func(V2Event) boo
 	}
 }
 
+func DecodeSwarmEvent(raw []byte) (SwarmEvent, error) {
+	if len(raw) < v2SwarmEventSize {
+		return SwarmEvent{}, fmt.Errorf("v2 swarm event too short: %d < %d", len(raw), v2SwarmEventSize)
+	}
+	opLen := binary.LittleEndian.Uint16(raw[28:30])
+	if int(opLen) > wire.SwarmOperandMax {
+		opLen = wire.SwarmOperandMax
+	}
+	var logits [8]int8
+	for o := 0; o < 8; o++ {
+		logits[o] = int8(raw[32+o])
+	}
+	return SwarmEvent{
+		TimestampNS: binary.LittleEndian.Uint64(raw[0:8]),
+		SrcIP:       net.IPv4(raw[8], raw[9], raw[10], raw[11]),
+		Seq:         binary.LittleEndian.Uint32(raw[12:16]),
+		TaskSeq:     binary.LittleEndian.Uint32(raw[16:20]),
+		SrcPort:     binary.BigEndian.Uint16(raw[20:22]),
+		ReplyPort:   binary.LittleEndian.Uint16(raw[22:24]),
+		ModelID:     raw[24],
+		ActiveSlot:  raw[25],
+		PredClass:   raw[26],
+		Confidence:  raw[27],
+		OperandLen:  opLen,
+		Subop:       raw[30],
+		Flags:       raw[31],
+		Logits:      logits,
+		Operand:     append([]byte(nil), raw[40:40+opLen]...),
+	}, nil
+}
+
+// WatchSwarmEvents consumes binary swarm dispatch records from the live v2_swarm_rb ring buffer.
+func (r *V2Runner) WatchSwarmEvents(ctx context.Context, handler func(SwarmEvent) bool) error {
+	return watchSwarmMap(ctx, r.objs.V2SwarmRb, handler)
+}
+
+func watchSwarmMap(ctx context.Context, rbMap *ebpf.Map, handler func(SwarmEvent) bool) error {
+	rd, err := ringbuf.NewReader(rbMap)
+	if err != nil {
+		return err
+	}
+	defer rd.Close()
+
+	go func() {
+		<-ctx.Done()
+		_ = rd.Close()
+	}()
+
+	for {
+		rec, err := rd.Read()
+		if err != nil {
+			if errors.Is(err, ringbuf.ErrClosed) || ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		ev, err := DecodeSwarmEvent(rec.RawSample)
+		if err != nil {
+			continue
+		}
+		if !handler(ev) {
+			return nil
+		}
+	}
+}
+
 func pinV2Maps(m xdpv2Maps, pinDir string) error {
 	if err := os.MkdirAll(pinDir, 0o755); err != nil {
 		return err
@@ -519,6 +620,7 @@ func pinV2Maps(m xdpv2Maps, pinDir string) error {
 		xdpv2MapV2FlowMap:  m.V2FlowMap,
 		xdpv2MapV2StatsMap: m.V2StatsMap,
 		xdpv2MapV2EventsRb: m.V2EventsRb,
+		xdpv2MapV2SwarmRb:  m.V2SwarmRb,
 	}
 	for name, bm := range entries {
 		p := filepath.Join(pinDir, name)
@@ -539,6 +641,7 @@ func unpinV2Maps(pinDir string) {
 		xdpv2MapV2FlowMap,
 		xdpv2MapV2StatsMap,
 		xdpv2MapV2EventsRb,
+		xdpv2MapV2SwarmRb,
 	} {
 		_ = os.Remove(filepath.Join(pinDir, name))
 	}

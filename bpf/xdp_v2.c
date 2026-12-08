@@ -24,7 +24,9 @@ enum v2_stat_idx {
     V2_STAT_INLINE_DROP   = 11,
     V2_STAT_POLICY_SET    = 12,
     V2_STAT_FLOW_RESET    = 13,
-    V2_STAT_MAX           = 14,
+    V2_STAT_SWARM_DISP    = 14,
+    V2_STAT_SWARM_REJ     = 15,
+    V2_STAT_MAX           = 16,
 };
 
 /* Per-model control state with 128-bit SipHash-2-4 key and inline defense policy. */
@@ -84,8 +86,34 @@ struct v2_scratch {
     __u32 flow_ewma_iat_us;
     __u32 flow_ewma_len;
     __u32 flow_port_changes;
-    __u32 flow_pad;
+    __u32 task_seq;
+    __u16 reply_port;
+    __u16 operand_len;
+    __u8  subop;
+    __u8  swarm_flags;
+    __u16 swarm_pad;
 };
+
+/* Binary machine-speed swarm dispatch event streamed from XDP to the local node actuator (216 B). */
+struct v2_swarm_event {
+    __u64 ts_ns;
+    __u32 src_ip;
+    __u32 seq;
+    __u32 task_seq;
+    __u16 src_port;
+    __u16 reply_port;
+    __u8  model_id;
+    __u8  active_slot;
+    __u8  pred_class;
+    __u8  confidence;
+    __u16 operand_len;
+    __u8  subop;
+    __u8  flags;
+    __s8  logits[V2_OUT_DIM];
+    __u8  operand[V2_SWARM_OPERAND_MAX];
+};
+
+_Static_assert(sizeof(struct v2_swarm_event) == 216, "v2_swarm_event must be 216 bytes");
 
 struct v2_event {
     __u64 ts_ns;
@@ -157,6 +185,12 @@ struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 256 * 1024);
 } v2_events_rb SEC(".maps");
+
+/* Dedicated 512 KiB lock-free ring buffer delivering binary swarm actions + operands to node actuator. */
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 512 * 1024);
+} v2_swarm_rb SEC(".maps");
 
 static __always_inline void v2_inc_stat(__u32 idx) {
     __u64 *cnt = bpf_map_lookup_elem(&v2_stats_map, &idx);
@@ -502,6 +536,33 @@ static long v2_copy_model_cb(__u64 idx, void *ctx) {
     return 0;
 }
 
+/* bpf_loop callback copying 176-byte binary operand (22 x 8-byte words) from packet into ringbuf. */
+struct operand_copy_ctx {
+    const __u8 *src;
+    const void *data_end;
+    __u8       *dst;
+};
+
+static long v2_copy_operand_cb(__u64 idx, void *ctx) {
+    struct operand_copy_ctx *c = ctx;
+    if (idx >= (V2_SWARM_OPERAND_MAX / 8))
+        return 1;
+    __u64 off = idx * 8ULL;
+    const __u8 *s = c->src + off;
+    if ((const void *)(s + 8) > c->data_end)
+        return 1;
+    __u8 *d = c->dst + off;
+    d[0] = s[0];
+    d[1] = s[1];
+    d[2] = s[2];
+    d[3] = s[3];
+    d[4] = s[4];
+    d[5] = s[5];
+    d[6] = s[6];
+    d[7] = s[7];
+    return 0;
+}
+
 /* ==================== STAGE 0: Entry, Live Inline Defense & Multi-Opcode Dispatcher ==================== */
 SEC("xdp")
 int xdp_v2_entry(struct xdp_md *ctx) {
@@ -753,6 +814,55 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         return XDP_TX;
     }
 
+    /* SipHash-2-4 authenticated latent swarm intent: authenticate in entry, classify via 3-layer MLP */
+    if (op == V2_OP_SWARM_INTENT) {
+        __u32 task_seq = 0;
+        if (!v2_verify_control_mac(ctrl, msg, &task_seq)) {
+            v2_inc_stat(V2_STAT_AUTH_FAIL);
+            v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
+                          (__u8)model_id, (__u8)ctrl->active_slot, 0, 0, zero_out);
+            return XDP_DROP;
+        }
+        ctrl->update_seq = task_seq;
+
+        __u32 zero = 0;
+        struct v2_scratch *sc = bpf_map_lookup_elem(&v2_scratch_map, &zero);
+        if (!sc) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_PASS;
+        }
+
+        __u16 op_len = ((__u16)msg->body[12] << 8) | (__u16)msg->body[13];
+        if (op_len > V2_SWARM_OPERAND_MAX)
+            op_len = V2_SWARM_OPERAND_MAX;
+        __u16 rport = ((__u16)msg->body[14] << 8) | (__u16)msg->body[15];
+
+        sc->seq             = seq;
+        sc->task_seq        = task_seq;
+        sc->src_ip          = ip->saddr;
+        sc->src_port        = udp->source;
+        sc->reply_port      = rport;
+        sc->operand_len     = op_len;
+        sc->subop           = msg->batch_len; /* carries compact subop/hint byte */
+        sc->swarm_flags     = 0;
+        sc->ingress_ifindex = BPF_CORE_READ(ctx, ingress_ifindex);
+        sc->opcode          = V2_OP_SWARM_INTENT;
+        sc->model_id        = (__u8)model_id;
+        sc->active_slot     = (__u8)(ctrl->active_slot & 1U);
+        sc->batch_len       = 1;
+        sc->batch_idx       = 0;
+
+        /* Copy 64-byte quantized latent vector from body[16..79] into scratchpad */
+        for (int i = 0; i < V2_IN_DIM; i++) {
+            sc->inputs[0][i] = (__s8)msg->body[16 + i];
+        }
+
+        v2_inc_stat(V2_STAT_TAIL_CALLS);
+        bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
+        v2_inc_stat(V2_STAT_ERR);
+        return XDP_PASS;
+    }
+
     /* Inference opcodes: stage input(s) into per-CPU scratchpad and tail-call Layer 1 */
     if (op != V2_OP_INFER && op != V2_OP_BATCH_INFER &&
         op != V2_OP_POLICY_ENFORCE && op != V2_OP_FLOW_INFER) {
@@ -986,6 +1096,80 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
         v2_inc_stat(V2_STAT_ERR);
         return XDP_PASS;
+    }
+
+    /* SipHash-authenticated latent swarm intent: confidence-gate, emit to v2_swarm_rb, XDP_TX ACK */
+    if (sc->opcode == V2_OP_SWARM_INTENT) {
+        struct ethhdr *eth;
+        struct iphdr *ip;
+        struct udphdr *udp;
+        struct v2_msg *msg;
+        if (v2_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_PASS;
+        }
+
+        __u8 dispatched = 0;
+        if (conf >= ctrl->conf_threshold) {
+            struct v2_swarm_event *sev = bpf_ringbuf_reserve(&v2_swarm_rb, sizeof(*sev), 0);
+            if (sev) {
+                sev->ts_ns       = bpf_ktime_get_ns();
+                sev->src_ip      = sc->src_ip;
+                sev->seq         = sc->seq;
+                sev->task_seq    = sc->task_seq;
+                sev->src_port    = sc->src_port;
+                sev->reply_port  = sc->reply_port;
+                sev->model_id    = sc->model_id;
+                sev->active_slot = sc->active_slot;
+                sev->pred_class  = pred;
+                sev->confidence  = conf;
+                sev->operand_len = sc->operand_len;
+                sev->subop       = sc->subop;
+                sev->flags       = sc->swarm_flags;
+#pragma unroll
+                for (int o = 0; o < V2_OUT_DIM; o++) {
+                    sev->logits[o] = out[o];
+                }
+                struct operand_copy_ctx octx = {
+                    .src      = &msg->body[V2_SWARM_OPERAND_OFF],
+                    .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+                    .dst      = sev->operand,
+                };
+                bpf_loop(V2_SWARM_OPERAND_MAX / 8, v2_copy_operand_cb, &octx, 0);
+                bpf_ringbuf_submit(sev, 0);
+                dispatched = 1;
+                v2_inc_stat(V2_STAT_SWARM_DISP);
+                v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_SWARM_DISPATCH,
+                              sc->opcode, sc->model_id, sc->active_slot, pred, conf, out);
+            } else {
+                v2_inc_stat(V2_STAT_RING_DROP);
+            }
+        } else {
+            v2_inc_stat(V2_STAT_SWARM_REJ);
+            v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_SWARM_REJECT,
+                          sc->opcode, sc->model_id, sc->active_slot, pred, conf, out);
+        }
+
+        msg->ack       = msg->seq;
+        msg->opcode    = V2_OP_SWARM_INTENT | V2_OP_RESP_BIT;
+        msg->model_id  = sc->model_id;
+        msg->batch_len = 1;
+#pragma unroll
+        for (int o = 0; o < V2_OUT_DIM; o++) {
+            msg->body[o] = (__u8)out[o];
+        }
+        msg->body[8]  = pred;
+        msg->body[9]  = conf;
+        msg->body[10] = sc->active_slot;
+        msg->body[11] = sc->model_id;
+        msg->body[12] = dispatched;
+        msg->body[13] = (dispatched == 0 && conf < ctrl->conf_threshold) ? 1 : 0;
+        msg->body[14] = 0;
+        msg->body[15] = 0;
+
+        v2_swap_and_csum(ctx, eth, ip, udp, msg);
+        v2_inc_stat(V2_STAT_TX_OK);
+        return XDP_TX;
     }
 
     if (sc->opcode == V2_OP_POLICY_ENFORCE && (ctrl->policy_mask & (1U << pred))) {
