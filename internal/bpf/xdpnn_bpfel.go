@@ -13,6 +13,12 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type xdpnnActiveCfg struct {
+	_         structs.HostLayout
+	Slot      uint32
+	Telemetry uint32
+}
+
 type xdpnnChainCfg struct {
 	_           structs.HostLayout
 	OutIfindex  uint32
@@ -56,8 +62,11 @@ const (
 	xdpnnMapActiveMap         = "active_map"
 	xdpnnMapChainMap          = "chain_map"
 	xdpnnMapDedupMap          = "dedup_map"
+	xdpnnMapEventsRb          = "events_rb"
 	xdpnnMapModelMap          = "model_map"
+	xdpnnMapOffloadModelMap   = "offload_model_map"
 	xdpnnMapStatsMap          = "stats_map"
+	xdpnnProgXdpNnOffloadProg = "xdp_nn_offload_prog"
 	xdpnnProgXdpNnProg        = "xdp_nn_prog"
 	xdpnnProgXdpPassProg      = "xdp_pass_prog"
 	xdpnnProgXdpStage1InProg  = "xdp_stage1_in_prog"
@@ -107,6 +116,7 @@ type xdpnnSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpnnProgramSpecs struct {
+	XdpNnOffloadProg *ebpf.ProgramSpec `ebpf:"xdp_nn_offload_prog"`
 	XdpNnProg        *ebpf.ProgramSpec `ebpf:"xdp_nn_prog"`
 	XdpPassProg      *ebpf.ProgramSpec `ebpf:"xdp_pass_prog"`
 	XdpStage1InProg  *ebpf.ProgramSpec `ebpf:"xdp_stage1_in_prog"`
@@ -118,11 +128,13 @@ type xdpnnProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpnnMapSpecs struct {
-	ActiveMap *ebpf.MapSpec `ebpf:"active_map"`
-	ChainMap  *ebpf.MapSpec `ebpf:"chain_map"`
-	DedupMap  *ebpf.MapSpec `ebpf:"dedup_map"`
-	ModelMap  *ebpf.MapSpec `ebpf:"model_map"`
-	StatsMap  *ebpf.MapSpec `ebpf:"stats_map"`
+	ActiveMap       *ebpf.MapSpec `ebpf:"active_map"`
+	ChainMap        *ebpf.MapSpec `ebpf:"chain_map"`
+	DedupMap        *ebpf.MapSpec `ebpf:"dedup_map"`
+	EventsRb        *ebpf.MapSpec `ebpf:"events_rb"`
+	ModelMap        *ebpf.MapSpec `ebpf:"model_map"`
+	OffloadModelMap *ebpf.MapSpec `ebpf:"offload_model_map"`
+	StatsMap        *ebpf.MapSpec `ebpf:"stats_map"`
 }
 
 // xdpnnVariableSpecs contains global variables before they are loaded into the kernel.
@@ -151,11 +163,13 @@ func (o *xdpnnObjects) Close() error {
 //
 // It can be passed to loadXdpnnObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpnnMaps struct {
-	ActiveMap *ebpf.Map `ebpf:"active_map"`
-	ChainMap  *ebpf.Map `ebpf:"chain_map"`
-	DedupMap  *ebpf.Map `ebpf:"dedup_map"`
-	ModelMap  *ebpf.Map `ebpf:"model_map"`
-	StatsMap  *ebpf.Map `ebpf:"stats_map"`
+	ActiveMap       *ebpf.Map `ebpf:"active_map"`
+	ChainMap        *ebpf.Map `ebpf:"chain_map"`
+	DedupMap        *ebpf.Map `ebpf:"dedup_map"`
+	EventsRb        *ebpf.Map `ebpf:"events_rb"`
+	ModelMap        *ebpf.Map `ebpf:"model_map"`
+	OffloadModelMap *ebpf.Map `ebpf:"offload_model_map"`
+	StatsMap        *ebpf.Map `ebpf:"stats_map"`
 }
 
 func (m *xdpnnMaps) Close() error {
@@ -163,7 +177,9 @@ func (m *xdpnnMaps) Close() error {
 		m.ActiveMap,
 		m.ChainMap,
 		m.DedupMap,
+		m.EventsRb,
 		m.ModelMap,
+		m.OffloadModelMap,
 		m.StatsMap,
 	)
 }
@@ -178,6 +194,7 @@ type xdpnnVariables struct {
 //
 // It can be passed to loadXdpnnObjects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpnnPrograms struct {
+	XdpNnOffloadProg *ebpf.Program `ebpf:"xdp_nn_offload_prog"`
 	XdpNnProg        *ebpf.Program `ebpf:"xdp_nn_prog"`
 	XdpPassProg      *ebpf.Program `ebpf:"xdp_pass_prog"`
 	XdpStage1InProg  *ebpf.Program `ebpf:"xdp_stage1_in_prog"`
@@ -187,6 +204,7 @@ type xdpnnPrograms struct {
 
 func (p *xdpnnPrograms) Close() error {
 	return _XdpnnClose(
+		p.XdpNnOffloadProg,
 		p.XdpNnProg,
 		p.XdpPassProg,
 		p.XdpStage1InProg,

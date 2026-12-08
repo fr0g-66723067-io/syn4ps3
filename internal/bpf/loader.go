@@ -22,18 +22,23 @@ const (
 	statPassOther uint32 = 4
 	statErrMap    uint32 = 5
 	statChainFwd  uint32 = 6
+	statRingEmit  uint32 = 7
+	statRingDrop  uint32 = 8
 )
 
-// Stats holds aggregated per-CPU counters from stats_map plus the active model slot.
+// Stats holds aggregated per-CPU counters from stats_map plus active slot and telemetry flag.
 type Stats struct {
-	RxValid    uint64 `json:"rx_valid"`
-	TxOK       uint64 `json:"tx_ok"`
-	DropDup    uint64 `json:"drop_dup"`
-	ReplayDup  uint64 `json:"replay_dup"`
-	PassOther  uint64 `json:"pass_other"`
-	ErrMap     uint64 `json:"err_map"`
-	ChainFwd   uint64 `json:"chain_fwd"`
-	ActiveSlot uint32 `json:"active_slot"`
+	RxValid          uint64 `json:"rx_valid"`
+	TxOK             uint64 `json:"tx_ok"`
+	DropDup          uint64 `json:"drop_dup"`
+	ReplayDup        uint64 `json:"replay_dup"`
+	PassOther        uint64 `json:"pass_other"`
+	ErrMap           uint64 `json:"err_map"`
+	ChainFwd         uint64 `json:"chain_fwd"`
+	RingEmit         uint64 `json:"ring_emit"`
+	RingDrop         uint64 `json:"ring_drop"`
+	ActiveSlot       uint32 `json:"active_slot"`
+	TelemetryEnabled bool   `json:"telemetry_enabled"`
 }
 
 // PeerState mirrors struct peer_state in dedup_map.
@@ -66,10 +71,12 @@ func parseAttachMode(mode string) (link.XDPAttachFlags, error) {
 		return link.XDPGenericMode, nil
 	case "driver":
 		return link.XDPDriverMode, nil
+	case "offload":
+		return link.XDPOffloadMode, nil
 	case "auto":
 		return 0, nil
 	default:
-		return 0, fmt.Errorf("unsupported XDP attach mode %q (want generic, driver, or auto)", mode)
+		return 0, fmt.Errorf("unsupported XDP attach mode %q (want generic, driver, offload, or auto)", mode)
 	}
 }
 
@@ -93,21 +100,21 @@ func ipv4ToNativeBE(ip net.IP) (uint32, error) {
 }
 
 // LoadAndAttach loads the standalone XDP MLP program, initializes double-buffered
-// model_map[0], optionally pins maps, and attaches XDP to ifaceName.
-func LoadAndAttach(ifaceName, mode, pinDir string, model nn.Model) (*Runner, error) {
-	return loadSingleProgram(ifaceName, mode, pinDir, model, func(o *xdpnnObjects) *ebpf.Program {
+// model_map[0], configures ringbuf telemetry, optionally pins maps, and attaches XDP.
+func LoadAndAttach(ifaceName, mode, pinDir string, model nn.Model, telemetry bool) (*Runner, error) {
+	return loadSingleProgram(ifaceName, mode, pinDir, model, telemetry, func(o *xdpnnObjects) *ebpf.Program {
 		return o.XdpNnProg
 	})
 }
 
 // LoadAndAttachStage2 loads Node B's Layer-2 XDP program onto ifaceName.
-func LoadAndAttachStage2(ifaceName, mode, pinDir string, model nn.Model) (*Runner, error) {
-	return loadSingleProgram(ifaceName, mode, pinDir, model, func(o *xdpnnObjects) *ebpf.Program {
+func LoadAndAttachStage2(ifaceName, mode, pinDir string, model nn.Model, telemetry bool) (*Runner, error) {
+	return loadSingleProgram(ifaceName, mode, pinDir, model, telemetry, func(o *xdpnnObjects) *ebpf.Program {
 		return o.XdpStage2Prog
 	})
 }
 
-func loadSingleProgram(ifaceName, mode, pinDir string, model nn.Model, pick func(*xdpnnObjects) *ebpf.Program) (*Runner, error) {
+func loadSingleProgram(ifaceName, mode, pinDir string, model nn.Model, telemetry bool, pick func(*xdpnnObjects) *ebpf.Program) (*Runner, error) {
 	if err := model.Validate(); err != nil {
 		return nil, err
 	}
@@ -128,7 +135,7 @@ func loadSingleProgram(ifaceName, mode, pinDir string, model nn.Model, pick func
 		return nil, fmt.Errorf("load eBPF objects: %w", err)
 	}
 
-	if err := initModelMaps(objs.ModelMap, objs.ActiveMap, model); err != nil {
+	if err := initModelMaps(objs.ModelMap, objs.ActiveMap, model, telemetry); err != nil {
 		objs.Close()
 		return nil, err
 	}
@@ -162,7 +169,7 @@ func loadSingleProgram(ifaceName, mode, pinDir string, model nn.Model, pick func
 
 // LoadAndAttachStage1 loads Node A's chained Layer-1 forwarder (inIface -> outIface)
 // and return redirector (outIface -> inIface) sharing the same double-buffered model maps.
-func LoadAndAttachStage1(cfg ChainConfig, mode, pinDir string, model nn.Model) (*Runner, error) {
+func LoadAndAttachStage1(cfg ChainConfig, mode, pinDir string, model nn.Model, telemetry bool) (*Runner, error) {
 	if err := model.Validate(); err != nil {
 		return nil, err
 	}
@@ -208,7 +215,7 @@ func LoadAndAttachStage1(cfg ChainConfig, mode, pinDir string, model nn.Model) (
 		return nil, fmt.Errorf("load eBPF objects: %w", err)
 	}
 
-	if err := initModelMaps(objs.ModelMap, objs.ActiveMap, model); err != nil {
+	if err := initModelMaps(objs.ModelMap, objs.ActiveMap, model, telemetry); err != nil {
 		objs.Close()
 		return nil, err
 	}
@@ -309,7 +316,7 @@ func AttachPassStub(ifaceName, mode string) (*Runner, error) {
 }
 
 // UpdateModel atomically hot-swaps the full model by writing the inactive slot
-// of model_map and flipping active_map[0]. Returns the newly active slot (0 or 1).
+// of model_map and flipping active_map[0].Slot while preserving telemetry state.
 func (r *Runner) UpdateModel(model nn.Model) (uint32, error) {
 	if err := model.Validate(); err != nil {
 		return 0, err
@@ -317,7 +324,7 @@ func (r *Runner) UpdateModel(model nn.Model) (uint32, error) {
 	return atomicSwapModel(r.objs.ModelMap, r.objs.ActiveMap, model)
 }
 
-// Stats returns aggregated per-CPU kernel counters and active slot.
+// Stats returns aggregated per-CPU kernel counters, active slot, and telemetry state.
 func (r *Runner) Stats() (Stats, error) {
 	return readStats(r.objs.StatsMap, r.objs.ActiveMap)
 }
@@ -410,13 +417,18 @@ func ReadStatsPinned(pinDir string) (Stats, map[string]PeerState, error) {
 	return st, peers, nil
 }
 
-func initModelMaps(modelMap, activeMap *ebpf.Map, model nn.Model) error {
+func initModelMaps(modelMap, activeMap *ebpf.Map, model nn.Model, telemetry bool) error {
 	slot0 := uint32(0)
 	bm := modelToBPF(model)
 	if err := modelMap.Update(&slot0, &bm, ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("init model_map[0]: %w", err)
 	}
-	if err := activeMap.Update(&slot0, &slot0, ebpf.UpdateAny); err != nil {
+	var telem uint32
+	if telemetry {
+		telem = 1
+	}
+	ac := xdpnnActiveCfg{Slot: 0, Telemetry: telem}
+	if err := activeMap.Update(&slot0, &ac, ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("init active_map[0]: %w", err)
 	}
 	return nil
@@ -424,16 +436,17 @@ func initModelMaps(modelMap, activeMap *ebpf.Map, model nn.Model) error {
 
 func atomicSwapModel(modelMap, activeMap *ebpf.Map, model nn.Model) (uint32, error) {
 	zero := uint32(0)
-	var curSlot uint32
-	if err := activeMap.Lookup(&zero, &curSlot); err != nil {
+	var cur xdpnnActiveCfg
+	if err := activeMap.Lookup(&zero, &cur); err != nil {
 		return 0, fmt.Errorf("lookup active_map[0]: %w", err)
 	}
-	nextSlot := (curSlot & 1) ^ 1
+	nextSlot := (cur.Slot & 1) ^ 1
 	bm := modelToBPF(model)
 	if err := modelMap.Update(&nextSlot, &bm, ebpf.UpdateAny); err != nil {
 		return 0, fmt.Errorf("write inactive model_map[%d]: %w", nextSlot, err)
 	}
-	if err := activeMap.Update(&zero, &nextSlot, ebpf.UpdateAny); err != nil {
+	nextCfg := xdpnnActiveCfg{Slot: nextSlot, Telemetry: cur.Telemetry}
+	if err := activeMap.Update(&zero, &nextCfg, ebpf.UpdateAny); err != nil {
 		return 0, fmt.Errorf("flip active_map[0] -> %d: %w", nextSlot, err)
 	}
 	return nextSlot, nil
@@ -475,8 +488,18 @@ func readStats(statsMap, activeMap *ebpf.Map) (Stats, error) {
 	if s.ChainFwd, err = sumKey(statChainFwd); err != nil {
 		return s, err
 	}
+	if s.RingEmit, err = sumKey(statRingEmit); err != nil {
+		return s, err
+	}
+	if s.RingDrop, err = sumKey(statRingDrop); err != nil {
+		return s, err
+	}
 	zero := uint32(0)
-	_ = activeMap.Lookup(&zero, &s.ActiveSlot)
+	var ac xdpnnActiveCfg
+	if err := activeMap.Lookup(&zero, &ac); err == nil {
+		s.ActiveSlot = ac.Slot
+		s.TelemetryEnabled = ac.Telemetry != 0
+	}
 	return s, nil
 }
 
@@ -487,6 +510,7 @@ func pinnedMapEntries(m xdpnnMaps) map[string]*ebpf.Map {
 		xdpnnMapChainMap:  m.ChainMap,
 		xdpnnMapDedupMap:  m.DedupMap,
 		xdpnnMapStatsMap:  m.StatsMap,
+		xdpnnMapEventsRb:  m.EventsRb,
 	}
 }
 
@@ -512,6 +536,8 @@ func unpinMaps(pinDir string) {
 		xdpnnMapChainMap,
 		xdpnnMapDedupMap,
 		xdpnnMapStatsMap,
+		xdpnnMapEventsRb,
+		xdpnnMapOffloadModelMap,
 	}
 	for _, name := range names {
 		_ = os.Remove(filepath.Join(pinDir, name))

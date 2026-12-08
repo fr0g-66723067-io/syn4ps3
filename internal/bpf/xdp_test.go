@@ -1,10 +1,12 @@
 package bpf
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/cilium/ebpf/rlimit"
 
@@ -97,8 +99,13 @@ func TestXDPProgTestRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadJSON alt: %v", err)
 	}
-	if err := initModelMaps(objs.ModelMap, objs.ActiveMap, m1); err != nil {
+	if err := initModelMaps(objs.ModelMap, objs.ActiveMap, m1, true); err != nil {
 		t.Fatalf("initModelMaps: %v", err)
+	}
+	zero := uint32(0)
+	bm1 := modelToBPF(m1)
+	if err := objs.OffloadModelMap.Update(&zero, &bm1, 0); err != nil {
+		t.Fatalf("populate OffloadModelMap: %v", err)
 	}
 
 	srcMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
@@ -206,5 +213,53 @@ func TestXDPProgTestRun(t *testing.T) {
 	slotBack, err := atomicSwapModel(objs.ModelMap, objs.ActiveMap, m1)
 	if err != nil || slotBack != 0 {
 		t.Fatalf("atomicSwapModel -> slot 0: slot=%d err=%v", slotBack, err)
+	}
+
+	// 7. Verify hardware-offloadable program (xdp_nn_offload_prog) returns bit-exact XDP_TX
+	pktOff := buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 40004, wire.DefaultPort, wire.NewRequest(9, inVec).MarshalBinary())
+	ret, outOff, err := objs.XdpNnOffloadProg.Test(pktOff)
+	if err != nil || ret != xdpTx {
+		t.Fatalf("offload prog: got ret=%d err=%v, want XDP_TX", ret, err)
+	}
+	respOff, err := wire.UnmarshalBinary(outOff[42:])
+	if err != nil || respOff.Result() != want1 || respOff.Ack != 9 {
+		t.Fatalf("offload prog output mismatch: %+v want=%v err=%v", respOff, want1, err)
+	}
+
+	// 8. Verify BPF_MAP_TYPE_RINGBUF asynchronously captured events from above runs
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	var events []Event
+	err = WatchEventsMap(ctx, objs.EventsRb, func(ev Event) bool {
+		events = append(events, ev)
+		return len(events) < 7
+	})
+	if err != nil {
+		t.Fatalf("WatchEventsMap: %v", err)
+	}
+	if len(events) < 7 {
+		t.Fatalf("expected >=7 ringbuf telemetry events, got %d", len(events))
+	}
+	sawDrop := false
+	sawSlot1 := false
+	for _, ev := range events {
+		if ev.Action == ActionDropDup {
+			sawDrop = true
+		}
+		if ev.ActiveSlot == 1 && ev.Output == want2 {
+			sawSlot1 = true
+		}
+	}
+	if !sawDrop || !sawSlot1 {
+		t.Fatalf("ringbuf telemetry missing expected events: sawDrop=%v sawSlot1=%v events=%+v", sawDrop, sawSlot1, events)
+	}
+
+	// 9. Verify CO-RE BTF + kernel verifier proof bounds across all 6 programs
+	vrep, err := VerifyAll()
+	if err != nil {
+		t.Fatalf("VerifyAll: %v", err)
+	}
+	if len(vrep.Programs) != 6 || !vrep.HasBTF || !vrep.HasBTFExt {
+		t.Fatalf("unexpected VerifyAll report: %+v", vrep)
 	}
 }

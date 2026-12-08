@@ -210,15 +210,31 @@ echo "  before hot-swap (slot 0): ${before_out}"
 echo "  after hot-swap  (slot 1): ${after_out}"
 [[ "${before_out}" != "${after_out}" ]] || { echo "error: output did not change after hot-swap" >&2; exit 1; }
 
-echo "[7/7] Hot-swapping to trained INT8 telemetry classifier (slot 1 -> slot 0) and classifying held-out samples..."
+echo "[7/8] Hot-swapping to trained INT8 telemetry classifier (slot 1 -> slot 0) and classifying held-out samples..."
 ip netns exec "${NS_RX}" "${BIN}" swap \
     --pin-dir "${PIN_DIR}" \
     --weights "${ROOT_DIR}/testdata/weights_trained.json"
+
+echo "[8/8] Streaming asynchronous BPF_MAP_TYPE_RINGBUF telemetry while classifying 16 samples..."
+RB_LOG="$(mktemp /tmp/syn4ps3-rb.XXXXXX.jsonl)"
+ip netns exec "${NS_RX}" "${BIN}" watch \
+    --pin-dir "${PIN_DIR}" \
+    --count 16 \
+    --timeout 5s \
+    --json >"${RB_LOG}" &
+WATCH_PID=$!
+sleep 0.1
 
 ip netns exec "${NS_TX}" "${BIN}" send \
     --addr "${IP_RX}:9999" \
     --samples "${ROOT_DIR}/testdata/samples_trained.json" \
     --weights "${ROOT_DIR}/testdata/weights_trained.json"
+
+wait "${WATCH_PID}"
+rb_lines="$(wc -l < "${RB_LOG}")"
+echo "  ringbuf streamed ${rb_lines} telemetry events (sample: $(head -n1 "${RB_LOG}"))"
+rm -f "${RB_LOG}"
+[[ "${rb_lines}" -eq 16 ]] || { echo "error: expected 16 ringbuf events, got ${rb_lines}" >&2; exit 1; }
 
 echo "--- final kernel stats ---"
 ip netns exec "${NS_RX}" "${BIN}" stats --pin-dir "${PIN_DIR}"

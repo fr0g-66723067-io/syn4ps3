@@ -70,26 +70,39 @@ ip netns exec "${NS_TX}" ping -c 1 -W 2 "${IP_RX}" >/dev/null
 
 echo "=== syn4ps3 Benchmark (count=${COUNT}, warmup=${WARMUP}, verified bit-exact) ==="
 
-# 1. Native XDP Driver Mode
+# 1a. Native XDP Driver Mode (telemetry OFF vs ON)
 ip netns exec "${NS_TX}" "${BIN}" stub --iface veth-b-tx --mode driver --ready-file "${STUB_READY}" >/dev/null 2>&1 &
 STUB_PID=$!
 for _ in $(seq 1 50); do [[ -e "${STUB_READY}" ]] && break; sleep 0.05; done
 
-ip netns exec "${NS_RX}" "${BIN}" serve --iface veth-b-rx --mode driver --weights "${ROOT_DIR}/testdata/weights_trained.json" --pin-dir "${PIN_DIR}" >/dev/null 2>&1 &
+ip netns exec "${NS_RX}" "${BIN}" serve --iface veth-b-rx --mode driver --telemetry=false --weights "${ROOT_DIR}/testdata/weights_trained.json" --pin-dir "${PIN_DIR}" >/dev/null 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 50); do [[ -e "${PIN_DIR}/stats_map" ]] && break; sleep 0.05; done
 
-ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-driver-1w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 1 --weights "${ROOT_DIR}/testdata/weights_trained.json"
-ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-driver-4w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 4 --weights "${ROOT_DIR}/testdata/weights_trained.json"
+ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-drv-no-rb-1w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 1 --weights "${ROOT_DIR}/testdata/weights_trained.json"
+ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-drv-no-rb-4w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 4 --weights "${ROOT_DIR}/testdata/weights_trained.json"
 stop_procs
 
-# 2. XDP Generic Mode
-ip netns exec "${NS_RX}" "${BIN}" serve --iface veth-b-rx --mode generic --weights "${ROOT_DIR}/testdata/weights_trained.json" --pin-dir "${PIN_DIR}" >/dev/null 2>&1 &
+# 1b. Native XDP Driver Mode with async ringbuf telemetry ON
+ip netns exec "${NS_TX}" "${BIN}" stub --iface veth-b-tx --mode driver --ready-file "${STUB_READY}" >/dev/null 2>&1 &
+STUB_PID=$!
+for _ in $(seq 1 50); do [[ -e "${STUB_READY}" ]] && break; sleep 0.05; done
+
+ip netns exec "${NS_RX}" "${BIN}" serve --iface veth-b-rx --mode driver --telemetry=true --weights "${ROOT_DIR}/testdata/weights_trained.json" --pin-dir "${PIN_DIR}" >/dev/null 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 50); do [[ -e "${PIN_DIR}/stats_map" ]] && break; sleep 0.05; done
 
-ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-generic-1w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 1 --weights "${ROOT_DIR}/testdata/weights_trained.json"
-ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-generic-4w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 4 --weights "${ROOT_DIR}/testdata/weights_trained.json"
+ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-drv-rb-1w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 1 --weights "${ROOT_DIR}/testdata/weights_trained.json"
+ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-drv-rb-4w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 4 --weights "${ROOT_DIR}/testdata/weights_trained.json"
+stop_procs
+
+# 2. XDP Generic Mode (telemetry OFF)
+ip netns exec "${NS_RX}" "${BIN}" serve --iface veth-b-rx --mode generic --telemetry=false --weights "${ROOT_DIR}/testdata/weights_trained.json" --pin-dir "${PIN_DIR}" >/dev/null 2>&1 &
+SRV_PID=$!
+for _ in $(seq 1 50); do [[ -e "${PIN_DIR}/stats_map" ]] && break; sleep 0.05; done
+
+ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-gen-no-rb-1w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 1 --weights "${ROOT_DIR}/testdata/weights_trained.json"
+ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-gen-no-rb-4w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 4 --weights "${ROOT_DIR}/testdata/weights_trained.json"
 stop_procs
 
 # 3. Userspace Go UDP Baseline

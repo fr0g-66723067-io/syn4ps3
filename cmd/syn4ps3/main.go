@@ -49,6 +49,12 @@ func main() {
 		err = cmdSwap(os.Args[2:])
 	case "stats":
 		err = cmdStats(os.Args[2:])
+	case "watch":
+		err = cmdWatch(os.Args[2:])
+	case "probe":
+		err = cmdProbe(os.Args[2:])
+	case "verify":
+		err = cmdVerify(os.Args[2:])
 	default:
 		usage()
 		os.Exit(2)
@@ -61,7 +67,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: syn4ps3 <serve|serve-stage1|serve-stage2|serve-udp|stub|send|bench|train|swap|stats> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: syn4ps3 <serve|serve-stage1|serve-stage2|serve-udp|stub|send|bench|train|swap|stats|watch|probe|verify> [flags]")
 }
 
 func waitForSignal() os.Signal {
@@ -77,9 +83,10 @@ func cmdServe(args []string, stage2 bool) error {
 	}
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	iface := fs.String("iface", "", "network interface to attach XDP program (required)")
-	mode := fs.String("mode", "generic", "XDP attach mode: generic, driver, or auto")
+	mode := fs.String("mode", "generic", "XDP attach mode: generic, driver, offload, or auto")
 	weightsPath := fs.String("weights", "", "path to quantized MLP weights JSON (required)")
-	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3", "bpffs pin directory for hot-swap/stats (empty disables)")
+	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3", "bpffs pin directory for hot-swap/stats/ringbuf (empty disables)")
+	telemetry := fs.Bool("telemetry", true, "enable asynchronous BPF_MAP_TYPE_RINGBUF telemetry emission")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -92,27 +99,47 @@ func cmdServe(args []string, stage2 bool) error {
 		return err
 	}
 
+	if *mode == "offload" {
+		if stage2 {
+			return fmt.Errorf("serve-stage2 does not support hardware offload mode")
+		}
+		offRunner, err := synbpf.LoadAndAttachOffload(*iface, *pinDir, model)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := offRunner.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "cleanup warning: %v\n", err)
+			}
+		}()
+		fmt.Printf("syn4ps3 hardware-offload XDP attached iface=%s mode=offload port=%d pin_dir=%s\n",
+			*iface, wire.DefaultPort, *pinDir)
+		sig := waitForSignal()
+		fmt.Printf("received %s, detaching offloaded XDP...\n", sig)
+		return nil
+	}
+
 	var runner *synbpf.Runner
 	if stage2 {
-		runner, err = synbpf.LoadAndAttachStage2(*iface, *mode, *pinDir, model)
+		runner, err = synbpf.LoadAndAttachStage2(*iface, *mode, *pinDir, model, *telemetry)
 	} else {
-		runner, err = synbpf.LoadAndAttach(*iface, *mode, *pinDir, model)
+		runner, err = synbpf.LoadAndAttach(*iface, *mode, *pinDir, model, *telemetry)
 	}
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if st, err := runner.Stats(); err == nil {
-			fmt.Printf("final stats: rx_valid=%d tx_ok=%d drop_dup=%d replay_dup=%d chain_fwd=%d pass_other=%d err_map=%d active_slot=%d\n",
-				st.RxValid, st.TxOK, st.DropDup, st.ReplayDup, st.ChainFwd, st.PassOther, st.ErrMap, st.ActiveSlot)
+			fmt.Printf("final stats: rx_valid=%d tx_ok=%d drop_dup=%d replay_dup=%d chain_fwd=%d ring_emit=%d ring_drop=%d pass_other=%d err_map=%d active_slot=%d\n",
+				st.RxValid, st.TxOK, st.DropDup, st.ReplayDup, st.ChainFwd, st.RingEmit, st.RingDrop, st.PassOther, st.ErrMap, st.ActiveSlot)
 		}
 		if err := runner.Close(); err != nil {
 			fmt.Fprintf(os.Stderr, "cleanup warning: %v\n", err)
 		}
 	}()
 
-	fmt.Printf("syn4ps3 %s attached iface=%s mode=%s port=%d pin_dir=%s\n",
-		name, *iface, *mode, wire.DefaultPort, *pinDir)
+	fmt.Printf("syn4ps3 %s attached iface=%s mode=%s port=%d telemetry=%v pin_dir=%s\n",
+		name, *iface, *mode, wire.DefaultPort, *telemetry, *pinDir)
 
 	sig := waitForSignal()
 	fmt.Printf("received %s, detaching XDP...\n", sig)
@@ -126,6 +153,7 @@ func cmdServeStage1(args []string) error {
 	mode := fs.String("mode", "generic", "XDP attach mode: generic, driver, or auto")
 	weightsPath := fs.String("weights", "", "path to quantized MLP weights JSON (required)")
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_stage1", "bpffs pin directory")
+	telemetry := fs.Bool("telemetry", true, "enable asynchronous BPF_MAP_TYPE_RINGBUF telemetry emission")
 	localInIP := fs.String("local-in-ip", "", "Node A IPv4 on in-iface (required)")
 	localOutIP := fs.String("local-out-ip", "", "Node A IPv4 on out-iface (required)")
 	nextIP := fs.String("next-ip", "", "Node B IPv4 address (required)")
@@ -163,22 +191,22 @@ func cmdServeStage1(args []string) error {
 		ClientMAC:  cMAC,
 	}
 
-	runner, err := synbpf.LoadAndAttachStage1(cfg, *mode, *pinDir, model)
+	runner, err := synbpf.LoadAndAttachStage1(cfg, *mode, *pinDir, model, *telemetry)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if st, err := runner.Stats(); err == nil {
-			fmt.Printf("final stage1 stats: rx_valid=%d chain_fwd=%d tx_ok=%d drop_dup=%d pass_other=%d err_map=%d active_slot=%d\n",
-				st.RxValid, st.ChainFwd, st.TxOK, st.DropDup, st.PassOther, st.ErrMap, st.ActiveSlot)
+			fmt.Printf("final stage1 stats: rx_valid=%d chain_fwd=%d tx_ok=%d ring_emit=%d ring_drop=%d drop_dup=%d pass_other=%d err_map=%d active_slot=%d\n",
+				st.RxValid, st.ChainFwd, st.TxOK, st.RingEmit, st.RingDrop, st.DropDup, st.PassOther, st.ErrMap, st.ActiveSlot)
 		}
 		if err := runner.Close(); err != nil {
 			fmt.Fprintf(os.Stderr, "cleanup warning: %v\n", err)
 		}
 	}()
 
-	fmt.Printf("syn4ps3 stage1 attached in=%s out=%s mode=%s next=%s pin_dir=%s\n",
-		*inIface, *outIface, *mode, *nextIP, *pinDir)
+	fmt.Printf("syn4ps3 stage1 attached in=%s out=%s mode=%s next=%s telemetry=%v pin_dir=%s\n",
+		*inIface, *outIface, *mode, *nextIP, *telemetry, *pinDir)
 
 	sig := waitForSignal()
 	fmt.Printf("received %s, detaching stage1 XDP...\n", sig)
@@ -302,8 +330,7 @@ func cmdSend(args []string) error {
 					return fmt.Errorf("sample %d inference mismatch: kernel=%v ref=%v", i, rep.Output, want)
 				}
 			}
-			pred := nn.Argmax(rep.Output)
-			if pred == s.Label {
+			if nn.Argmax(rep.Output) == s.Label {
 				correct++
 			}
 		}
@@ -382,7 +409,7 @@ func cmdBench(args []string) error {
 		return err
 	}
 
-	fmt.Printf("%-14s count=%d workers=%d pps=%.0f p50=%s p95=%s p99=%s min=%s max=%s retries=%d\n",
+	fmt.Printf("%-18s count=%d workers=%d pps=%.0f p50=%s p95=%s p99=%s min=%s max=%s retries=%d\n",
 		*label, res.Count, res.Workers, res.PPS,
 		res.P50.Round(time.Microsecond),
 		res.P95.Round(time.Microsecond),
@@ -468,11 +495,113 @@ func cmdStats(args []string) error {
 		return enc.Encode(out)
 	}
 
-	fmt.Printf("rx_valid=%d tx_ok=%d drop_dup=%d replay_dup=%d chain_fwd=%d pass_other=%d err_map=%d active_slot=%d\n",
-		st.RxValid, st.TxOK, st.DropDup, st.ReplayDup, st.ChainFwd, st.PassOther, st.ErrMap, st.ActiveSlot)
+	fmt.Printf("rx_valid=%d tx_ok=%d drop_dup=%d replay_dup=%d chain_fwd=%d ring_emit=%d ring_drop=%d pass_other=%d err_map=%d active_slot=%d telemetry=%v\n",
+		st.RxValid, st.TxOK, st.DropDup, st.ReplayDup, st.ChainFwd, st.RingEmit, st.RingDrop, st.PassOther, st.ErrMap, st.ActiveSlot, st.TelemetryEnabled)
 	for ep, p := range peers {
 		fmt.Printf("peer=%s last_seq=%d last_out=[%d,%d,%d,%d]\n",
 			ep, p.LastSeq, p.LastOut[0], p.LastOut[1], p.LastOut[2], p.LastOut[3])
+	}
+	return nil
+}
+
+func cmdWatch(args []string) error {
+	fs := flag.NewFlagSet("watch", flag.ContinueOnError)
+	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3", "bpffs pin directory")
+	count := fs.Int("count", 0, "stop after receiving N events (0 = stream until SIGINT/timeout)")
+	timeout := fs.Duration("timeout", 0, "optional watch timeout (0 = none)")
+	asJSON := fs.Bool("json", false, "output NDJSON events")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	if *timeout > 0 {
+		var tcancel context.CancelFunc
+		ctx, tcancel = context.WithTimeout(ctx, *timeout)
+		defer tcancel()
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	seen := 0
+	err := synbpf.WatchEvents(ctx, *pinDir, func(ev synbpf.Event) bool {
+		seen++
+		if *asJSON {
+			_ = enc.Encode(ev)
+		} else {
+			fmt.Printf("ts=%d if=%d src=%s:%d seq=%d action=%s slot=%d out=[%d,%d,%d,%d] pred=%s\n",
+				ev.TimestampNS, ev.IngressIfindex, ev.SrcIP, ev.SrcPort, ev.Seq,
+				ev.ActionName, ev.ActiveSlot,
+				ev.Output[0], ev.Output[1], ev.Output[2], ev.Output[3], ev.PredName)
+		}
+		if *count > 0 && seen >= *count {
+			return false
+		}
+		return true
+	})
+	if err != nil {
+		return err
+	}
+	if *count > 0 && seen < *count {
+		return fmt.Errorf("watch received %d/%d events before exit", seen, *count)
+	}
+	return nil
+}
+
+func cmdProbe(args []string) error {
+	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
+	iface := fs.String("iface", "", "optional single interface to probe (default: all non-loopback)")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	probes, err := synbpf.ProbeInterfaces(*iface)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(probes)
+	}
+
+	for _, p := range probes {
+		fmt.Printf("iface=%-16s idx=%-3d driver=%-16s offload_mlp=%-5v (%s)\n",
+			p.Name, p.Index, p.Driver, p.OffloadLoadOK, p.OffloadDetail)
+		if p.OffloadLoadOK {
+			fmt.Printf("  host_prog_offload=%v (%s)\n", p.HostProgOffloadOK, p.HostProgDetail)
+		}
+	}
+	return nil
+}
+
+func cmdVerify(args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	rep, err := synbpf.VerifyAll()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(rep)
+	}
+
+	fmt.Printf("CO-RE BTF: .BTF=%d bytes .BTF.ext=%d bytes\n", rep.BTFBytes, rep.BTFExtBytes)
+	for _, p := range rep.Programs {
+		if p.VerifiedInKernel {
+			fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=true  processed=%-5d stack=%-3dB max_states=%d peak_states=%d\n",
+				p.Name, p.BytecodeInsns, p.FloatOps, p.ProcessedInsns, p.StackDepthBytes, p.MaxStatesPerInsn, p.PeakStates)
+		} else {
+			fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=static-only (run with sudo for kernel verifier proof)\n",
+				p.Name, p.BytecodeInsns, p.FloatOps)
+		}
 	}
 	return nil
 }

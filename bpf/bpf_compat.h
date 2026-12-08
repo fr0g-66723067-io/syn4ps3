@@ -1,8 +1,10 @@
 #ifndef SYN4PS3_BPF_COMPAT_H
 #define SYN4PS3_BPF_COMPAT_H
 
-#include <linux/bpf.h>
-#include <linux/types.h>
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-declarations"
+#include "vmlinux.h"
+#pragma clang diagnostic pop
 
 #ifndef __always_inline
 #define __always_inline inline __attribute__((always_inline))
@@ -12,6 +14,22 @@
 
 #define __uint(name, val) int (*name)[val]
 #define __type(name, val) typeof(val) *name
+
+#ifndef ETH_P_IP
+#define ETH_P_IP 0x0800
+#endif
+
+#ifndef ETH_ALEN
+#define ETH_ALEN 6
+#endif
+
+#ifndef BPF_ANY
+#define BPF_ANY 0
+#endif
+
+/* CO-RE field relocation helper using clang's preserve_access_index builtin */
+#define BPF_CORE_READ(src, field) \
+    (__builtin_preserve_access_index((src)->field))
 
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define bpf_htons(x) __builtin_bswap16(x)
@@ -36,5 +54,14 @@ static long (*bpf_map_update_elem)(void *map, const void *key,
 
 static long (*bpf_redirect)(__u32 ifindex, __u64 flags) =
     (void *)BPF_FUNC_redirect;
+
+static __u64 (*bpf_ktime_get_ns)(void) =
+    (void *)BPF_FUNC_ktime_get_ns;
+
+static void *(*bpf_ringbuf_reserve)(void *ringbuf, __u64 size, __u64 flags) =
+    (void *)BPF_FUNC_ringbuf_reserve;
+
+static void (*bpf_ringbuf_submit)(void *data, __u64 flags) =
+    (void *)BPF_FUNC_ringbuf_submit;
 
 #endif /* SYN4PS3_BPF_COMPAT_H */
