@@ -27,7 +27,9 @@ type xdpv2V2FlowState struct {
 	LastDport     uint16
 	PortChanges   uint16
 	HistIdx       uint8
-	Pad           [3]uint8
+	Verdict       uint8
+	LastPred      uint8
+	LastConf      uint8
 	RecentLens    [16]int8
 	RecentIats    [16]int8
 }
@@ -53,11 +55,16 @@ type xdpv2V2Model struct {
 }
 
 type xdpv2V2ModelCtrl struct {
-	_          structs.HostLayout
-	ActiveSlot uint32
-	PolicyMask uint32
-	AuthToken  uint32
-	UpdateSeq  uint32
+	_             structs.HostLayout
+	ActiveSlot    uint32
+	PolicyMask    uint32
+	UpdateSeq     uint32
+	InlineEnforce uint8
+	EvalStride    uint8
+	ConfThreshold uint8
+	InlineModelId uint8
+	AuthK0        uint64
+	AuthK1        uint64
 }
 
 type xdpv2V2Scratch struct {

@@ -36,14 +36,38 @@ const (
 	v2StatRingEmit     uint32 = 7
 	v2StatRingDrop     uint32 = 8
 	v2StatErr          uint32 = 9
+	v2StatInlineAllow  uint32 = 10
+	v2StatInlineDrop   uint32 = 11
+	v2StatPolicySet    uint32 = 12
+	v2StatFlowReset    uint32 = 13
 
 	v2EventSize = 32
 )
 
-// V2ModelCtrl configures per-model policy enforcement and online delta authentication.
+// V2ModelCtrl configures per-model policy enforcement, autonomous inline defense,
+// and the 128-bit SipHash-2-4 secret key.
 type V2ModelCtrl struct {
-	PolicyMask uint32
-	AuthToken  uint32
+	PolicyMask    uint32
+	InlineEnforce bool
+	EvalStride    uint8
+	ConfThreshold uint8
+	InlineModelID uint8
+	AuthK0        uint64
+	AuthK1        uint64
+}
+
+// V2FlowEntry summarizes one live tracked flow and its autonomous ML verdict.
+type V2FlowEntry struct {
+	SrcIP       string `json:"src_ip"`
+	Packets     uint64 `json:"packets"`
+	Bytes       uint64 `json:"bytes"`
+	EwmaIATUs   uint32 `json:"ewma_iat_us"`
+	EwmaLen     uint32 `json:"ewma_len"`
+	PortChanges uint16 `json:"port_changes"`
+	Verdict     string `json:"verdict"`
+	LastPred    uint8  `json:"last_pred"`
+	PredName    string `json:"pred_name"`
+	LastConf    uint8  `json:"last_conf"`
 }
 
 // V2Stats holds aggregated per-CPU counters for the v2 tail-call MLP engine.
@@ -58,6 +82,10 @@ type V2Stats struct {
 	RingEmit     uint64 `json:"ring_emit"`
 	RingDrop     uint64 `json:"ring_drop"`
 	Err          uint64 `json:"err"`
+	InlineAllow  uint64 `json:"inline_allow"`
+	InlineDrop   uint64 `json:"inline_drop"`
+	PolicySet    uint64 `json:"policy_set"`
+	FlowReset    uint64 `json:"flow_reset"`
 }
 
 // V2Event is a decoded 32-byte ringbuf telemetry record emitted by bpf/xdp_v2.c.
@@ -167,11 +195,24 @@ func LoadAndAttachV2(ifaceName, mode, pinDir string, models map[uint8]nn.V2Model
 		}
 		mc := ctrls[mid]
 		key := uint32(mid)
+		var inlineEn uint8
+		if mc.InlineEnforce {
+			inlineEn = 1
+		}
+		stride := mc.EvalStride
+		if stride == 0 {
+			stride = 8
+		}
 		bc := xdpv2V2ModelCtrl{
-			ActiveSlot: 0,
-			PolicyMask: mc.PolicyMask,
-			AuthToken:  mc.AuthToken,
-			UpdateSeq:  0,
+			ActiveSlot:    0,
+			PolicyMask:    mc.PolicyMask,
+			UpdateSeq:     0,
+			InlineEnforce: inlineEn,
+			EvalStride:    stride,
+			ConfThreshold: mc.ConfThreshold,
+			InlineModelId: mc.InlineModelID,
+			AuthK0:        mc.AuthK0,
+			AuthK1:        mc.AuthK1,
 		}
 		if err := objs.V2CtrlMap.Update(&key, &bc, ebpf.UpdateAny); err != nil {
 			objs.Close()
@@ -319,7 +360,61 @@ func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
 	if s.Err, err = sum(v2StatErr); err != nil {
 		return s, err
 	}
+	if s.InlineAllow, err = sum(v2StatInlineAllow); err != nil {
+		return s, err
+	}
+	if s.InlineDrop, err = sum(v2StatInlineDrop); err != nil {
+		return s, err
+	}
+	if s.PolicySet, err = sum(v2StatPolicySet); err != nil {
+		return s, err
+	}
+	if s.FlowReset, err = sum(v2StatFlowReset); err != nil {
+		return s, err
+	}
 	return s, nil
+}
+
+// ReadV2FlowsPinned enumerates all live tracked flows and autonomous verdicts from v2_flow_map.
+func ReadV2FlowsPinned(pinDir string) ([]V2FlowEntry, error) {
+	fm, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2FlowMap), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned v2_flow_map: %w", err)
+	}
+	defer fm.Close()
+
+	var out []V2FlowEntry
+	var key uint32
+	var val xdpv2V2FlowState
+	iter := fm.Iterate()
+	for iter.Next(&key, &val) {
+		var ipBytes [4]byte
+		binary.NativeEndian.PutUint32(ipBytes[:], key)
+		verdict := "ALLOW"
+		if val.Verdict == 1 {
+			verdict = "DROP"
+		}
+		predName := "unknown"
+		if int(val.LastPred) < len(nn.V2ClassNames) {
+			predName = nn.V2ClassNames[val.LastPred]
+		}
+		out = append(out, V2FlowEntry{
+			SrcIP:       net.IP(ipBytes[:]).String(),
+			Packets:     val.PktCount,
+			Bytes:       val.ByteCount,
+			EwmaIATUs:   val.EwmaIatUs,
+			EwmaLen:     val.EwmaLen,
+			PortChanges: val.PortChanges,
+			Verdict:     verdict,
+			LastPred:    val.LastPred,
+			PredName:    predName,
+			LastConf:    val.LastConf,
+		})
+	}
+	if err := iter.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func v2ActionName(a uint8) string {
@@ -334,6 +429,14 @@ func v2ActionName(a uint8) string {
 		return "auth_fail"
 	case 5:
 		return "flow_infer"
+	case 6:
+		return "inline_allow"
+	case 7:
+		return "inline_drop"
+	case 8:
+		return "policy_set"
+	case 9:
+		return "flow_reset"
 	default:
 		return fmt.Sprintf("unknown(%d)", a)
 	}

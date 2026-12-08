@@ -129,6 +129,19 @@ int main(void) {
             assert(out[pred] >= out[o]);
     }
 
-    printf("PASS: v2_core.h verified (10,000 x 3-layer residual GELU/Softmax trials = 26.88M MACs, UBSan/ASan clean)\n");
+    /* 3. Verify SipHash-2-4 over 40-byte control messages (determinism + avalanche) */
+    __u64 k0 = 0x0706050403020100ULL;
+    __u64 k1 = 0x0f0e0d0c0b0a0908ULL;
+    __u8 msg40[40];
+    for (int i = 0; i < 40; i++)
+        msg40[i] = (__u8)i;
+    __u64 tag1 = v2_siphash24_40(k0, k1, msg40);
+    __u64 tag2 = v2_siphash24_40(k0, k1, msg40);
+    assert(tag1 == tag2);
+    msg40[39] ^= 0x01;
+    __u64 tag_tampered = v2_siphash24_40(k0, k1, msg40);
+    assert(tag1 != tag_tampered);
+
+    printf("PASS: v2_core.h verified (10,000 x 3-layer residual GELU/Softmax trials = 26.88M MACs + SipHash-2-4, UBSan/ASan clean)\n");
     return 0;
 }

@@ -24,6 +24,7 @@ train: build
 v2-train: build
 	./$(BIN) v2-train --seed 2026 --epochs 200 --out-weights testdata/v2_weights_0.json --out-samples testdata/v2_samples.json
 	./$(BIN) v2-train --seed 9999 --epochs 200 --out-weights testdata/v2_weights_1.json --out-samples ""
+	./$(BIN) v2-train-flow --seed 4242 --epochs 220 --out-weights testdata/v2_flow_model.json
 
 verify: build
 	@echo "[1/4] Running Clang Static Analyzer on bpf/nn_core.h + bpf/v2_core.h..."

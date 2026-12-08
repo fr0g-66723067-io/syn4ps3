@@ -34,11 +34,18 @@
 #define V2_OP_PING           0x05
 #define V2_OP_STATS          0x06
 #define V2_OP_WEIGHT_DELTA   0x07
+#define V2_OP_POLICY_SET     0x08
+#define V2_OP_FLOW_RESET     0x09
+#define V2_OP_INLINE_AUTO    0x7F /* internal sentinel for autonomous live-flow XDP classification */
 #define V2_OP_RESP_BIT       0x80
 
 /* Model behavior flags */
 #define V2_MFLAG_GELU_LUT    0x01
 #define V2_MFLAG_RESIDUAL    0x02
+
+/* Live flow autonomous verdict codes */
+#define V2_VERDICT_ALLOW     0
+#define V2_VERDICT_DROP      1
 
 /* Ringbuf event action codes */
 #define V2_ACT_INFER         1
@@ -46,6 +53,10 @@
 #define V2_ACT_WEIGHT_UPDATE 3
 #define V2_ACT_AUTH_FAIL     4
 #define V2_ACT_FLOW_INFER    5
+#define V2_ACT_INLINE_ALLOW  6
+#define V2_ACT_INLINE_DROP   7
+#define V2_ACT_POLICY_SET    8
+#define V2_ACT_FLOW_RESET    9
 
 struct v2_msg {
     __be32 magic;
@@ -211,6 +222,76 @@ static __always_inline __sum16 v2_ipv4_csum(const struct iphdr *ip) {
     sum = (sum & 0xFFFFU) + (sum >> 16);
     sum = (sum & 0xFFFFU) + (sum >> 16);
     return (__sum16)(~sum);
+}
+
+/*
+ * Standard SipHash-2-4 (64-bit keyed MAC, 128-bit key k0/k1) in pure integer ARX ops.
+ * Used inside XDP to cryptographically authenticate OP_WEIGHT_DELTA, OP_POLICY_SET,
+ * and OP_FLOW_RESET frames against spoofing and tampering.
+ */
+static __always_inline __u64 v2_rotl64(__u64 x, __u32 b) {
+    return (x << b) | (x >> (64U - b));
+}
+
+#define V2_SIPROUND(v0, v1, v2, v3)     \
+    do {                                \
+        (v0) += (v1);                   \
+        (v1) = v2_rotl64((v1), 13);     \
+        (v1) ^= (v0);                   \
+        (v0) = v2_rotl64((v0), 32);     \
+        (v2) += (v3);                   \
+        (v3) = v2_rotl64((v3), 16);     \
+        (v3) ^= (v2);                   \
+        (v0) += (v3);                   \
+        (v3) = v2_rotl64((v3), 21);     \
+        (v3) ^= (v0);                   \
+        (v2) += (v1);                   \
+        (v1) = v2_rotl64((v1), 17);     \
+        (v1) ^= (v2);                   \
+        (v2) = v2_rotl64((v2), 32);     \
+    } while (0)
+
+static __always_inline __u64 v2_load_le64(const __u8 *p) {
+    return ((__u64)p[0])       |
+           ((__u64)p[1] << 8)  |
+           ((__u64)p[2] << 16) |
+           ((__u64)p[3] << 24) |
+           ((__u64)p[4] << 32) |
+           ((__u64)p[5] << 40) |
+           ((__u64)p[6] << 48) |
+           ((__u64)p[7] << 56);
+}
+
+/* SipHash-2-4 over an exact 40-byte (5 x 8-byte) authenticated control message. */
+static __always_inline __u64 v2_siphash24_40(__u64 k0, __u64 k1, const __u8 msg[40]) {
+    __u64 v0 = 0x736f6d6570736575ULL ^ k0;
+    __u64 v1 = 0x646f72616e646f6dULL ^ k1;
+    __u64 v2 = 0x6c7967656e657261ULL ^ k0;
+    __u64 v3 = 0x7465646279746573ULL ^ k1;
+
+#pragma unroll
+    for (int blk = 0; blk < 5; blk++) {
+        __u64 m = v2_load_le64(&msg[blk * 8]);
+        v3 ^= m;
+        V2_SIPROUND(v0, v1, v2, v3);
+        V2_SIPROUND(v0, v1, v2, v3);
+        v0 ^= m;
+    }
+
+    /* Final length block: 40 bytes (0x28 << 56) with 0 remaining bytes */
+    __u64 b = ((__u64)40ULL) << 56;
+    v3 ^= b;
+    V2_SIPROUND(v0, v1, v2, v3);
+    V2_SIPROUND(v0, v1, v2, v3);
+    v0 ^= b;
+
+    v2 ^= 0xffULL;
+    V2_SIPROUND(v0, v1, v2, v3);
+    V2_SIPROUND(v0, v1, v2, v3);
+    V2_SIPROUND(v0, v1, v2, v3);
+    V2_SIPROUND(v0, v1, v2, v3);
+
+    return v0 ^ v1 ^ v2 ^ v3;
 }
 
 #endif /* SYN4PS3_V2_CORE_H */

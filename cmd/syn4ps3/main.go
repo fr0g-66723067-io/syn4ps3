@@ -57,6 +57,8 @@ func main() {
 		err = cmdVerify(os.Args[2:])
 	case "v2-train":
 		err = cmdV2Train(os.Args[2:])
+	case "v2-train-flow":
+		err = cmdV2TrainFlow(os.Args[2:])
 	case "v2-serve":
 		err = cmdV2Serve(os.Args[2:])
 	case "v2-send":
@@ -65,8 +67,12 @@ func main() {
 		err = cmdV2Swap(os.Args[2:])
 	case "v2-stats":
 		err = cmdV2Stats(os.Args[2:])
+	case "v2-flows":
+		err = cmdV2Flows(os.Args[2:])
 	case "v2-watch":
 		err = cmdV2Watch(os.Args[2:])
+	case "v2-adapt":
+		err = cmdV2Adapt(os.Args[2:])
 	case "v2-bench":
 		err = cmdV2Bench(os.Args[2:])
 	default:

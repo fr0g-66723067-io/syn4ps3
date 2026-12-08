@@ -4,9 +4,9 @@
 #include "v2_core.h"
 
 /* Tail-call program array indices */
-#define V2_STAGE_L1 0
-#define V2_STAGE_L2 1
-#define V2_STAGE_L3 2
+#define V2_STAGE_L1  0
+#define V2_STAGE_L2  1
+#define V2_STAGE_L3  2
 #define V2_STAGE_MAX 4
 
 enum v2_stat_idx {
@@ -20,17 +20,27 @@ enum v2_stat_idx {
     V2_STAT_RING_EMIT     = 7,
     V2_STAT_RING_DROP     = 8,
     V2_STAT_ERR           = 9,
-    V2_STAT_MAX           = 10,
+    V2_STAT_INLINE_ALLOW  = 10,
+    V2_STAT_INLINE_DROP   = 11,
+    V2_STAT_POLICY_SET    = 12,
+    V2_STAT_FLOW_RESET    = 13,
+    V2_STAT_MAX           = 14,
 };
 
+/* Per-model control state with 128-bit SipHash-2-4 key and inline defense policy. */
 struct v2_model_ctrl {
     __u32 active_slot;
     __u32 policy_mask;
-    __u32 auth_token;
     __u32 update_seq;
+    __u8  inline_enforce;
+    __u8  eval_stride;
+    __u8  conf_threshold;
+    __u8  inline_model_id;
+    __u64 auth_k0;
+    __u64 auth_k1;
 };
 
-/* Per-flow temporal state extracted live from passing L3/L4 traffic. */
+/* Per-flow temporal state + cached autonomous ML verdict. */
 struct v2_flow_state {
     __u64 pkt_count;
     __u64 byte_count;
@@ -44,9 +54,11 @@ struct v2_flow_state {
     __u16 last_dport;
     __u16 port_changes;
     __u8  hist_idx;
-    __u8  pad[3];
+    __u8  verdict;
+    __u8  last_pred;
+    __u8  last_conf;
     __s8  recent_lens[16]; /* scaled packet lengths [-120..120] */
-    __s8  recent_iats[16]; /* scaled log/clamped IATs [-120..120] */
+    __s8  recent_iats[16]; /* scaled IATs [-120..120] */
 };
 
 /* Per-CPU scratchpad bridging tail-called MLP stages + batch accumulation. */
@@ -67,7 +79,6 @@ struct v2_scratch {
     __u8  batch_len;
     __u8  batch_idx;
     __u8  pad;
-    /* Flow summary attached when opcode == V2_OP_FLOW_INFER */
     __u64 flow_pkts;
     __u64 flow_bytes;
     __u32 flow_ewma_iat_us;
@@ -185,6 +196,63 @@ static __always_inline void v2_emit_event(__u32 src_ip, __u16 src_port, __u32 se
     v2_inc_stat(V2_STAT_RING_EMIT);
 }
 
+static __always_inline void write_be64(__u8 *dst, __u64 v) {
+    dst[0] = (__u8)(v >> 56);
+    dst[1] = (__u8)(v >> 48);
+    dst[2] = (__u8)(v >> 40);
+    dst[3] = (__u8)(v >> 32);
+    dst[4] = (__u8)(v >> 24);
+    dst[5] = (__u8)(v >> 16);
+    dst[6] = (__u8)(v >> 8);
+    dst[7] = (__u8)(v);
+}
+
+static __always_inline __u32 read_be32(const __u8 *src) {
+    return ((__u32)src[0] << 24) |
+           ((__u32)src[1] << 16) |
+           ((__u32)src[2] << 8)  |
+           ((__u32)src[3]);
+}
+
+static __always_inline __u64 read_be64(const __u8 *src) {
+    return ((__u64)read_be32(src) << 32) | (__u64)read_be32(src + 4);
+}
+
+/* Verify 64-bit SipHash-2-4 MAC in body[0..7] over (seq, opcode, model_id, 0, 0, body[8..39]). */
+static __always_inline int v2_verify_control_mac(const struct v2_model_ctrl *ctrl,
+                                                 const struct v2_msg *msg,
+                                                 __u32 *upd_seq_out) {
+    if (ctrl->auth_k0 == 0 && ctrl->auth_k1 == 0)
+        return 0;
+
+    __u32 upd_seq = read_be32(&msg->body[8]);
+    if (upd_seq <= ctrl->update_seq)
+        return 0;
+
+    __u8 auth_buf[40];
+    __u32 seq_host = bpf_ntohl(msg->seq);
+    auth_buf[0] = (__u8)(seq_host >> 24);
+    auth_buf[1] = (__u8)(seq_host >> 16);
+    auth_buf[2] = (__u8)(seq_host >> 8);
+    auth_buf[3] = (__u8)(seq_host);
+    auth_buf[4] = msg->opcode;
+    auth_buf[5] = msg->model_id;
+    auth_buf[6] = 0;
+    auth_buf[7] = 0;
+#pragma unroll
+    for (int i = 0; i < 32; i++) {
+        auth_buf[8 + i] = msg->body[8 + i];
+    }
+
+    __u64 expected = v2_siphash24_40(ctrl->auth_k0, ctrl->auth_k1, auth_buf);
+    __u64 provided = read_be64(&msg->body[0]);
+    if ((expected ^ provided) != 0ULL)
+        return 0;
+
+    *upd_seq_out = upd_seq;
+    return 1;
+}
+
 static __always_inline int v2_parse_packet(struct xdp_md *ctx,
                                            struct ethhdr **eth_out,
                                            struct iphdr **ip_out,
@@ -282,7 +350,6 @@ static __always_inline void v2_swap_and_csum(struct xdp_md *ctx,
     sum += udp->dest;
     sum += udp->len;
 
-    /* Sum all 136 16-bit words of the 272-byte v2_msg via bpf_loop */
     struct csum_loop_ctx lctx = {
         .base     = (const __u8 *)msg,
         .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
@@ -297,9 +364,9 @@ static __always_inline void v2_swap_and_csum(struct xdp_md *ctx,
     udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
 }
 
-/* Update live per-flow temporal telemetry on passing IPv4 background traffic. */
-static __always_inline void v2_track_live_flow(struct xdp_md *ctx,
-                                               const struct iphdr *ip) {
+/* Update live per-flow temporal telemetry and return pointer to updated flow state. */
+static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *ctx,
+                                                                const struct iphdr *ip) {
     void *data_end = (void *)(long)BPF_CORE_READ(ctx, data_end);
     __u32 src_ip   = ip->saddr;
     __u64 now      = bpf_ktime_get_ns();
@@ -329,9 +396,10 @@ static __always_inline void v2_track_live_flow(struct xdp_md *ctx,
         init.byte_count     = pkt_len;
         init.last_ts_ns     = now;
         init.ewma_len       = pkt_len;
-        init.ewma_iat_us    = 1000;
+        init.ewma_iat_us    = 10000;
         init.last_dport     = dport;
         init.hist_idx       = 1;
+        init.verdict        = V2_VERDICT_ALLOW;
         init.recent_lens[0] = (__s8)len_feat;
         init.recent_iats[0] = 0;
         if (ip->protocol == IPPROTO_TCP)
@@ -342,7 +410,7 @@ static __always_inline void v2_track_live_flow(struct xdp_md *ctx,
             init.icmp_count = 1;
         bpf_map_update_elem(&v2_flow_map, &src_ip, &init, BPF_ANY);
         v2_inc_stat(V2_STAT_FLOW_PACKETS);
-        return;
+        return bpf_map_lookup_elem(&v2_flow_map, &src_ip);
     }
 
     __u64 delta_us = (now > fs->last_ts_ns) ? ((now - fs->last_ts_ns) / 1000ULL) : 0;
@@ -368,7 +436,6 @@ static __always_inline void v2_track_live_flow(struct xdp_md *ctx,
         fs->last_dport = dport;
     }
 
-    /* Scale IAT so high-rate burst (~0-200us) -> positive +100, idle -> negative -100 */
     __s32 iat_feat = 100 - (__s32)(delta_us >> 6);
     if (iat_feat < -120)
         iat_feat = -120;
@@ -381,6 +448,7 @@ static __always_inline void v2_track_live_flow(struct xdp_md *ctx,
     fs->hist_idx = (idx + 1U) & 15U;
 
     v2_inc_stat(V2_STAT_FLOW_PACKETS);
+    return fs;
 }
 
 /* Convert live per-flow temporal state into a 64-feature int8 vector for the 3-layer MLP. */
@@ -388,12 +456,11 @@ static __always_inline void v2_flow_to_features(const struct v2_flow_state *fs,
                                                 __s8 out_feat[V2_IN_DIM]) {
     __s32 rate_feat = 100 - (__s32)(fs->ewma_iat_us >> 5);
     __s32 len_feat  = (__s32)(fs->ewma_len >> 3) - 60;
-    __s32 scan_feat = (__s32)(fs->port_changes << 2) - 40;
+    __s32 scan_feat = (__s32)(fs->port_changes << 3) - 40;
     __s32 vol_feat  = (__s32)(fs->pkt_count << 1) - 40;
-    __s32 udp_bias  = (__s32)fs->udp_count - (__s32)fs->tcp_count;
-    __s32 icmp_bias = (__s32)(fs->icmp_count << 2) - 20;
+    __s32 udp_bias  = (__s32)(fs->udp_count << 2) - (__s32)(fs->tcp_count << 2);
+    __s32 icmp_bias = (__s32)(fs->icmp_count << 3) - 20;
 
-    /* Summary features [0..15] */
     out_feat[0]  = v2_clamp_s8(rate_feat);
     out_feat[1]  = v2_clamp_s8(len_feat);
     out_feat[2]  = v2_clamp_s8(scan_feat);
@@ -411,7 +478,6 @@ static __always_inline void v2_flow_to_features(const struct v2_flow_state *fs,
     out_feat[14] = out_feat[6];
     out_feat[15] = out_feat[7];
 
-    /* Rolling 16-packet length history [16..31] + IAT history [32..47] + diffs [48..63] */
 #pragma unroll
     for (int i = 0; i < 16; i++) {
         __s8 l = fs->recent_lens[i];
@@ -420,24 +486,6 @@ static __always_inline void v2_flow_to_features(const struct v2_flow_state *fs,
         out_feat[32 + i] = t;
         out_feat[48 + i] = v2_clamp_s8((__s32)t - (__s32)l);
     }
-}
-
-static __always_inline void write_be64(__u8 *dst, __u64 v) {
-    dst[0] = (__u8)(v >> 56);
-    dst[1] = (__u8)(v >> 48);
-    dst[2] = (__u8)(v >> 40);
-    dst[3] = (__u8)(v >> 32);
-    dst[4] = (__u8)(v >> 24);
-    dst[5] = (__u8)(v >> 16);
-    dst[6] = (__u8)(v >> 8);
-    dst[7] = (__u8)(v);
-}
-
-static __always_inline __u32 read_be32(const __u8 *src) {
-    return ((__u32)src[0] << 24) |
-           ((__u32)src[1] << 16) |
-           ((__u32)src[2] << 8)  |
-           ((__u32)src[3]);
 }
 
 /* bpf_loop callback copying 2928-byte v2_model in 8-byte words during atomic OP_WEIGHT_DELTA. */
@@ -454,7 +502,7 @@ static long v2_copy_model_cb(__u64 idx, void *ctx) {
     return 0;
 }
 
-/* ==================== STAGE 0: Entry & Multi-Opcode Dispatcher ==================== */
+/* ==================== STAGE 0: Entry, Live Inline Defense & Multi-Opcode Dispatcher ==================== */
 SEC("xdp")
 int xdp_v2_entry(struct xdp_md *ctx) {
     void *data     = (void *)(long)BPF_CORE_READ(ctx, data);
@@ -487,8 +535,47 @@ int xdp_v2_entry(struct xdp_md *ctx) {
     }
 
     if (!is_v2) {
-        /* Track real passing L3/L4 traffic in per-flow temporal map */
-        v2_track_live_flow(ctx, ip);
+        /* Track real passing L3/L4 traffic and optionally enforce autonomous inline ML defense */
+        struct v2_flow_state *fs = v2_track_live_flow(ctx, ip);
+        if (!fs)
+            return XDP_PASS;
+
+        __u32 zero = 0;
+        struct v2_model_ctrl *gctrl = bpf_map_lookup_elem(&v2_ctrl_map, &zero);
+        if (!gctrl || !gctrl->inline_enforce)
+            return XDP_PASS;
+
+        __u32 stride = gctrl->eval_stride;
+        if (stride == 0)
+            stride = 8;
+
+        /* Re-classify live flow via 3-layer MLP every eval_stride packets */
+        if (fs->pkt_count >= stride && (fs->pkt_count % stride) == 0) {
+            struct v2_scratch *sc = bpf_map_lookup_elem(&v2_scratch_map, &zero);
+            __u32 mid = (__u32)(gctrl->inline_model_id & (V2_MAX_MODELS - 1));
+            struct v2_model_ctrl *mctrl = bpf_map_lookup_elem(&v2_ctrl_map, &mid);
+            if (sc && mctrl) {
+                sc->seq             = (__u32)fs->pkt_count;
+                sc->src_ip          = ip->saddr;
+                sc->src_port        = 0;
+                sc->ingress_ifindex = BPF_CORE_READ(ctx, ingress_ifindex);
+                sc->opcode          = V2_OP_INLINE_AUTO;
+                sc->model_id        = (__u8)mid;
+                sc->active_slot     = (__u8)(mctrl->active_slot & 1U);
+                sc->batch_len       = 1;
+                sc->batch_idx       = 0;
+                v2_flow_to_features(fs, sc->inputs[0]);
+                v2_inc_stat(V2_STAT_TAIL_CALLS);
+                bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
+            }
+        }
+
+        /* Fast-path cached autonomous verdict between re-classification strides */
+        if (fs->verdict == V2_VERDICT_DROP) {
+            v2_inc_stat(V2_STAT_INLINE_DROP);
+            return XDP_DROP;
+        }
+        v2_inc_stat(V2_STAT_INLINE_ALLOW);
         return XDP_PASS;
     }
 
@@ -505,15 +592,19 @@ int xdp_v2_entry(struct xdp_md *ctx) {
     v2_inc_stat(V2_STAT_RX_VALID);
     __u32 seq = bpf_ntohl(msg->seq);
     __u8  op  = msg->opcode;
+    __s8  zero_out[V2_OUT_DIM] = {};
 
-    /* Fast-path control opcodes handled directly in entry stage */
+    /* Fast-path unauthenticated read-only opcodes */
     if (op == V2_OP_PING) {
         __u64 now = bpf_ktime_get_ns();
         msg->ack    = msg->seq;
         msg->opcode = op | V2_OP_RESP_BIT;
         write_be64(&msg->body[0], now);
-        msg->body[8] = (__u8)(ctrl->active_slot & 1U);
-        msg->body[9] = V2_MAX_MODELS;
+        msg->body[8]  = (__u8)(ctrl->active_slot & 1U);
+        msg->body[9]  = V2_MAX_MODELS;
+        msg->body[10] = ctrl->inline_enforce;
+        msg->body[11] = ctrl->eval_stride;
+        msg->body[12] = ctrl->conf_threshold;
         v2_swap_and_csum(ctx, eth, ip, udp, msg);
         v2_inc_stat(V2_STAT_TX_OK);
         return XDP_TX;
@@ -529,18 +620,18 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         write_be64(&msg->body[32], v2_read_cpu_stat(V2_STAT_WEIGHT_UPDATE));
         write_be64(&msg->body[40], v2_read_cpu_stat(V2_STAT_FLOW_PACKETS));
         write_be64(&msg->body[48], v2_read_cpu_stat(V2_STAT_RING_EMIT));
+        write_be64(&msg->body[56], v2_read_cpu_stat(V2_STAT_INLINE_ALLOW));
+        write_be64(&msg->body[64], v2_read_cpu_stat(V2_STAT_INLINE_DROP));
         v2_swap_and_csum(ctx, eth, ip, udp, msg);
         v2_inc_stat(V2_STAT_TX_OK);
         return XDP_TX;
     }
 
+    /* SipHash-2-4 authenticated control opcodes */
     if (op == V2_OP_WEIGHT_DELTA) {
-        __u32 token   = read_be32(&msg->body[0]);
-        __u32 upd_seq = read_be32(&msg->body[4]);
-        __u8  neuron  = msg->body[8] & (V2_OUT_DIM - 1);
-        __s8  zero_out[V2_OUT_DIM] = {};
-
-        if (ctrl->auth_token == 0 || token != ctrl->auth_token || upd_seq <= ctrl->update_seq) {
+        __u32 upd_seq = 0;
+        __u8  neuron  = msg->body[12] & (V2_OUT_DIM - 1);
+        if (!v2_verify_control_mac(ctrl, msg, &upd_seq)) {
             v2_inc_stat(V2_STAT_AUTH_FAIL);
             v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
                           (__u8)model_id, (__u8)ctrl->active_slot, neuron, 0, zero_out);
@@ -559,17 +650,16 @@ int xdp_v2_entry(struct xdp_md *ctx) {
             return XDP_PASS;
         }
 
-        /* Copy active model to inactive slot via bpf_loop, apply signed delta, flip slot atomically */
         struct model_copy_ctx cctx = {
             .src = (const __u64 *)cur_m,
             .dst = (__u64 *)next_m,
         };
         bpf_loop(sizeof(struct v2_model) / 8, v2_copy_model_cb, &cctx, 0);
 
-        __s32 db3 = (__s32)read_be32(&msg->body[25]);
+        __s32 db3 = (__s32)read_be32(&msg->body[29]);
 #pragma unroll
         for (int j = 0; j < V2_H2_DIM; j++) {
-            __s32 nw = (__s32)next_m->w3[neuron][j] + (__s32)((__s8)msg->body[9 + j]);
+            __s32 nw = (__s32)next_m->w3[neuron][j] + (__s32)((__s8)msg->body[13 + j]);
             if (nw < -127)
                 nw = -127;
             else if (nw > 127)
@@ -590,6 +680,74 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         msg->opcode  = op | V2_OP_RESP_BIT;
         msg->body[0] = (__u8)next_slot;
         msg->body[1] = neuron;
+        v2_swap_and_csum(ctx, eth, ip, udp, msg);
+        v2_inc_stat(V2_STAT_TX_OK);
+        return XDP_TX;
+    }
+
+    if (op == V2_OP_POLICY_SET) {
+        __u32 upd_seq = 0;
+        if (!v2_verify_control_mac(ctrl, msg, &upd_seq)) {
+            v2_inc_stat(V2_STAT_AUTH_FAIL);
+            v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
+                          (__u8)model_id, (__u8)ctrl->active_slot, 0, 0, zero_out);
+            return XDP_DROP;
+        }
+
+        __u32 new_mask  = read_be32(&msg->body[12]);
+        __u8  new_en    = msg->body[16] ? 1 : 0;
+        __u8  new_str   = msg->body[17];
+        __u8  new_conf  = msg->body[18];
+        __u8  new_mid   = msg->body[19] & (V2_MAX_MODELS - 1);
+        if (new_str < 1)
+            new_str = 1;
+        else if (new_str > 64)
+            new_str = 64;
+
+        ctrl->policy_mask     = new_mask;
+        ctrl->inline_enforce  = new_en;
+        ctrl->eval_stride     = new_str;
+        ctrl->conf_threshold  = new_conf;
+        ctrl->inline_model_id = new_mid;
+        ctrl->update_seq      = upd_seq;
+        v2_inc_stat(V2_STAT_POLICY_SET);
+
+        v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_POLICY_SET, op,
+                      (__u8)model_id, (__u8)ctrl->active_slot, new_en, new_conf, zero_out);
+
+        msg->ack     = msg->seq;
+        msg->opcode  = op | V2_OP_RESP_BIT;
+        msg->body[0] = new_en;
+        msg->body[1] = new_str;
+        msg->body[2] = new_conf;
+        msg->body[3] = new_mid;
+        v2_swap_and_csum(ctx, eth, ip, udp, msg);
+        v2_inc_stat(V2_STAT_TX_OK);
+        return XDP_TX;
+    }
+
+    if (op == V2_OP_FLOW_RESET) {
+        __u32 upd_seq = 0;
+        if (!v2_verify_control_mac(ctrl, msg, &upd_seq)) {
+            v2_inc_stat(V2_STAT_AUTH_FAIL);
+            v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
+                          (__u8)model_id, (__u8)ctrl->active_slot, 0, 0, zero_out);
+            return XDP_DROP;
+        }
+
+        __u32 target_ip = *(__u32 *)&msg->body[12];
+        if (target_ip == 0)
+            target_ip = ip->saddr;
+        bpf_map_delete_elem(&v2_flow_map, &target_ip);
+        ctrl->update_seq = upd_seq;
+        v2_inc_stat(V2_STAT_FLOW_RESET);
+
+        v2_emit_event(target_ip, udp->source, seq, V2_ACT_FLOW_RESET, op,
+                      (__u8)model_id, (__u8)ctrl->active_slot, 0, 255, zero_out);
+
+        msg->ack     = msg->seq;
+        msg->opcode  = op | V2_OP_RESP_BIT;
+        msg->body[0] = 1;
         v2_swap_and_csum(ctx, eth, ip, udp, msg);
         v2_inc_stat(V2_STAT_TX_OK);
         return XDP_TX;
@@ -651,7 +809,6 @@ int xdp_v2_entry(struct xdp_md *ctx) {
             sc->flow_port_changes = 0;
         }
     } else {
-        /* Copy up to 4 x 64-byte feature vectors from packet body into scratchpad */
         for (int b = 0; b < V2_MAX_BATCH; b++) {
             if ((__u8)b >= blen)
                 break;
@@ -760,7 +917,7 @@ int xdp_v2_layer2(struct xdp_md *ctx) {
     return XDP_PASS;
 }
 
-/* ==================== STAGE 3: Layer 3 (16 -> 8 + Softmax) + Policy/Reply ==================== */
+/* ==================== STAGE 3: Layer 3 (16 -> 8 + Softmax) + Inline Defense / Reply ==================== */
 SEC("xdp")
 int xdp_v2_layer3(struct xdp_md *ctx) {
     __u32 zero = 0;
@@ -786,6 +943,36 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
     __u8 conf = 0;
     v2_eval_l3_and_softmax(m, luts, sc->h2, out, &pred, &conf);
 
+    /* Autonomous inline defense verdict for live background traffic */
+    if (sc->opcode == V2_OP_INLINE_AUTO) {
+        struct v2_model_ctrl *gctrl = bpf_map_lookup_elem(&v2_ctrl_map, &zero);
+        __u32 pmask = gctrl ? gctrl->policy_mask : ctrl->policy_mask;
+        __u8  cth   = gctrl ? gctrl->conf_threshold : ctrl->conf_threshold;
+        __u32 fip   = sc->src_ip;
+        struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &fip);
+
+        if ((pmask & (1U << pred)) && conf >= cth) {
+            if (fs) {
+                fs->verdict   = V2_VERDICT_DROP;
+                fs->last_pred = pred;
+                fs->last_conf = conf;
+            }
+            v2_inc_stat(V2_STAT_INLINE_DROP);
+            v2_emit_event(fip, 0, sc->seq, V2_ACT_INLINE_DROP, sc->opcode,
+                          sc->model_id, sc->active_slot, pred, conf, out);
+            return XDP_DROP;
+        }
+        if (fs) {
+            fs->verdict   = V2_VERDICT_ALLOW;
+            fs->last_pred = pred;
+            fs->last_conf = conf;
+        }
+        v2_inc_stat(V2_STAT_INLINE_ALLOW);
+        v2_emit_event(fip, 0, sc->seq, V2_ACT_INLINE_ALLOW, sc->opcode,
+                      sc->model_id, sc->active_slot, pred, conf, out);
+        return XDP_PASS;
+    }
+
 #pragma unroll
     for (int o = 0; o < V2_OUT_DIM; o++) {
         sc->batch_outs[b][o] = out[o];
@@ -793,7 +980,6 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
     sc->batch_preds[b] = pred;
     sc->batch_confs[b] = conf;
 
-    /* Loop back to Stage 1 for remaining vectors in a batched packet */
     if (sc->batch_idx + 1 < sc->batch_len && sc->batch_idx + 1 < V2_MAX_BATCH) {
         sc->batch_idx++;
         v2_inc_stat(V2_STAT_TAIL_CALLS);
@@ -802,7 +988,6 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         return XDP_PASS;
     }
 
-    /* ML-driven XDP verdict enforcement */
     if (sc->opcode == V2_OP_POLICY_ENFORCE && (ctrl->policy_mask & (1U << pred))) {
         v2_inc_stat(V2_STAT_POLICY_DROP);
         v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_POLICY_DROP,
@@ -828,7 +1013,6 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
     msg->model_id  = sc->model_id;
     msg->batch_len = sc->batch_len;
 
-    /* Pack up to 4 x 16-byte result slots into body[0..63] */
     for (int i = 0; i < V2_MAX_BATCH; i++) {
         if ((__u8)i >= sc->batch_len)
             break;

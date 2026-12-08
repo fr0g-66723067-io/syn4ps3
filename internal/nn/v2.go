@@ -351,6 +351,10 @@ func TrainV2AndQuantize(seed int64, epochs int) (V2TrainReport, error) {
 	}
 	trainSet := GenerateV2Dataset(seed, 100)
 	testSet := GenerateV2Dataset(seed+1, 25)
+	return trainV2OnDataset(seed, epochs, trainSet, testSet)
+}
+
+func trainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2TrainReport, error) {
 
 	rng := rand.New(rand.NewSource(seed + 99))
 	var fm floatV2MLP

@@ -26,6 +26,8 @@ const (
 	V2OpPing          uint8 = 0x05
 	V2OpStats         uint8 = 0x06
 	V2OpWeightDelta   uint8 = 0x07
+	V2OpPolicySet     uint8 = 0x08
+	V2OpFlowReset     uint8 = 0x09
 	V2OpRespBit       uint8 = 0x80
 )
 
@@ -73,6 +75,8 @@ type V2StatsPayload struct {
 	WeightUpdate uint64
 	FlowPackets  uint64
 	RingEmit     uint64
+	InlineAllow  uint64
+	InlineDrop   uint64
 }
 
 func (f V2Frame) MarshalBinary() []byte {
@@ -188,7 +192,7 @@ func NewV2Stats(seq uint32, modelID uint8) V2Frame {
 	}
 }
 
-func NewV2WeightDelta(seq uint32, modelID uint8, authToken, updateSeq uint32, neuron uint8, dw3 [16]int8, db3 int32) V2Frame {
+func NewV2WeightDelta(seq uint32, modelID uint8, k0, k1 uint64, updateSeq uint32, neuron uint8, dw3 [16]int8, db3 int32) V2Frame {
 	f := V2Frame{
 		Magic:    V2Magic,
 		Version:  V2Version,
@@ -197,13 +201,51 @@ func NewV2WeightDelta(seq uint32, modelID uint8, authToken, updateSeq uint32, ne
 		BatchLen: 1,
 		Seq:      seq,
 	}
-	binary.BigEndian.PutUint32(f.Body[0:4], authToken)
-	binary.BigEndian.PutUint32(f.Body[4:8], updateSeq)
-	f.Body[8] = neuron & (V2OutDim - 1)
+	binary.BigEndian.PutUint32(f.Body[8:12], updateSeq)
+	f.Body[12] = neuron & (V2OutDim - 1)
 	for j := 0; j < 16; j++ {
-		f.Body[9+j] = byte(dw3[j])
+		f.Body[13+j] = byte(dw3[j])
 	}
-	binary.BigEndian.PutUint32(f.Body[25:29], uint32(db3))
+	binary.BigEndian.PutUint32(f.Body[29:33], uint32(db3))
+	SignV2Control(k0, k1, &f)
+	return f
+}
+
+func NewV2PolicySet(seq uint32, modelID uint8, k0, k1 uint64, updateSeq, policyMask uint32, inlineEnforce bool, evalStride, confThreshold, inlineModelID uint8) V2Frame {
+	f := V2Frame{
+		Magic:    V2Magic,
+		Version:  V2Version,
+		Opcode:   V2OpPolicySet,
+		ModelID:  modelID & (V2MaxModels - 1),
+		BatchLen: 1,
+		Seq:      seq,
+	}
+	binary.BigEndian.PutUint32(f.Body[8:12], updateSeq)
+	binary.BigEndian.PutUint32(f.Body[12:16], policyMask)
+	if inlineEnforce {
+		f.Body[16] = 1
+	}
+	f.Body[17] = evalStride
+	f.Body[18] = confThreshold
+	f.Body[19] = inlineModelID & (V2MaxModels - 1)
+	SignV2Control(k0, k1, &f)
+	return f
+}
+
+func NewV2FlowReset(seq uint32, modelID uint8, k0, k1 uint64, updateSeq uint32, targetIP net.IP) V2Frame {
+	f := V2Frame{
+		Magic:    V2Magic,
+		Version:  V2Version,
+		Opcode:   V2OpFlowReset,
+		ModelID:  modelID & (V2MaxModels - 1),
+		BatchLen: 1,
+		Seq:      seq,
+	}
+	binary.BigEndian.PutUint32(f.Body[8:12], updateSeq)
+	if ip4 := targetIP.To4(); ip4 != nil {
+		copy(f.Body[12:16], ip4)
+	}
+	SignV2Control(k0, k1, &f)
 	return f
 }
 
@@ -253,5 +295,7 @@ func (f V2Frame) DecodeStats() V2StatsPayload {
 		WeightUpdate: binary.BigEndian.Uint64(f.Body[32:40]),
 		FlowPackets:  binary.BigEndian.Uint64(f.Body[40:48]),
 		RingEmit:     binary.BigEndian.Uint64(f.Body[48:56]),
+		InlineAllow:  binary.BigEndian.Uint64(f.Body[56:64]),
+		InlineDrop:   binary.BigEndian.Uint64(f.Body[64:72]),
 	}
 }

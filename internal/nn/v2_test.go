@@ -20,3 +20,19 @@ func TestTrainV2AndQuantizeAccuracy(t *testing.T) {
 		t.Fatalf("expected 16 balanced eval samples (2 per class), got %d", len(rep.EvalSubset))
 	}
 }
+
+func TestTrainV2FlowCalibratedAccuracy(t *testing.T) {
+	rep, err := TrainV2FlowCalibrated(4242, 220)
+	if err != nil {
+		t.Fatalf("TrainV2FlowCalibrated: %v", err)
+	}
+	t.Logf("v2 flow-calibrated 64->32->16->8: float_acc=%.2f%% quant_acc=%.2f%% shifts=(%d,%d,%d)",
+		rep.FloatAccuracy*100, rep.QuantAccuracy*100, rep.Model.Shift1, rep.Model.Shift2, rep.Model.Shift3)
+
+	if rep.FloatAccuracy < 0.95 {
+		t.Fatalf("flow float accuracy too low: %.2f%%", rep.FloatAccuracy*100)
+	}
+	if rep.QuantAccuracy < 0.95 {
+		t.Fatalf("flow quantized accuracy too low: %.2f%%", rep.QuantAccuracy*100)
+	}
+}

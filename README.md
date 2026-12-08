@@ -19,7 +19,13 @@ CPU-only Linux eBPF CO-RE XDP + Go neural inference engine running quantized fix
   - `OP_POLICY_ENFORCE` (`0x03`): ML-driven XDP verdict — drops matching predicted classes (`policy_mask`) directly via `XDP_DROP`.
   - `OP_FLOW_INFER` (`0x04`): extracts live 64-feature temporal windows (EWMA IAT, packet sizes, port transitions, 16-packet rolling history) tracked from passing L3/L4 traffic in `v2_flow_map` and classifies real flows inside XDP.
   - `OP_PING` (`0x05`) & `OP_STATS` (`0x06`): in-band kernel timestamp & counter queries answered directly via `XDP_TX`.
-  - `OP_WEIGHT_DELTA` (`0x07`): authenticated, replay-protected (`auth_token` + monotonic `update_seq`) in-band online micro-updates that copy the active model to the inactive slot via `bpf_loop`, apply signed Layer-3 weight/bias deltas, and flip `active_slot` atomically in XDP.
+  - **SipHash-2-4 cryptographically authenticated control opcodes** (128-bit secret key + 64-bit keyed MAC + monotonic `update_seq` replay guard):
+    - `OP_WEIGHT_DELTA` (`0x07`): copies active model to inactive slot via `bpf_loop`, applies signed Layer-3 weight/bias deltas, and flips `active_slot` atomically in XDP.
+    - `OP_POLICY_SET` (`0x08`): dynamically toggles autonomous inline defense (`inline_enforce`), re-classification stride (`eval_stride`), confidence threshold (`conf_threshold`), `policy_mask`, and `inline_model_id` in-band.
+    - `OP_FLOW_RESET` (`0x09`): deletes a target IP's flow entry from `v2_flow_map` to unblock a dropped flow live on the wire.
+- **Autonomous inline live-flow defense & closed-loop adaptation**:
+  - When `inline_enforce` is active, passing background traffic is periodically tail-called through the flow-calibrated 3-layer MLP (`v2-train-flow` → `testdata/v2_flow_model.json`), autonomously `XDP_DROP`ping malicious flows (e.g. live port-scan bursts) while passing benign traffic (`v2-flows` inspects live verdicts).
+  - `v2-adapt` closes the loop: watches `v2_events_rb` asynchronously and pushes SipHash-2-4 authenticated `OP_WEIGHT_DELTA` frames back to XDP upon alert triggers.
 
 ## Build, Verify, Test & Benchmark
 

@@ -66,15 +66,27 @@ func TestXDPV2TailCallSuite(t *testing.T) {
 		t.Fatalf("init model 1: %v", err)
 	}
 
-	const authTok = uint32(0x11223344)
+	k0, k1, err := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	if err != nil {
+		t.Fatalf("ParseHexKey128: %v", err)
+	}
 	// Set policy_mask on model 0 to drop class 1 (burst_ddos)
 	c0Key := uint32(0)
-	c0Val := xdpv2V2ModelCtrl{ActiveSlot: 0, PolicyMask: 1 << 1, AuthToken: authTok}
+	c0Val := xdpv2V2ModelCtrl{
+		ActiveSlot:    0,
+		PolicyMask:    1 << 1,
+		InlineEnforce: 0,
+		EvalStride:    8,
+		ConfThreshold: 80,
+		InlineModelId: 0,
+		AuthK0:        k0,
+		AuthK1:        k1,
+	}
 	if err := objs.V2CtrlMap.Update(&c0Key, &c0Val, ebpf.UpdateAny); err != nil {
 		t.Fatalf("init ctrl 0: %v", err)
 	}
 	c1Key := uint32(1)
-	c1Val := xdpv2V2ModelCtrl{ActiveSlot: 0, PolicyMask: 0, AuthToken: authTok}
+	c1Val := xdpv2V2ModelCtrl{ActiveSlot: 0, PolicyMask: 0, AuthK0: k0, AuthK1: k1}
 	if err := objs.V2CtrlMap.Update(&c1Key, &c1Val, ebpf.UpdateAny); err != nil {
 		t.Fatalf("init ctrl 1: %v", err)
 	}
@@ -190,23 +202,29 @@ func TestXDPV2TailCallSuite(t *testing.T) {
 		t.Fatalf("OP_POLICY_ENFORCE class 0: got ret=%d want XDP_TX (%d)", ret, xdpTx)
 	}
 
-	// 5. OP_WEIGHT_DELTA: bad token -> XDP_DROP; valid token -> atomic slot flip; replay seq -> XDP_DROP!
+	// 5. SipHash-2-4 OP_WEIGHT_DELTA: wrong key -> XDP_DROP; tampered payload -> XDP_DROP; valid key -> atomic slot flip; replay -> XDP_DROP!
 	var dw3 [16]int8
-	ret, _ = runPkt(wire.NewV2WeightDelta(7, 0, 0xDEADBEEF, 1, 7, dw3, 50000))
+	ret, _ = runPkt(wire.NewV2WeightDelta(7, 0, k0^1, k1, 1, 7, dw3, 50000))
 	if ret != xdpDrop {
-		t.Fatalf("bad auth delta: got ret=%d want XDP_DROP", ret)
+		t.Fatalf("wrong SipHash key delta: got ret=%d want XDP_DROP", ret)
 	}
-	// Huge positive bias delta on class 7 forces class 7 to win for cls0Sample!
-	ret, out = runPkt(wire.NewV2WeightDelta(8, 0, authTok, 1, 7, dw3, 500000))
+	tampered := wire.NewV2WeightDelta(7, 0, k0, k1, 1, 7, dw3, 50000)
+	tampered.Body[30] ^= 0x01 // flip 1 bit after signing
+	ret, _ = runPkt(tampered)
+	if ret != xdpDrop {
+		t.Fatalf("tampered SipHash delta: got ret=%d want XDP_DROP", ret)
+	}
+	// Valid SipHash-2-4 signed delta forces class 7 to win for cls0Sample!
+	ret, out = runPkt(wire.NewV2WeightDelta(8, 0, k0, k1, 1, 7, dw3, 500000))
 	if ret != xdpTx {
-		t.Fatalf("valid auth delta: got ret=%d want XDP_TX", ret)
+		t.Fatalf("valid SipHash delta: got ret=%d want XDP_TX", ret)
 	}
 	resp, _ = wire.UnmarshalV2(out[42:])
 	if resp.Body[0] != 1 { // new active_slot == 1
 		t.Fatalf("expected active_slot=1 after delta, got %d", resp.Body[0])
 	}
 	// Replay of update_seq=1 must be dropped!
-	ret, _ = runPkt(wire.NewV2WeightDelta(9, 0, authTok, 1, 7, dw3, 500000))
+	ret, _ = runPkt(wire.NewV2WeightDelta(9, 0, k0, k1, 1, 7, dw3, 500000))
 	if ret != xdpDrop {
 		t.Fatalf("replayed delta seq: got ret=%d want XDP_DROP", ret)
 	}
@@ -222,7 +240,21 @@ func TestXDPV2TailCallSuite(t *testing.T) {
 			afterItem.PredClass, afterItem.ActiveSlot, afterItem.Logits)
 	}
 
-	// 6. VerifyV2All kernel verifier proofs
+	// 6. SipHash-2-4 OP_POLICY_SET & OP_FLOW_RESET
+	ret, out = runPkt(wire.NewV2PolicySet(11, 0, k0, k1, 2, 0x06, true, 6, 60, 0))
+	if ret != xdpTx {
+		t.Fatalf("OP_POLICY_SET: got ret=%d want XDP_TX", ret)
+	}
+	resp, _ = wire.UnmarshalV2(out[42:])
+	if resp.Body[0] != 1 || resp.Body[1] != 6 || resp.Body[2] != 60 {
+		t.Fatalf("OP_POLICY_SET resp mismatch: %v", resp.Body[:4])
+	}
+	ret, out = runPkt(wire.NewV2FlowReset(12, 0, k0, k1, 3, srcIP))
+	if ret != xdpTx {
+		t.Fatalf("OP_FLOW_RESET: got ret=%d want XDP_TX", ret)
+	}
+
+	// 7. VerifyV2All kernel verifier proofs
 	vrep, err := VerifyV2All()
 	if err != nil || len(vrep.Programs) != 4 {
 		t.Fatalf("VerifyV2All failed: rep=%+v err=%v", vrep, err)

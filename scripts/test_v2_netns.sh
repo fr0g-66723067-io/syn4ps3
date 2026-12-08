@@ -14,6 +14,8 @@ VETH_TX="veth-v2-tx"
 VETH_RX="veth-v2-rx"
 IP_TX="10.99.4.1"
 IP_RX="10.99.4.2"
+AUTH_KEY="000102030405060708090a0b0c0d0e0f"
+BAD_KEY="ffffffffffffffffffffffffffffffff"
 BPFFS_MNT="/run/syn4ps3-v2-bpffs-$$"
 PIN_DIR="${BPFFS_MNT}/maps"
 XDP_MODE="${XDP_MODE:-driver}"
@@ -22,6 +24,7 @@ STUB_LOG="$(mktemp /tmp/syn4ps3-v2-stub.XXXXXX.log)"
 STUB_READY="/tmp/syn4ps3-v2-stub-ready-$$"
 SERVE_PID=""
 STUB_PID=""
+ADAPT_PID=""
 
 if [[ ! -x "${BIN}" ]]; then
     echo "error: ${BIN} not found; run 'make build' first" >&2
@@ -30,7 +33,7 @@ fi
 
 cleanup() {
     local rc=$?
-    for pid in "${SERVE_PID}" "${STUB_PID}"; do
+    for pid in "${ADAPT_PID}" "${SERVE_PID}" "${STUB_PID}"; do
         if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
             kill -TERM "${pid}" 2>/dev/null || true
             wait "${pid}" 2>/dev/null || true
@@ -58,7 +61,7 @@ mount -t bpf bpffs "${BPFFS_MNT}"
 ip netns del "${NS_TX}" 2>/dev/null || true
 ip netns del "${NS_RX}" 2>/dev/null || true
 
-echo "[1/8] Setting up v2 namespaces (${NS_TX} <-> ${NS_RX}) and attaching 4-stage tail-call XDP engine (mode=${XDP_MODE})..."
+echo "[1/10] Setting up v2 namespaces (${NS_TX} <-> ${NS_RX}) and attaching 4-stage tail-call XDP engine (3 models, mode=${XDP_MODE})..."
 ip netns add "${NS_TX}"
 ip netns add "${NS_RX}"
 ip link add "${VETH_TX}" type veth peer name "${VETH_RX}"
@@ -84,8 +87,9 @@ ip netns exec "${NS_RX}" "${BIN}" v2-serve \
     --mode "${XDP_MODE}" \
     --model0 "${ROOT_DIR}/testdata/v2_weights_0.json" \
     --model1 "${ROOT_DIR}/testdata/v2_weights_1.json" \
+    --model2 "${ROOT_DIR}/testdata/v2_flow_model.json" \
     --policy-mask 0x02 \
-    --auth-token 0x53594E35 \
+    --auth-key "${AUTH_KEY}" \
     --pin-dir "${PIN_DIR}" >"${SERVE_LOG}" 2>&1 &
 SERVE_PID=$!
 
@@ -96,120 +100,144 @@ for _ in $(seq 1 50); do
 done
 [[ -e "${PIN_DIR}/v2_stats_map" ]] || { echo "error: timed out waiting for v2 maps" >&2; exit 1; }
 
-echo "[2/8] Testing in-band control opcodes (OP_PING, OP_STATS) answered directly by XDP..."
+echo "[2/10] Testing in-band control opcodes (OP_PING, OP_STATS) answered directly by XDP..."
 ip netns exec "${NS_TX}" "${BIN}" v2-send --addr "${IP_RX}:9998" --op ping --model-id 0
 ip netns exec "${NS_TX}" "${BIN}" v2-send --addr "${IP_RX}:9998" --op stats --model-id 0
 
-echo "[3/8] Verifying 3-layer residual GELU MLP (64->32->16->8, 2,688 MACs) + multi-model routing..."
+echo "[3/10] Verifying 3-layer residual GELU MLP (64->32->16->8, 2,688 MACs) + multi-model routing..."
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
-    --addr "${IP_RX}:9998" \
-    --op infer \
-    --model-id 0 \
+    --addr "${IP_RX}:9998" --op infer --model-id 0 \
     --samples "${ROOT_DIR}/testdata/v2_samples.json" \
     --weights "${ROOT_DIR}/testdata/v2_weights_0.json"
 
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
-    --addr "${IP_RX}:9998" \
-    --op infer \
-    --model-id 1 \
-    --sample-idx 0 \
+    --addr "${IP_RX}:9998" --op infer --model-id 1 --sample-idx 0 \
     --samples "${ROOT_DIR}/testdata/v2_samples.json" \
     --weights "${ROOT_DIR}/testdata/v2_weights_1.json"
 
-echo "[4/8] Verifying 4x batched inference (OP_BATCH_INFER = 10,752 MACs across 12 tail calls in 1 UDP packet)..."
+echo "[4/10] Verifying 4x batched inference (OP_BATCH_INFER = 10,752 MACs across 12 tail calls in 1 UDP packet)..."
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
-    --addr "${IP_RX}:9998" \
-    --op batch \
-    --batch-len 4 \
-    --model-id 0 \
+    --addr "${IP_RX}:9998" --op batch --batch-len 4 --model-id 0 \
     --samples "${ROOT_DIR}/testdata/v2_samples.json" \
     --weights "${ROOT_DIR}/testdata/v2_weights_0.json"
 
-echo "[5/8] Verifying ML-driven XDP verdict enforcement (OP_POLICY_ENFORCE: drop class 1 burst_ddos, allow class 0)..."
-# Find first index with label=0 and label=1 in testdata/v2_samples.json
+echo "[5/10] Verifying explicit OP_POLICY_ENFORCE (drop class 1 burst_ddos, allow class 0)..."
 IDX_CLS0="$(python3 -c 'import json; s=json.load(open("'"${ROOT_DIR}/testdata/v2_samples.json"'")); print(next(i for i,x in enumerate(s) if x["label"]==0))')"
 IDX_CLS1="$(python3 -c 'import json; s=json.load(open("'"${ROOT_DIR}/testdata/v2_samples.json"'")); print(next(i for i,x in enumerate(s) if x["label"]==1))')"
 
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
-    --addr "${IP_RX}:9998" \
-    --op policy \
-    --model-id 0 \
-    --sample-idx "${IDX_CLS0}" \
+    --addr "${IP_RX}:9998" --op policy --model-id 0 --sample-idx "${IDX_CLS0}" \
     --samples "${ROOT_DIR}/testdata/v2_samples.json"
 
 if ip netns exec "${NS_TX}" "${BIN}" v2-send \
-    --addr "${IP_RX}:9998" \
-    --op policy \
-    --model-id 0 \
-    --sample-idx "${IDX_CLS1}" \
-    --retries 1 \
-    --timeout 120ms \
+    --addr "${IP_RX}:9998" --op policy --model-id 0 --sample-idx "${IDX_CLS1}" \
+    --retries 1 --timeout 120ms \
     --samples "${ROOT_DIR}/testdata/v2_samples.json" >/dev/null 2>&1; then
-    echo "error: expected policy_mask=0x02 to XDP_DROP class 1 sample, but got reply" >&2
+    echo "error: expected policy_mask=0x02 to XDP_DROP class 1 sample" >&2
     exit 1
 fi
-echo "  confirmed XDP_DROP on class 1 (burst_ddos) via OP_POLICY_ENFORCE"
+echo "  confirmed XDP_DROP on class 1 (burst_ddos)"
 
-echo "[6/8] Generating live background traffic and verifying temporal flow extraction (OP_FLOW_INFER)..."
-ip netns exec "${NS_TX}" ping -c 5 -i 0.02 "${IP_RX}" >/dev/null
-ip netns exec "${NS_TX}" python3 -c '
-import socket
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-for p in range(12000, 12015):
-    s.sendto(b"A"*64, ("'"${IP_RX}"'", p))
-'
-flow_out="$(ip netns exec "${NS_TX}" "${BIN}" v2-send --addr "${IP_RX}:9998" --op flow --model-id 0)"
-echo "  ${flow_out}"
-if grep -q "flow_pkts=0 " <<<"${flow_out}"; then
-    echo "error: expected live flow_pkts > 0" >&2
-    exit 1
-fi
-
-echo "[7/8] Verifying authenticated in-band online micro-update (OP_WEIGHT_DELTA) + replay guard + v2 ringbuf watch..."
-RB_LOG="$(mktemp /tmp/syn4ps3-v2-rb.XXXXXX.jsonl)"
-ip netns exec "${NS_RX}" "${BIN}" v2-watch --pin-dir "${PIN_DIR}" --count 3 --timeout 5s --json >"${RB_LOG}" &
-WATCH_PID=$!
-sleep 0.1
-
-# Bad token must be dropped
+echo "[6/10] Verifying SipHash-2-4 authenticated OP_WEIGHT_DELTA + replay guard..."
 if ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op delta --model-id 0 \
-    --auth-token 0xDEADBEEF --update-seq 1 --neuron 7 --bias-delta 500000 \
+    --auth-key "${BAD_KEY}" --update-seq 1 --neuron 7 --bias-delta 500000 \
     --retries 0 --timeout 120ms >/dev/null 2>&1; then
-    echo "error: bad auth token should have been dropped" >&2
+    echo "error: wrong SipHash key should have been dropped" >&2
     exit 1
 fi
 
-# Valid token flips slot 0 -> 1 atomically in XDP
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op delta --model-id 0 \
-    --auth-token 0x53594E35 --update-seq 1 --neuron 7 --bias-delta 500000
+    --auth-key "${AUTH_KEY}" --update-seq 1 --neuron 7 --bias-delta 500000
 
-# Replay of update_seq=1 must be dropped
 if ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op delta --model-id 0 \
-    --auth-token 0x53594E35 --update-seq 1 --neuron 7 --bias-delta 500000 \
+    --auth-key "${AUTH_KEY}" --update-seq 1 --neuron 7 --bias-delta 500000 \
     --retries 0 --timeout 120ms >/dev/null 2>&1; then
     echo "error: replayed update_seq=1 should have been dropped" >&2
     exit 1
 fi
 
-# Post-update inference on class 0 sample now shifts to class 7 (crypto_miner) on slot=1
 post_delta="$(ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op infer --model-id 0 \
     --sample-idx "${IDX_CLS0}" --samples "${ROOT_DIR}/testdata/v2_samples.json")"
 echo "  post-delta infer: ${post_delta}"
-grep -q "slot=1" <<<"${post_delta}" || { echo "error: expected slot=1 after OP_WEIGHT_DELTA" >&2; exit 1; }
-grep -q "pred=7(crypto_miner)" <<<"${post_delta}" || { echo "error: expected pred=7 after bias delta" >&2; exit 1; }
+grep -q "slot=1" <<<"${post_delta}"
+grep -q "pred=7(crypto_miner)" <<<"${post_delta}"
 
-wait "${WATCH_PID}"
-echo "  v2 ringbuf streamed $(wc -l < "${RB_LOG}") events (sample: $(head -n1 "${RB_LOG}"))"
-rm -f "${RB_LOG}"
+echo "[7/10] Enabling autonomous inline XDP flow defense via SipHash OP_POLICY_SET (model2=flow-calibrated, mask=0x06)..."
+ip netns exec "${NS_TX}" "${BIN}" v2-send \
+    --addr "${IP_RX}:9998" --op policy-set --model-id 0 \
+    --auth-key "${AUTH_KEY}" --update-seq 2 \
+    --policy-mask 0x06 --inline-enforce --eval-stride 6 --conf-threshold 50 --inline-model-id 2
 
-echo "[8/8] Benchmarking v2 3-layer tail-call MLP (single vs 4x batched = 10,752 MACs/pkt)..."
+# Benign steady pings (30ms interval) must classify as benign_web and PASS cleanly!
+ip netns exec "${NS_TX}" ping -c 8 -i 0.03 -W 1 "${IP_RX}" >/dev/null
+echo "  benign steady ICMP flow (8 pings) PASSED autonomous inline ML check:"
+ip netns exec "${NS_RX}" "${BIN}" v2-flows --pin-dir "${PIN_DIR}"
+
+echo "[8/10] Launching live port-scan burst + closed-loop v2-adapt controller (Observe ringbuf -> SipHash OP_WEIGHT_DELTA)..."
+# Reset flow state first via SipHash OP_FLOW_RESET so the scan starts fresh
+ip netns exec "${NS_TX}" "${BIN}" v2-send \
+    --addr "${IP_RX}:9998" --op flow-reset --model-id 0 \
+    --auth-key "${AUTH_KEY}" --update-seq 3 --target-ip "${IP_TX}"
+
+ADAPT_LOG="$(mktemp /tmp/syn4ps3-v2-adapt.XXXXXX.log)"
+# Run v2-adapt in NS_TX (needs UDP reachability to IP_RX:9998) reading shared bpffs PIN_DIR!
+ip netns exec "${NS_TX}" "${BIN}" v2-adapt \
+    --pin-dir "${PIN_DIR}" \
+    --addr "${IP_RX}:9998" \
+    --auth-key "${AUTH_KEY}" \
+    --model-id 1 \
+    --trigger-action inline_drop \
+    --target-neuron 2 \
+    --bias-delta 150000 \
+    --start-update-seq 10 \
+    --max-updates 1 \
+    --timeout 8s >"${ADAPT_LOG}" 2>&1 &
+ADAPT_PID=$!
+sleep 0.15
+
+# Fire a real live multi-port UDP scan burst from NS_TX to NS_RX
+ip netns exec "${NS_TX}" python3 -c '
+import socket, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for p in range(15000, 15025):
+    s.sendto(b"P"*32, ("'"${IP_RX}"'", p))
+    time.sleep(0.0004)
+'
+
+wait "${ADAPT_PID}"
+ADAPT_PID=""
+echo "  closed-loop controller output:"
+cat "${ADAPT_LOG}"
+rm -f "${ADAPT_LOG}"
+
+flows_after_scan="$(ip netns exec "${NS_RX}" "${BIN}" v2-flows --pin-dir "${PIN_DIR}")"
+echo "  flow table after autonomous inline drop:"
+echo "  ${flows_after_scan}"
+grep -q "verdict=DROP" <<<"${flows_after_scan}" || { echo "error: expected verdict=DROP on port-scan flow" >&2; exit 1; }
+
+# Verify subsequent ping from the blocked flow IS DROPPED autonomously by XDP!
+if ip netns exec "${NS_TX}" ping -c 2 -i 0.05 -W 1 "${IP_RX}" >/dev/null 2>&1; then
+    echo "error: expected blocked flow to be dropped by XDP, but ping succeeded" >&2
+    exit 1
+fi
+echo "  confirmed live pings from blocked scanner IP are autonomously XDP_DROPped!"
+
+echo "[9/10] Unblocking flow live via SipHash OP_FLOW_RESET and verifying connectivity restores immediately..."
+ip netns exec "${NS_TX}" "${BIN}" v2-send \
+    --addr "${IP_RX}:9998" --op flow-reset --model-id 0 \
+    --auth-key "${AUTH_KEY}" --update-seq 4 --target-ip "${IP_TX}"
+
+ip netns exec "${NS_TX}" ping -c 2 -i 0.05 -W 1 "${IP_RX}" >/dev/null
+echo "  connectivity restored immediately after SipHash OP_FLOW_RESET"
+
+echo "[10/10] Benchmarking v2 3-layer tail-call MLP (single vs 4x batched = 10,752 MACs/pkt)..."
 ip netns exec "${NS_TX}" "${BIN}" v2-bench --label "v2-3layer-b1" --addr "${IP_RX}:9998" --count 1000 --warmup 50 --batch-len 1 --samples "${ROOT_DIR}/testdata/v2_samples.json"
 ip netns exec "${NS_TX}" "${BIN}" v2-bench --label "v2-3layer-b4" --addr "${IP_RX}:9998" --count 1000 --warmup 50 --batch-len 4 --samples "${ROOT_DIR}/testdata/v2_samples.json"
 
 echo "--- final v2 kernel stats ---"
 ip netns exec "${NS_RX}" "${BIN}" v2-stats --pin-dir "${PIN_DIR}"
-echo "ALL V2 SCALABLE XDP ENGINE CHECKS PASSED (mode=${XDP_MODE})"
+echo "ALL V2 AUTONOMOUS INLINE-DEFENSE & SIPHASH CHECKS PASSED (mode=${XDP_MODE})"
