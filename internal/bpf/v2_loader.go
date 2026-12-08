@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -42,6 +43,8 @@ const (
 	v2StatFlowReset    uint32 = 13
 	v2StatSwarmDisp    uint32 = 14
 	v2StatSwarmRej     uint32 = 15
+	v2StatPluginCall   uint32 = 16
+	v2StatPluginMiss   uint32 = 17
 
 	v2EventSize      = 32
 	v2SwarmEventSize = 216
@@ -91,6 +94,8 @@ type V2Stats struct {
 	FlowReset     uint64 `json:"flow_reset"`
 	SwarmDispatch uint64 `json:"swarm_dispatch"`
 	SwarmReject   uint64 `json:"swarm_reject"`
+	PluginCalls   uint64 `json:"plugin_calls"`
+	PluginMisses  uint64 `json:"plugin_misses"`
 }
 
 // SwarmEvent is a decoded 216-byte binary dispatch record streamed from XDP v2_swarm_rb
@@ -130,11 +135,13 @@ type V2Event struct {
 	Logits      [8]int8 `json:"logits"`
 }
 
-// V2Runner manages the 4-stage tail-called v2 XDP ML engine.
+// V2Runner manages the 4-stage tail-called v2 XDP ML engine and hot-plugged kernel modules.
 type V2Runner struct {
-	objs   xdpv2Objects
-	link   link.Link
-	pinDir string
+	objs    xdpv2Objects
+	link    link.Link
+	pinDir  string
+	plugMu  sync.Mutex
+	plugins [wire.V2MaxPlugins]*ebpf.Program
 }
 
 func v2ModelToBPF(m nn.V2Model) xdpv2V2Model {
@@ -278,6 +285,14 @@ func (r *V2Runner) Stats() (V2Stats, error) {
 
 func (r *V2Runner) Close() error {
 	var firstErr error
+	r.plugMu.Lock()
+	for i := range r.plugins {
+		if r.plugins[i] != nil {
+			_ = r.plugins[i].Close()
+			r.plugins[i] = nil
+		}
+	}
+	r.plugMu.Unlock()
 	if r.link != nil {
 		if err := r.link.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -401,6 +416,12 @@ func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
 		return s, err
 	}
 	if s.SwarmReject, err = sum(v2StatSwarmRej); err != nil {
+		return s, err
+	}
+	if s.PluginCalls, err = sum(v2StatPluginCall); err != nil {
+		return s, err
+	}
+	if s.PluginMisses, err = sum(v2StatPluginMiss); err != nil {
 		return s, err
 	}
 	return s, nil
@@ -618,9 +639,11 @@ func pinV2Maps(m xdpv2Maps, pinDir string) error {
 		xdpv2MapV2CtrlMap:  m.V2CtrlMap,
 		xdpv2MapV2LutMap:   m.V2LutMap,
 		xdpv2MapV2FlowMap:  m.V2FlowMap,
-		xdpv2MapV2StatsMap: m.V2StatsMap,
-		xdpv2MapV2EventsRb: m.V2EventsRb,
-		xdpv2MapV2SwarmRb:  m.V2SwarmRb,
+		xdpv2MapV2StatsMap:     m.V2StatsMap,
+		xdpv2MapV2EventsRb:     m.V2EventsRb,
+		xdpv2MapV2SwarmRb:      m.V2SwarmRb,
+		xdpv2MapV2Plugins:      m.V2Plugins,
+		xdpv2MapV2PluginCfgMap: m.V2PluginCfgMap,
 	}
 	for name, bm := range entries {
 		p := filepath.Join(pinDir, name)
@@ -642,6 +665,8 @@ func unpinV2Maps(pinDir string) {
 		xdpv2MapV2StatsMap,
 		xdpv2MapV2EventsRb,
 		xdpv2MapV2SwarmRb,
+		xdpv2MapV2Plugins,
+		xdpv2MapV2PluginCfgMap,
 	} {
 		_ = os.Remove(filepath.Join(pinDir, name))
 	}

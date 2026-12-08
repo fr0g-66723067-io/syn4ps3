@@ -67,4 +67,4 @@ bench-e2e: build
 test-all: verify test test-bpf test-e2e test-chain test-offload test-v2 test-swarm bench-e2e
 
 clean:
-	rm -rf bin bpf/vmlinux.h internal/bpf/xdpnn_bpfel.go internal/bpf/xdpnn_bpfel.o internal/bpf/xdpv2_bpfel.go internal/bpf/xdpv2_bpfel.o
+	rm -rf bin bpf/vmlinux.h internal/bpf/xdpnn_bpfel.go internal/bpf/xdpnn_bpfel.o internal/bpf/xdpv2_bpfel.go internal/bpf/xdpv2_bpfel.o internal/bpf/xdpplug_bpfel.go internal/bpf/xdpplug_bpfel.o

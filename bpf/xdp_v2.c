@@ -26,7 +26,16 @@ enum v2_stat_idx {
     V2_STAT_FLOW_RESET    = 13,
     V2_STAT_SWARM_DISP    = 14,
     V2_STAT_SWARM_REJ     = 15,
-    V2_STAT_MAX           = 16,
+    V2_STAT_PLUGIN_CALL   = 16,
+    V2_STAT_PLUGIN_MISS   = 17,
+    V2_STAT_MAX           = 18,
+};
+
+struct v2_plugin_cfg {
+    __u32 active;
+    __u32 param0;
+    __u32 param1;
+    __u32 hits;
 };
 
 /* Per-model control state with 128-bit SipHash-2-4 key and inline defense policy. */
@@ -167,6 +176,21 @@ struct {
     __type(value, __u32);
 } v2_progs SEC(".maps");
 
+/* Dynamic hot-pluggable kernel module slots (0..7), updated live without detaching XDP. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PROG_ARRAY);
+    __uint(max_entries, V2_MAX_PLUGINS);
+    __type(key, __u32);
+    __type(value, __u32);
+} v2_plugins SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, V2_MAX_PLUGINS);
+    __type(key, __u32);
+    __type(value, struct v2_plugin_cfg);
+} v2_plugin_cfg_map SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 4096);
@@ -252,8 +276,27 @@ static __always_inline __u64 read_be64(const __u8 *src) {
     return ((__u64)read_be32(src) << 32) | (__u64)read_be32(src + 4);
 }
 
-/* Verify 64-bit SipHash-2-4 MAC in body[0..7] over (seq, opcode, model_id, 0, 0, body[8..39]). */
-static __always_inline int v2_verify_control_mac(const struct v2_model_ctrl *ctrl,
+/* bpf_loop callback hashing 31 x 8-byte blocks (body[8..255] = 248 bytes) for full-frame SipHash-2-4. */
+struct sip_loop_ctx {
+    struct v2_sip_state st;
+    const __u8         *base;
+    const void         *data_end;
+};
+
+static long v2_sip_block_cb(__u64 idx, void *ctx) {
+    struct sip_loop_ctx *c = ctx;
+    if (idx >= 31ULL)
+        return 1;
+    const __u8 *p = c->base + (idx * 8ULL);
+    if ((const void *)(p + 8) > c->data_end)
+        return 1;
+    v2_sip_compress(&c->st, v2_load_le64(p));
+    return 0;
+}
+
+/* Verify full-frame (256B) SipHash-2-4 MAC in body[0..7] over (seq, opcode, model_id, batch_len, 0, body[8..255]). */
+static __always_inline int v2_verify_control_mac(struct xdp_md *ctx,
+                                                 const struct v2_model_ctrl *ctrl,
                                                  const struct v2_msg *msg,
                                                  __u32 *upd_seq_out) {
     if (ctrl->auth_k0 == 0 && ctrl->auth_k1 == 0)
@@ -263,22 +306,26 @@ static __always_inline int v2_verify_control_mac(const struct v2_model_ctrl *ctr
     if (upd_seq <= ctrl->update_seq)
         return 0;
 
-    __u8 auth_buf[40];
+    __u8 hdr_blk[8];
     __u32 seq_host = bpf_ntohl(msg->seq);
-    auth_buf[0] = (__u8)(seq_host >> 24);
-    auth_buf[1] = (__u8)(seq_host >> 16);
-    auth_buf[2] = (__u8)(seq_host >> 8);
-    auth_buf[3] = (__u8)(seq_host);
-    auth_buf[4] = msg->opcode;
-    auth_buf[5] = msg->model_id;
-    auth_buf[6] = 0;
-    auth_buf[7] = 0;
-#pragma unroll
-    for (int i = 0; i < 32; i++) {
-        auth_buf[8 + i] = msg->body[8 + i];
-    }
+    hdr_blk[0] = (__u8)(seq_host >> 24);
+    hdr_blk[1] = (__u8)(seq_host >> 16);
+    hdr_blk[2] = (__u8)(seq_host >> 8);
+    hdr_blk[3] = (__u8)(seq_host);
+    hdr_blk[4] = msg->opcode;
+    hdr_blk[5] = msg->model_id;
+    hdr_blk[6] = msg->batch_len;
+    hdr_blk[7] = 0;
 
-    __u64 expected = v2_siphash24_40(ctrl->auth_k0, ctrl->auth_k1, auth_buf);
+    struct sip_loop_ctx lctx = {
+        .base     = &msg->body[8],
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+    };
+    v2_sip_init(&lctx.st, ctrl->auth_k0, ctrl->auth_k1);
+    v2_sip_compress(&lctx.st, v2_load_le64(hdr_blk));
+    bpf_loop(31, v2_sip_block_cb, &lctx, 0);
+
+    __u64 expected = v2_sip_finish(&lctx.st, 256ULL);
     __u64 provided = read_be64(&msg->body[0]);
     if ((expected ^ provided) != 0ULL)
         return 0;
@@ -692,7 +739,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
     if (op == V2_OP_WEIGHT_DELTA) {
         __u32 upd_seq = 0;
         __u8  neuron  = msg->body[12] & (V2_OUT_DIM - 1);
-        if (!v2_verify_control_mac(ctrl, msg, &upd_seq)) {
+        if (!v2_verify_control_mac(ctx, ctrl, msg, &upd_seq)) {
             v2_inc_stat(V2_STAT_AUTH_FAIL);
             v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
                           (__u8)model_id, (__u8)ctrl->active_slot, neuron, 0, zero_out);
@@ -748,7 +795,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
 
     if (op == V2_OP_POLICY_SET) {
         __u32 upd_seq = 0;
-        if (!v2_verify_control_mac(ctrl, msg, &upd_seq)) {
+        if (!v2_verify_control_mac(ctx, ctrl, msg, &upd_seq)) {
             v2_inc_stat(V2_STAT_AUTH_FAIL);
             v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
                           (__u8)model_id, (__u8)ctrl->active_slot, 0, 0, zero_out);
@@ -789,7 +836,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
 
     if (op == V2_OP_FLOW_RESET) {
         __u32 upd_seq = 0;
-        if (!v2_verify_control_mac(ctrl, msg, &upd_seq)) {
+        if (!v2_verify_control_mac(ctx, ctrl, msg, &upd_seq)) {
             v2_inc_stat(V2_STAT_AUTH_FAIL);
             v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
                           (__u8)model_id, (__u8)ctrl->active_slot, 0, 0, zero_out);
@@ -817,7 +864,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
     /* SipHash-2-4 authenticated latent swarm intent: authenticate in entry, classify via 3-layer MLP */
     if (op == V2_OP_SWARM_INTENT) {
         __u32 task_seq = 0;
-        if (!v2_verify_control_mac(ctrl, msg, &task_seq)) {
+        if (!v2_verify_control_mac(ctx, ctrl, msg, &task_seq)) {
             v2_inc_stat(V2_STAT_AUTH_FAIL);
             v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
                           (__u8)model_id, (__u8)ctrl->active_slot, 0, 0, zero_out);
@@ -861,6 +908,32 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
         v2_inc_stat(V2_STAT_ERR);
         return XDP_PASS;
+    }
+
+    /* SipHash-2-4 authenticated dynamic tail-call into hot-plugged kernel module slot (0..7) */
+    if (op == V2_OP_PLUGIN_EXEC) {
+        __u32 task_seq = 0;
+        if (!v2_verify_control_mac(ctx, ctrl, msg, &task_seq)) {
+            v2_inc_stat(V2_STAT_AUTH_FAIL);
+            v2_emit_event(ip->saddr, udp->source, seq, V2_ACT_AUTH_FAIL, op,
+                          (__u8)model_id, (__u8)ctrl->active_slot, 0, 0, zero_out);
+            return XDP_DROP;
+        }
+        ctrl->update_seq = task_seq;
+
+        __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
+        v2_inc_stat(V2_STAT_PLUGIN_CALL);
+        bpf_tail_call(ctx, &v2_plugins, slot);
+
+        /* Graceful fallback if slot is currently unplugged */
+        v2_inc_stat(V2_STAT_PLUGIN_MISS);
+        msg->ack     = msg->seq;
+        msg->opcode  = V2_OP_PLUGIN_EXEC | V2_OP_RESP_BIT;
+        msg->body[0] = V2_PLUGIN_NOT_LOADED;
+        msg->body[1] = (__u8)slot;
+        v2_swap_and_csum(ctx, eth, ip, udp, msg);
+        v2_inc_stat(V2_STAT_TX_OK);
+        return XDP_TX;
     }
 
     /* Inference opcodes: stage input(s) into per-CPU scratchpad and tail-call Layer 1 */

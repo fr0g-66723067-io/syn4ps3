@@ -25,12 +25,13 @@ type Worker struct {
 	nodeID  string
 	rootDir string
 	runner  *synbpf.V2Runner
+	k0, k1  uint64
 
 	mu sync.RWMutex
 	kv map[string][]byte
 }
 
-func NewWorker(nodeID, rootDir string, runner *synbpf.V2Runner) (*Worker, error) {
+func NewWorker(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 uint64) (*Worker, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve sandbox root: %w", err)
@@ -42,6 +43,8 @@ func NewWorker(nodeID, rootDir string, runner *synbpf.V2Runner) (*Worker, error)
 		nodeID:  nodeID,
 		rootDir: filepath.Clean(absRoot),
 		runner:  runner,
+		k0:      k0,
+		k1:      k1,
 		kv:      make(map[string][]byte),
 	}, nil
 }
@@ -65,7 +68,7 @@ func (w *Worker) sendResult(dstIP net.IP, replyPort uint16, res wire.SwarmResult
 		return
 	}
 	defer conn.Close()
-	_, _ = conn.Write(res.MarshalBinary())
+	_, _ = conn.Write(res.MarshalSigned(w.k0, w.k1))
 }
 
 // Execute runs the binary action class decoded by the XDP neural router.
@@ -205,18 +208,76 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 		copyData(&res, summary)
 
 	case nn.SwarmActNetPolicy:
-		if w.runner != nil {
-			if st, err := w.runner.Stats(); err == nil {
-				var buf [40]byte
-				binary.BigEndian.PutUint64(buf[0:8], st.RxValid)
-				binary.BigEndian.PutUint64(buf[8:16], st.TxOK)
-				binary.BigEndian.PutUint64(buf[16:24], st.InlineDrop)
-				binary.BigEndian.PutUint64(buf[24:32], st.SwarmDispatch)
-				binary.BigEndian.PutUint64(buf[32:40], st.TailCalls)
-				copyData(&res, buf[:])
-				res.StateVec = hashToLatent(buf[:])
+		if w.runner == nil {
+			res.Status = wire.SwarmStatusIO
+			return res
+		}
+		if ev.Subop == wire.SwarmSubopPluginLoad {
+			key, val, err := wire.DecodeBinaryOperand(ev.Operand)
+			if err != nil || len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
 				return res
 			}
+			// key format: "<slot>:<module_name>" (e.g. "0:mod_entropy_probe")
+			parts := strings.SplitN(string(key), ":", 2)
+			if len(parts) != 2 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			slotN, err := strconv.ParseUint(parts[0], 10, 32)
+			if err != nil || slotN >= wire.V2MaxPlugins {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			var p0, p1 uint32
+			if len(val) >= 4 {
+				p0 = binary.BigEndian.Uint32(val[0:4])
+			}
+			if len(val) >= 8 {
+				p1 = binary.BigEndian.Uint32(val[4:8])
+			}
+			if err := w.runner.LoadPlugin(uint32(slotN), parts[1], p0, p1); err != nil {
+				res.Status = wire.SwarmStatusIO
+				copyData(&res, []byte(err.Error()))
+				return res
+			}
+			ack := fmt.Sprintf("loaded:%d:%s", slotN, parts[1])
+			copyData(&res, []byte(ack))
+			res.StateVec = hashToLatent([]byte(ack))
+			return res
+		}
+		if ev.Subop == wire.SwarmSubopPluginUnload {
+			key, _, err := wire.DecodeBinaryOperand(ev.Operand)
+			if err != nil || len(key) == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			slotN, err := strconv.ParseUint(string(key), 10, 32)
+			if err != nil || slotN >= wire.V2MaxPlugins {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
+			if err := w.runner.UnloadPlugin(uint32(slotN)); err != nil {
+				res.Status = wire.SwarmStatusIO
+				copyData(&res, []byte(err.Error()))
+				return res
+			}
+			ack := fmt.Sprintf("unloaded:%d", slotN)
+			copyData(&res, []byte(ack))
+			res.StateVec = hashToLatent([]byte(ack))
+			return res
+		}
+
+		if st, err := w.runner.Stats(); err == nil {
+			var buf [40]byte
+			binary.BigEndian.PutUint64(buf[0:8], st.RxValid)
+			binary.BigEndian.PutUint64(buf[8:16], st.TxOK)
+			binary.BigEndian.PutUint64(buf[16:24], st.InlineDrop)
+			binary.BigEndian.PutUint64(buf[24:32], st.SwarmDispatch)
+			binary.BigEndian.PutUint64(buf[32:40], st.TailCalls)
+			copyData(&res, buf[:])
+			res.StateVec = hashToLatent(buf[:])
+			return res
 		}
 		res.Status = wire.SwarmStatusIO
 

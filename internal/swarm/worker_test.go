@@ -10,7 +10,8 @@ import (
 
 func TestWorkerSandboxAndPrimitives(t *testing.T) {
 	dir := t.TempDir()
-	w, err := NewWorker("test-node", dir, nil)
+	k0, k1, _ := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	w, err := NewWorker("test-node", dir, nil, k0, k1)
 	if err != nil {
 		t.Fatalf("NewWorker: %v", err)
 	}

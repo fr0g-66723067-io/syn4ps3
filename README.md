@@ -27,11 +27,11 @@ CPU-only Linux eBPF CO-RE XDP + Go neural inference engine running quantized fix
   - When `inline_enforce` is active, passing background traffic is periodically tail-called through the flow-calibrated 3-layer MLP (`v2-train-flow` → `testdata/v2_flow_model.json`), autonomously `XDP_DROP`ping malicious flows (e.g. live port-scan bursts) while passing benign traffic (`v2-flows` inspects live verdicts).
   - `v2-adapt` closes the loop: watches `v2_events_rb` asynchronously and pushes SipHash-2-4 authenticated `OP_WEIGHT_DELTA` frames back to XDP upon alert triggers.
 
-- **LLM-to-Swarm Machine-Speed Latent Intent Bridge (`OP_SWARM_INTENT = 0x0A`, `v2_swarm_rb`, `mcp-serve`)**:
-  - Models/LLMs send SipHash-2-4 authenticated 64-D `int8` latent embeddings + compact binary operands (up to 176B) with zero human language on the node-to-node wire.
-  - XDP decodes the latent vector via the 3-layer swarm router (`v2-train-swarm` → `testdata/v2_swarm_model.json`) into 8 binary primitives (`noop_heartbeat`, `fs_stat`, `fs_write`, `fs_read`, `fs_list`, `sys_metrics`, `net_policy`, `kv_state`), confidence-gates execution, emits a 216B binary dispatch record into `v2_swarm_rb`, and returns an immediate `XDP_TX` routing ACK.
-  - Each `swarm-node` runs a strictly sandboxed actuator executing FS/KV/kernel `/proc` actions and returning 256B binary `SwarmResult` frames (`int8[64]` state vectors + binary payloads).
-  - `mcp-serve` exposes the swarm over standard **MCP JSON-RPC 2.0 stdio** (`swarm_ping`, `swarm_dispatch_latent`, `swarm_fs_op`, `swarm_sys_metrics`, `swarm_kv`, `swarm_latent_relay` for zero-text model-to-model relay).
+- **LLM-to-Swarm Machine-Speed Latent Intent Bridge & Dynamic Hot-Pluggable eBPF Modules (`OP_SWARM_INTENT = 0x0A`, `OP_PLUGIN_EXEC = 0x0B`, `v2_plugins[0..7]`)**:
+  - Full-frame 256-byte SipHash-2-4 authentication inside XDP (`bpf_loop` over all 32 × 8-byte blocks — zero unauthenticated operand bytes) + SipHash-2-4 signed 264-byte `SwarmResult` return datagrams.
+  - XDP decodes 64-D `int8` latent embeddings via the 3-layer swarm router (`testdata/v2_swarm_model.json`) into 8 binary primitives (`noop_heartbeat`, `fs_stat`, `fs_write`, `fs_read`, `fs_list`, `sys_metrics`, `net_policy`, `kv_state`), confidence-gates execution, emits a 216B binary dispatch record into `v2_swarm_rb`, and returns an immediate `XDP_TX` routing ACK.
+  - **Dynamic BPF Tail-Call Kernel Modules ([bpf/xdp_plugins.c](bpf/xdp_plugins.c))**: nodes can dynamically load, hot-swap, and unload 4 independently verified CO-RE eBPF kernel modules (`mod_entropy_probe`, `mod_xor_cipher`, `mod_pattern_guard`, `mod_latency_beacon`) into `v2_plugins[0..7]` at runtime via `MapReplacements` — zero XDP detach or data-plane restart.
+  - `mcp-serve` exposes 9 MCP JSON-RPC 2.0 tools over stdio (`swarm_ping`, `swarm_dispatch_latent`, `swarm_fs_op`, `swarm_sys_metrics`, `swarm_kv`, `swarm_latent_relay`, `swarm_plugin_load`, `swarm_plugin_unload`, `swarm_plugin_exec`).
 
 ## Build, Verify, Test & Benchmark
 

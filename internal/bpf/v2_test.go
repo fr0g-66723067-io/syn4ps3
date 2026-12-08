@@ -254,12 +254,13 @@ func TestXDPV2TailCallSuite(t *testing.T) {
 		t.Fatalf("OP_FLOW_RESET: got ret=%d want XDP_TX", ret)
 	}
 
-	// 7. SipHash-2-4 OP_SWARM_INTENT: tampered MAC -> XDP_DROP; valid MAC -> XDP_TX + v2_swarm_rb dispatch
+	// 7. Full-frame 256B SipHash-2-4 OP_SWARM_INTENT: tampered tail operand byte -> XDP_DROP; valid -> XDP_TX!
 	swarmOp, _ := wire.EncodeBinaryOperand([]byte("a.bin"), []byte("ok"))
-	badSwarm := wire.NewV2SwarmIntent(13, 0, k0^0xFF, k1, 4, 50505, 0, nn.EncodeLatentIntent(nn.SwarmActFSWrite, 0, 0), swarmOp)
+	badSwarm := wire.NewV2SwarmIntent(13, 0, k0, k1, 4, 50505, 0, nn.EncodeLatentIntent(nn.SwarmActFSWrite, 0, 0), swarmOp)
+	badSwarm.Body[wire.SwarmOperandOffset+2] ^= 0x01 // tamper operand byte beyond byte 40!
 	ret, _ = runPkt(badSwarm)
 	if ret != xdpDrop {
-		t.Fatalf("bad MAC OP_SWARM_INTENT: got ret=%d want XDP_DROP", ret)
+		t.Fatalf("tampered tail operand OP_SWARM_INTENT: got ret=%d want XDP_DROP", ret)
 	}
 	goodSwarm := wire.NewV2SwarmIntent(14, 0, k0, k1, 4, 50505, 0, nn.EncodeLatentIntent(nn.SwarmActFSWrite, 0, 0), swarmOp)
 	ret, out = runPkt(goodSwarm)
@@ -272,9 +273,23 @@ func TestXDPV2TailCallSuite(t *testing.T) {
 		t.Fatalf("expected OP_SWARM_INTENT dispatched=true")
 	}
 
-	// 8. VerifyV2All kernel verifier proofs
+	// 8. OP_PLUGIN_EXEC on empty slot -> graceful V2_PLUGIN_NOT_LOADED (0xFE)
+	ret, out = runPkt(wire.NewV2PluginExec(15, 0, k0, k1, 5, 0, []byte("probe")))
+	if ret != xdpTx {
+		t.Fatalf("unloaded OP_PLUGIN_EXEC: got ret=%d want XDP_TX", ret)
+	}
+	resp, _ = wire.UnmarshalV2(out[42:])
+	if resp.Body[0] != wire.V2PluginNotLoaded {
+		t.Fatalf("expected V2PluginNotLoaded (0xfe), got 0x%02x", resp.Body[0])
+	}
+
+	// 9. VerifyV2All + VerifyPluginsAll kernel verifier proofs (8 v2+plugin programs)
 	vrep, err := VerifyV2All()
 	if err != nil || len(vrep.Programs) != 4 {
 		t.Fatalf("VerifyV2All failed: rep=%+v err=%v", vrep, err)
+	}
+	prep, err := VerifyPluginsAll()
+	if err != nil || len(prep.Programs) != 4 {
+		t.Fatalf("VerifyPluginsAll failed: rep=%+v err=%v", prep, err)
 	}
 }

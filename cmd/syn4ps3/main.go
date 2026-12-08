@@ -619,11 +619,16 @@ func cmdVerify(args []string) error {
 	if err != nil {
 		return err
 	}
+	repPlug, err := synbpf.VerifyPluginsAll()
+	if err != nil {
+		return err
+	}
 	if *asJSON {
 		out := struct {
-			V1 synbpf.VerifyReport `json:"v1"`
-			V2 synbpf.VerifyReport `json:"v2"`
-		}{V1: repV1, V2: repV2}
+			V1      synbpf.VerifyReport `json:"v1"`
+			V2      synbpf.VerifyReport `json:"v2"`
+			Plugins synbpf.VerifyReport `json:"plugins"`
+		}{V1: repV1, V2: repV2, Plugins: repPlug}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(out)
@@ -643,6 +648,7 @@ func cmdVerify(args []string) error {
 	}
 	printRep("v1", repV1)
 	printRep("v2", repV2)
+	printRep("plugins", repPlug)
 	return nil
 }
 

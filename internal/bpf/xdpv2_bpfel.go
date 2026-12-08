@@ -67,6 +67,14 @@ type xdpv2V2ModelCtrl struct {
 	AuthK1        uint64
 }
 
+type xdpv2V2PluginCfg struct {
+	_      structs.HostLayout
+	Active uint32
+	Param0 uint32
+	Param1 uint32
+	Hits   uint32
+}
+
 type xdpv2V2Scratch struct {
 	_               structs.HostLayout
 	Inputs          [4][64]int8
@@ -103,19 +111,21 @@ type xdpv2V2Scratch struct {
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
-	xdpv2MapV2CtrlMap    = "v2_ctrl_map"
-	xdpv2MapV2EventsRb   = "v2_events_rb"
-	xdpv2MapV2FlowMap    = "v2_flow_map"
-	xdpv2MapV2LutMap     = "v2_lut_map"
-	xdpv2MapV2ModelMap   = "v2_model_map"
-	xdpv2MapV2Progs      = "v2_progs"
-	xdpv2MapV2ScratchMap = "v2_scratch_map"
-	xdpv2MapV2StatsMap   = "v2_stats_map"
-	xdpv2MapV2SwarmRb    = "v2_swarm_rb"
-	xdpv2ProgXdpV2Entry  = "xdp_v2_entry"
-	xdpv2ProgXdpV2Layer1 = "xdp_v2_layer1"
-	xdpv2ProgXdpV2Layer2 = "xdp_v2_layer2"
-	xdpv2ProgXdpV2Layer3 = "xdp_v2_layer3"
+	xdpv2MapV2CtrlMap      = "v2_ctrl_map"
+	xdpv2MapV2EventsRb     = "v2_events_rb"
+	xdpv2MapV2FlowMap      = "v2_flow_map"
+	xdpv2MapV2LutMap       = "v2_lut_map"
+	xdpv2MapV2ModelMap     = "v2_model_map"
+	xdpv2MapV2PluginCfgMap = "v2_plugin_cfg_map"
+	xdpv2MapV2Plugins      = "v2_plugins"
+	xdpv2MapV2Progs        = "v2_progs"
+	xdpv2MapV2ScratchMap   = "v2_scratch_map"
+	xdpv2MapV2StatsMap     = "v2_stats_map"
+	xdpv2MapV2SwarmRb      = "v2_swarm_rb"
+	xdpv2ProgXdpV2Entry    = "xdp_v2_entry"
+	xdpv2ProgXdpV2Layer1   = "xdp_v2_layer1"
+	xdpv2ProgXdpV2Layer2   = "xdp_v2_layer2"
+	xdpv2ProgXdpV2Layer3   = "xdp_v2_layer3"
 )
 
 // loadXdpv2 returns the embedded CollectionSpec for xdpv2.
@@ -170,15 +180,17 @@ type xdpv2ProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpv2MapSpecs struct {
-	V2CtrlMap    *ebpf.MapSpec `ebpf:"v2_ctrl_map"`
-	V2EventsRb   *ebpf.MapSpec `ebpf:"v2_events_rb"`
-	V2FlowMap    *ebpf.MapSpec `ebpf:"v2_flow_map"`
-	V2LutMap     *ebpf.MapSpec `ebpf:"v2_lut_map"`
-	V2ModelMap   *ebpf.MapSpec `ebpf:"v2_model_map"`
-	V2Progs      *ebpf.MapSpec `ebpf:"v2_progs"`
-	V2ScratchMap *ebpf.MapSpec `ebpf:"v2_scratch_map"`
-	V2StatsMap   *ebpf.MapSpec `ebpf:"v2_stats_map"`
-	V2SwarmRb    *ebpf.MapSpec `ebpf:"v2_swarm_rb"`
+	V2CtrlMap      *ebpf.MapSpec `ebpf:"v2_ctrl_map"`
+	V2EventsRb     *ebpf.MapSpec `ebpf:"v2_events_rb"`
+	V2FlowMap      *ebpf.MapSpec `ebpf:"v2_flow_map"`
+	V2LutMap       *ebpf.MapSpec `ebpf:"v2_lut_map"`
+	V2ModelMap     *ebpf.MapSpec `ebpf:"v2_model_map"`
+	V2PluginCfgMap *ebpf.MapSpec `ebpf:"v2_plugin_cfg_map"`
+	V2Plugins      *ebpf.MapSpec `ebpf:"v2_plugins"`
+	V2Progs        *ebpf.MapSpec `ebpf:"v2_progs"`
+	V2ScratchMap   *ebpf.MapSpec `ebpf:"v2_scratch_map"`
+	V2StatsMap     *ebpf.MapSpec `ebpf:"v2_stats_map"`
+	V2SwarmRb      *ebpf.MapSpec `ebpf:"v2_swarm_rb"`
 }
 
 // xdpv2VariableSpecs contains global variables before they are loaded into the kernel.
@@ -207,15 +219,17 @@ func (o *xdpv2Objects) Close() error {
 //
 // It can be passed to loadXdpv2Objects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpv2Maps struct {
-	V2CtrlMap    *ebpf.Map `ebpf:"v2_ctrl_map"`
-	V2EventsRb   *ebpf.Map `ebpf:"v2_events_rb"`
-	V2FlowMap    *ebpf.Map `ebpf:"v2_flow_map"`
-	V2LutMap     *ebpf.Map `ebpf:"v2_lut_map"`
-	V2ModelMap   *ebpf.Map `ebpf:"v2_model_map"`
-	V2Progs      *ebpf.Map `ebpf:"v2_progs"`
-	V2ScratchMap *ebpf.Map `ebpf:"v2_scratch_map"`
-	V2StatsMap   *ebpf.Map `ebpf:"v2_stats_map"`
-	V2SwarmRb    *ebpf.Map `ebpf:"v2_swarm_rb"`
+	V2CtrlMap      *ebpf.Map `ebpf:"v2_ctrl_map"`
+	V2EventsRb     *ebpf.Map `ebpf:"v2_events_rb"`
+	V2FlowMap      *ebpf.Map `ebpf:"v2_flow_map"`
+	V2LutMap       *ebpf.Map `ebpf:"v2_lut_map"`
+	V2ModelMap     *ebpf.Map `ebpf:"v2_model_map"`
+	V2PluginCfgMap *ebpf.Map `ebpf:"v2_plugin_cfg_map"`
+	V2Plugins      *ebpf.Map `ebpf:"v2_plugins"`
+	V2Progs        *ebpf.Map `ebpf:"v2_progs"`
+	V2ScratchMap   *ebpf.Map `ebpf:"v2_scratch_map"`
+	V2StatsMap     *ebpf.Map `ebpf:"v2_stats_map"`
+	V2SwarmRb      *ebpf.Map `ebpf:"v2_swarm_rb"`
 }
 
 func (m *xdpv2Maps) Close() error {
@@ -225,6 +239,8 @@ func (m *xdpv2Maps) Close() error {
 		m.V2FlowMap,
 		m.V2LutMap,
 		m.V2ModelMap,
+		m.V2PluginCfgMap,
+		m.V2Plugins,
 		m.V2Progs,
 		m.V2ScratchMap,
 		m.V2StatsMap,

@@ -74,4 +74,7 @@ static long (*bpf_loop)(__u32 nr_loops, void *callback_fn,
                         void *callback_ctx, __u64 flags) =
     (void *)BPF_FUNC_loop;
 
+static __u32 (*bpf_get_smp_processor_id)(void) =
+    (void *)BPF_FUNC_get_smp_processor_id;
+
 #endif /* SYN4PS3_BPF_COMPAT_H */

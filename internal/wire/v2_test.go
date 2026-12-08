@@ -52,4 +52,17 @@ func TestSipHash24OfficialVector(t *testing.T) {
 	if got != want {
 		t.Fatalf("SipHash24 official vector mismatch: got 0x%016x want 0x%016x", got, want)
 	}
+
+	// Verify signed SwarmResult round-trip & tamper rejection
+	r := SwarmResult{TaskSeq: 7, Action: 2, Status: SwarmStatusOK, DataLen: 3}
+	copy(r.Data[:], []byte("abc"))
+	signed := r.MarshalSigned(k0, k1)
+	dec, err := UnmarshalSwarmResultVerified(signed, k0, k1)
+	if err != nil || dec.TaskSeq != 7 {
+		t.Fatalf("UnmarshalSwarmResultVerified failed: %v", err)
+	}
+	signed[90] ^= 0x01 // tamper payload
+	if _, err := UnmarshalSwarmResultVerified(signed, k0, k1); !errors.Is(err, ErrSwarmResultMAC) {
+		t.Fatalf("expected ErrSwarmResultMAC on tampered SwarmResult, got %v", err)
+	}
 }

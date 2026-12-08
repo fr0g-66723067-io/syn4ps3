@@ -37,11 +37,14 @@
 #define V2_OP_POLICY_SET     0x08
 #define V2_OP_FLOW_RESET     0x09
 #define V2_OP_SWARM_INTENT   0x0A /* SipHash-authenticated int8[64] latent intent + binary operand */
+#define V2_OP_PLUGIN_EXEC    0x0B /* SipHash-authenticated tail-call into dynamic BPF plugin slot (0..7) */
 #define V2_OP_INLINE_AUTO    0x7F /* internal sentinel for autonomous live-flow XDP classification */
 #define V2_OP_RESP_BIT       0x80
 
 #define V2_SWARM_OPERAND_OFF 80
 #define V2_SWARM_OPERAND_MAX 176
+#define V2_MAX_PLUGINS       8
+#define V2_PLUGIN_NOT_LOADED 0xFE
 
 /* Model behavior flags */
 #define V2_MFLAG_GELU_LUT    0x01
@@ -268,36 +271,47 @@ static __always_inline __u64 v2_load_le64(const __u8 *p) {
            ((__u64)p[7] << 56);
 }
 
-/* SipHash-2-4 over an exact 40-byte (5 x 8-byte) authenticated control message. */
-static __always_inline __u64 v2_siphash24_40(__u64 k0, __u64 k1, const __u8 msg[40]) {
-    __u64 v0 = 0x736f6d6570736575ULL ^ k0;
-    __u64 v1 = 0x646f72616e646f6dULL ^ k1;
-    __u64 v2 = 0x6c7967656e657261ULL ^ k0;
-    __u64 v3 = 0x7465646279746573ULL ^ k1;
+/* Incremental SipHash-2-4 state enabling bpf_loop full-frame (256B) authentication in XDP. */
+struct v2_sip_state {
+    __u64 v0;
+    __u64 v1;
+    __u64 v2;
+    __u64 v3;
+};
 
-#pragma unroll
-    for (int blk = 0; blk < 5; blk++) {
-        __u64 m = v2_load_le64(&msg[blk * 8]);
-        v3 ^= m;
-        V2_SIPROUND(v0, v1, v2, v3);
-        V2_SIPROUND(v0, v1, v2, v3);
-        v0 ^= m;
+static __always_inline void v2_sip_init(struct v2_sip_state *s, __u64 k0, __u64 k1) {
+    s->v0 = 0x736f6d6570736575ULL ^ k0;
+    s->v1 = 0x646f72616e646f6dULL ^ k1;
+    s->v2 = 0x6c7967656e657261ULL ^ k0;
+    s->v3 = 0x7465646279746573ULL ^ k1;
+}
+
+static __always_inline void v2_sip_compress(struct v2_sip_state *s, __u64 m) {
+    s->v3 ^= m;
+    V2_SIPROUND(s->v0, s->v1, s->v2, s->v3);
+    V2_SIPROUND(s->v0, s->v1, s->v2, s->v3);
+    s->v0 ^= m;
+}
+
+static __always_inline __u64 v2_sip_finish(struct v2_sip_state *s, __u64 total_len) {
+    __u64 b = (total_len & 0xFFULL) << 56;
+    v2_sip_compress(s, b);
+    s->v2 ^= 0xffULL;
+    V2_SIPROUND(s->v0, s->v1, s->v2, s->v3);
+    V2_SIPROUND(s->v0, s->v1, s->v2, s->v3);
+    V2_SIPROUND(s->v0, s->v1, s->v2, s->v3);
+    V2_SIPROUND(s->v0, s->v1, s->v2, s->v3);
+    return s->v0 ^ s->v1 ^ s->v2 ^ s->v3;
+}
+
+/* SipHash-2-4 over a 256-byte (32 x 8-byte) full control frame (host/verifier reference). */
+static __always_inline __u64 v2_siphash24_256(__u64 k0, __u64 k1, const __u8 msg[256]) {
+    struct v2_sip_state s;
+    v2_sip_init(&s, k0, k1);
+    for (int blk = 0; blk < 32; blk++) {
+        v2_sip_compress(&s, v2_load_le64(&msg[blk * 8]));
     }
-
-    /* Final length block: 40 bytes (0x28 << 56) with 0 remaining bytes */
-    __u64 b = ((__u64)40ULL) << 56;
-    v3 ^= b;
-    V2_SIPROUND(v0, v1, v2, v3);
-    V2_SIPROUND(v0, v1, v2, v3);
-    v0 ^= b;
-
-    v2 ^= 0xffULL;
-    V2_SIPROUND(v0, v1, v2, v3);
-    V2_SIPROUND(v0, v1, v2, v3);
-    V2_SIPROUND(v0, v1, v2, v3);
-    V2_SIPROUND(v0, v1, v2, v3);
-
-    return v0 ^ v1 ^ v2 ^ v3;
+    return v2_sip_finish(&s, 256ULL);
 }
 
 #endif /* SYN4PS3_V2_CORE_H */

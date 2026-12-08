@@ -8,12 +8,20 @@ import (
 
 const (
 	V2OpSwarmIntent uint8 = 0x0A
+	V2OpPluginExec  uint8 = 0x0B
 
 	SwarmOperandOffset = 80
 	SwarmOperandMax    = 176
+	V2MaxPlugins       = 8
+	V2PluginNotLoaded  = 0xFE
+
+	// Subops on SwarmActNetPolicy (class 6) for dynamic eBPF module lifecycle
+	SwarmSubopStats        uint8 = 0
+	SwarmSubopPluginLoad   uint8 = 2
+	SwarmSubopPluginUnload uint8 = 3
 
 	SwarmResultMagic uint32 = 0x53575231 // "SWR1"
-	SwarmResultSize         = 256
+	SwarmResultSize         = 264        // 256B payload + 8B SipHash-2-4 MAC
 
 	SwarmStatusOK       uint8 = 0
 	SwarmStatusSandbox  uint8 = 1
@@ -23,12 +31,13 @@ const (
 )
 
 var (
-	ErrSwarmResultLen   = errors.New("wire: swarm result must be 256 bytes")
+	ErrSwarmResultLen   = errors.New("wire: swarm result must be 264 bytes")
 	ErrSwarmResultMagic = errors.New("wire: invalid swarm result magic")
+	ErrSwarmResultMAC   = errors.New("wire: invalid swarm result SipHash-2-4 MAC")
 )
 
-// SwarmResult is the pure binary 256-byte result frame returned by a worker node actuator
-// back to the coordinator (zero JSON/text on the node-to-node wire).
+// SwarmResult is the SipHash-2-4 authenticated 264-byte binary result frame returned
+// by a worker node actuator back to the coordinator (zero text/JSON on the wire).
 type SwarmResult struct {
 	TaskSeq    uint32
 	Action     uint8
@@ -38,10 +47,11 @@ type SwarmResult struct {
 	ExecUS     uint32
 	StateVec   [V2InDim]int8
 	Data       [SwarmOperandMax]byte
+	MAC        uint64
 }
 
-// NewV2SwarmIntent constructs a SipHash-2-4 authenticated OP_SWARM_INTENT frame carrying
-// a 64-byte int8 latent vector (body[16..79]) and up to 176 bytes of binary operand (body[80..255]).
+// NewV2SwarmIntent constructs a full-frame (256B) SipHash-2-4 authenticated OP_SWARM_INTENT
+// frame carrying a 64-byte int8 latent vector (body[16..79]) and up to 176 bytes of operand.
 func NewV2SwarmIntent(seq uint32, modelID uint8, k0, k1 uint64, taskSeq uint32, replyPort uint16, subop uint8, latent [V2InDim]int8, operand []byte) V2Frame {
 	f := V2Frame{
 		Magic:    V2Magic,
@@ -66,14 +76,35 @@ func NewV2SwarmIntent(seq uint32, modelID uint8, k0, k1 uint64, taskSeq uint32, 
 	return f
 }
 
+// NewV2PluginExec builds a SipHash-2-4 authenticated OP_PLUGIN_EXEC frame targeting
+// dynamic eBPF tail-call plugin slot (0..7) with up to 176 bytes of binary payload.
+func NewV2PluginExec(seq uint32, modelID uint8, k0, k1 uint64, taskSeq uint32, slot uint8, payload []byte) V2Frame {
+	f := V2Frame{
+		Magic:    V2Magic,
+		Version:  V2Version,
+		Opcode:   V2OpPluginExec,
+		ModelID:  modelID & (V2MaxModels - 1),
+		BatchLen: slot & (V2MaxPlugins - 1),
+		Seq:      seq,
+	}
+	pLen := len(payload)
+	if pLen > SwarmOperandMax {
+		pLen = SwarmOperandMax
+	}
+	binary.BigEndian.PutUint32(f.Body[8:12], taskSeq)
+	binary.BigEndian.PutUint16(f.Body[12:14], uint16(pLen))
+	copy(f.Body[SwarmOperandOffset:SwarmOperandOffset+pLen], payload[:pLen])
+	SignV2Control(k0, k1, &f)
+	return f
+}
+
 // DecodeSwarmIntentAck decodes the immediate XDP_TX neural-routing acknowledgement.
 func (f V2Frame) DecodeSwarmIntentAck() (item V2InferItem, dispatched bool, rejectedLowConf bool) {
 	items := f.DecodeInferResults()
 	return items[0], f.Body[12] == 1, f.Body[13] == 1
 }
 
-// EncodeBinaryOperand packs a compact binary (key/path, value/data) pair into <=176 bytes:
-// [keyLen(1B), key..., valLen(1B), val...].
+// EncodeBinaryOperand packs [keyLen(1B), key..., valLen(1B), val...] into <=176 bytes.
 func EncodeBinaryOperand(key, val []byte) ([]byte, error) {
 	if len(key) > 120 {
 		return nil, fmt.Errorf("operand key too long: %d > 120", len(key))
@@ -110,7 +141,7 @@ func DecodeBinaryOperand(buf []byte) (key, val []byte, err error) {
 	return key, val, nil
 }
 
-func (r SwarmResult) MarshalBinary() []byte {
+func (r SwarmResult) marshalUnsigned() []byte {
 	buf := make([]byte, SwarmResultSize)
 	binary.BigEndian.PutUint32(buf[0:4], SwarmResultMagic)
 	binary.BigEndian.PutUint32(buf[4:8], r.TaskSeq)
@@ -122,17 +153,31 @@ func (r SwarmResult) MarshalBinary() []byte {
 	for i := 0; i < V2InDim; i++ {
 		buf[16+i] = byte(r.StateVec[i])
 	}
-	copy(buf[80:], r.Data[:])
+	copy(buf[80:256], r.Data[:])
 	return buf
 }
 
-func UnmarshalSwarmResult(buf []byte) (SwarmResult, error) {
+// MarshalSigned encodes the 264-byte SwarmResult with a 64-bit SipHash-2-4 MAC in [256..263].
+func (r SwarmResult) MarshalSigned(k0, k1 uint64) []byte {
+	buf := r.marshalUnsigned()
+	mac := SipHash24(k0, k1, buf[:256])
+	binary.BigEndian.PutUint64(buf[256:264], mac)
+	return buf
+}
+
+// UnmarshalSwarmResultVerified decodes and cryptographically verifies a 264-byte SwarmResult.
+func UnmarshalSwarmResultVerified(buf []byte, k0, k1 uint64) (SwarmResult, error) {
 	if len(buf) != SwarmResultSize {
 		return SwarmResult{}, fmt.Errorf("%w: got %d", ErrSwarmResultLen, len(buf))
 	}
 	magic := binary.BigEndian.Uint32(buf[0:4])
 	if magic != SwarmResultMagic {
 		return SwarmResult{}, fmt.Errorf("%w: 0x%08x", ErrSwarmResultMagic, magic)
+	}
+	provided := binary.BigEndian.Uint64(buf[256:264])
+	expected := SipHash24(k0, k1, buf[:256])
+	if (provided ^ expected) != 0 {
+		return SwarmResult{}, ErrSwarmResultMAC
 	}
 	var r SwarmResult
 	r.TaskSeq = binary.BigEndian.Uint32(buf[4:8])
@@ -144,6 +189,7 @@ func UnmarshalSwarmResult(buf []byte) (SwarmResult, error) {
 	for i := 0; i < V2InDim; i++ {
 		r.StateVec[i] = int8(buf[16+i])
 	}
-	copy(r.Data[:], buf[80:])
+	copy(r.Data[:], buf[80:256])
+	r.MAC = provided
 	return r, nil
 }

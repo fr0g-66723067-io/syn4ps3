@@ -92,7 +92,7 @@ func cmdSwarmNode(args []string) error {
 	}
 	defer runner.Close()
 
-	worker, err := swarm.NewWorker(*nodeID, *sandboxDir, runner)
+	worker, err := swarm.NewWorker(*nodeID, *sandboxDir, runner, k0, k1)
 	if err != nil {
 		return err
 	}

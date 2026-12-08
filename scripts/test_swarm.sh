@@ -146,7 +146,11 @@ assert init["serverInfo"]["name"] == "syn4ps3-xdp-swarm"
 
 tools = rpc(2, "tools/list")["tools"]
 tool_names = {t["name"] for t in tools}
-assert {"swarm_ping", "swarm_dispatch_latent", "swarm_fs_op", "swarm_sys_metrics", "swarm_kv", "swarm_latent_relay"} <= tool_names
+expected_tools = {
+    "swarm_ping", "swarm_dispatch_latent", "swarm_fs_op", "swarm_sys_metrics",
+    "swarm_kv", "swarm_latent_relay", "swarm_plugin_load", "swarm_plugin_unload", "swarm_plugin_exec"
+}
+assert expected_tools <= tool_names, f"missing tools: {expected_tools - tool_names}"
 print(f"  MCP initialized: {len(tools)} XDP swarm tools advertised")
 
 pings = call_tool(3, "swarm_ping", {})
@@ -160,34 +164,76 @@ for r in wr:
     assert r["xdp_action_name"] == "fs_write" and r["xdp_dispatched"] and r["actuator_status"] == 0, f"fs_write failed: {r}"
 print(f"  swarm_fs_op(write): n1(xdp={wr[0]['xdp_rtt_us']}us total={wr[0]['total_rtt_us']}us conf={wr[0]['xdp_confidence']}/255) n2(xdp={wr[1]['xdp_rtt_us']}us total={wr[1]['total_rtt_us']}us)")
 
-# Parallel FS read + stat + list
+# Parallel FS read + list + traversal block
 rd = call_tool(5, "swarm_fs_op", {"op": "read", "path": "state/beacon.bin"})
 assert all(r["data_utf8"] == "SYNAPSE-MACHINE-SPEED" for r in rd), f"fs_read mismatch: {rd}"
 ls = call_tool(6, "swarm_fs_op", {"op": "list", "path": "state"})
 assert all("beacon.bin" in r["data_utf8"] for r in ls), f"fs_list mismatch: {ls}"
-print(f"  swarm_fs_op(read+list): verified exact content across both nodes")
-
-# Sandbox traversal rejection via XDP swarm
 esc = call_tool(7, "swarm_fs_op", {"nodes": ["n1"], "op": "read", "path": "../../etc/passwd"})
 assert esc[0]["actuator_status"] == 1, f"expected sandbox block (status=1), got {esc}"
-print(f"  swarm_fs_op(traversal): cleanly blocked by node sandbox (status=1)")
+print(f"  swarm_fs_op(read+list+traversal): content verified, traversal blocked (status=1)")
 
-# Distributed binary KV put/get across swarm
+# Distributed binary KV put/get + /proc telemetry + zero-text model-to-model latent relay
 kvp = call_tool(8, "swarm_kv", {"op": "put", "key": "swarm_epoch", "value": "epoch-77"})
 assert all(r["xdp_action_name"] == "kv_state" and r["actuator_status"] == 0 for r in kvp)
 kvg = call_tool(9, "swarm_kv", {"op": "get", "key": "swarm_epoch"})
 assert all(r["data_utf8"] == "epoch-77" for r in kvg)
-print(f"  swarm_kv(put+get): distributed binary KV synced across n1 & n2")
-
-# Real kernel /proc metrics quantized into int8[64] latent vectors
 met = call_tool(10, "swarm_sys_metrics", {})
 assert all(r["xdp_action_name"] == "sys_metrics" and len(r["state_vec"]) == 64 for r in met)
-print(f"  swarm_sys_metrics: harvested 64-D quantized /proc telemetry vectors from both nodes")
-
-# Zero-human-language model-to-model latent relay: n1 /proc state vector -> n2 XDP 3-layer MLP!
 rel = call_tool(11, "swarm_latent_relay", {"source_node": "n1", "target_node": "n2", "source_action": "sys_metrics", "target_model": 1})
 assert rel["source_node"] == "n1" and rel["target_node"] == "n2" and len(rel["latent_vec"]) == 64
-print(f"  swarm_latent_relay(n1->n2): pred={rel['target_pred']}({rel['target_class']}) conf={rel['target_conf']}/255 rtt={rel['relay_rtt_us']}us (zero text on wire)")
+print(f"  swarm_latent_relay(n1->n2): pred={rel['target_pred']}({rel['target_class']}) conf={rel['target_conf']}/255 rtt={rel['relay_rtt_us']}us")
+
+# --- Dynamic Hot-Pluggable eBPF Kernel Module Lifecycle (zero XDP restart!) ---
+# 1. Unplugged slot 0 gracefully returns loaded=False
+empty = call_tool(12, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 0, "payload": "hello"})
+assert empty[0]["loaded"] is False, f"expected slot 0 unloaded, got {empty}"
+print(f"  plugin slot 0 before load: loaded=False (safe fallback, rtt={empty[0]['rtt_us']}us)")
+
+# 2. Dynamically load mod_entropy_probe into slot 0 across BOTH nodes
+ld0 = call_tool(13, "swarm_plugin_load", {"slot": 0, "module": "mod_entropy_probe"})
+assert all(r["actuator_status"] == 0 and "loaded:0:mod_entropy_probe" in r["data_utf8"] for r in ld0), f"load slot 0 failed: {ld0}"
+
+low_ent = call_tool(14, "swarm_plugin_exec", {"slot": 0, "payload": "A" * 64})
+high_bytes = bytes((i * 73 + 19) & 0xFF for i in range(64)).hex()
+high_ent = call_tool(15, "swarm_plugin_exec", {"slot": 0, "payload_hex": high_bytes})
+assert all(r["loaded"] and r["plugin_name"] == "mod_entropy_probe" and r["fields"]["high_entropy"] is False for r in low_ent), f"low_ent: {low_ent}"
+assert all(r["loaded"] and r["plugin_name"] == "mod_entropy_probe" and r["fields"]["high_entropy"] is True for r in high_ent), f"high_ent: {high_ent}"
+print(f"  mod_entropy_probe(slot 0): low_score={low_ent[0]['fields']['entropy_score']} high_score={high_ent[0]['fields']['entropy_score']} (n1={high_ent[0]['rtt_us']}us n2={high_ent[1]['rtt_us']}us)")
+
+# 3. Dynamically load mod_pattern_guard (ad-hoc DPI for \x7fELF signature) into slot 1 on n1
+ld1 = call_tool(16, "swarm_plugin_load", {"nodes": ["n1"], "slot": 1, "module": "mod_pattern_guard", "param0": 0x7f454c46, "param1": 0})
+assert ld1[0]["actuator_status"] == 0
+pat_miss = call_tool(17, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 1, "payload": "normal-benign-traffic-payload"})
+elf_hex = ("00" * 12) + "7f454c46" + ("11" * 16)
+pat_hit = call_tool(18, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 1, "payload_hex": elf_hex})
+assert pat_miss[0]["fields"]["matched"] is False and pat_hit[0]["fields"]["matched"] is True and pat_hit[0]["fields"]["first_offset"] == 12
+print(f"  mod_pattern_guard(slot 1): benign=False, ELF_header=True@offset=12 (rtt={pat_hit[0]['rtt_us']}us)")
+
+# 4. Dynamically load mod_xor_cipher (key=0x5A) into slot 2 on n2 and verify bit-exact transform + FNV-1a 64
+ld2 = call_tool(19, "swarm_plugin_load", {"nodes": ["n2"], "slot": 2, "module": "mod_xor_cipher", "param0": 0x5A})
+assert ld2[0]["actuator_status"] == 0
+src_msg = b"SYN4PS3-XDP-XOR"
+xr = call_tool(20, "swarm_plugin_exec", {"nodes": ["n2"], "slot": 2, "payload": src_msg.decode()})
+want_xor = bytes(b ^ 0x5A for b in src_msg)
+fnv = 14695981039346656037
+for b in want_xor:
+    fnv = ((fnv ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+assert xr[0]["fields"]["transformed_hex"] == want_xor.hex() and xr[0]["fields"]["fnv64_hex"] == f"{fnv:016x}", f"xor mismatch: {xr}"
+print(f"  mod_xor_cipher(slot 2): bit-exact XOR + FNV64={xr[0]['fields']['fnv64_hex']} (rtt={xr[0]['rtt_us']}us)")
+
+# 5. Live hot-swap slot 0 -> mod_latency_beacon, execute, then dynamically unload slot 0!
+ld_swap = call_tool(21, "swarm_plugin_load", {"nodes": ["n1"], "slot": 0, "module": "mod_latency_beacon"})
+assert ld_swap[0]["actuator_status"] == 0
+bcn = call_tool(22, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 0, "payload": ""})
+assert bcn[0]["plugin_name"] == "mod_latency_beacon" and bcn[0]["fields"]["ktime_ns"] > 0 and bcn[0]["fields"]["hits"] == 1
+print(f"  hot-swapped slot 0 -> mod_latency_beacon: cpu={bcn[0]['fields']['cpu_id']} hits={bcn[0]['fields']['hits']} (rtt={bcn[0]['rtt_us']}us)")
+
+unld = call_tool(23, "swarm_plugin_unload", {"nodes": ["n1"], "slot": 0})
+assert unld[0]["actuator_status"] == 0
+after_unld = call_tool(24, "swarm_plugin_exec", {"nodes": ["n1"], "slot": 0, "payload": "x"})
+assert after_unld[0]["loaded"] is False
+print(f"  swarm_plugin_unload(slot 0): cleanly unplugged (loaded=False)")
 
 proc.stdin.close()
 proc.wait(timeout=5)

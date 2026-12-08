@@ -1,0 +1,389 @@
+//go:build ignore
+
+/*
+ * Dynamic hot-pluggable eBPF XDP kernel modules for syn4ps3 v2_plugins[].
+ *
+ * Each SEC("xdp") program below is independently verified and hot-loaded at runtime
+ * into any slot (0..7) of v2_plugins (BPF_MAP_TYPE_PROG_ARRAY) via MapReplacements
+ * sharing the live node's v2_plugin_cfg and v2_stats_map — zero XDP detach/restart.
+ */
+
+#include "bpf_compat.h"
+#include "v2_core.h"
+
+struct v2_plugin_cfg {
+    __u32 active;
+    __u32 param0;
+    __u32 param1;
+    __u32 hits;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, V2_MAX_PLUGINS);
+    __type(key, __u32);
+    __type(value, struct v2_plugin_cfg);
+} v2_plugin_cfg_map SEC(".maps");
+
+static __always_inline int plug_parse_packet(struct xdp_md *ctx,
+                                             struct ethhdr **eth_out,
+                                             struct iphdr **ip_out,
+                                             struct udphdr **udp_out,
+                                             struct v2_msg **msg_out) {
+    void *data     = (void *)(long)BPF_CORE_READ(ctx, data);
+    void *data_end = (void *)(long)BPF_CORE_READ(ctx, data_end);
+
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end || eth->h_proto != bpf_htons(ETH_P_IP))
+        return -1;
+    struct iphdr *ip = (void *)(eth + 1);
+    if ((void *)(ip + 1) > data_end || ip->version != 4 || ip->ihl != 5 || ip->protocol != IPPROTO_UDP)
+        return -1;
+    struct udphdr *udp = (void *)(ip + 1);
+    if ((void *)(udp + 1) > data_end || udp->dest != bpf_htons(V2_PORT) ||
+        bpf_ntohs(udp->len) != sizeof(*udp) + sizeof(struct v2_msg))
+        return -1;
+    struct v2_msg *msg = (void *)(udp + 1);
+    if ((void *)(msg + 1) > data_end || msg->magic != bpf_htonl(V2_MAGIC))
+        return -1;
+
+    *eth_out = eth;
+    *ip_out  = ip;
+    *udp_out = udp;
+    *msg_out = msg;
+    return 0;
+}
+
+struct plug_csum_ctx {
+    const __u8 *base;
+    const void *data_end;
+    __u32       sum;
+};
+
+static long plug_csum_cb(__u64 idx, void *ctx) {
+    struct plug_csum_ctx *c = ctx;
+    if (idx >= (V2_FRAME_SIZE / 2))
+        return 1;
+    const __u8 *p = c->base + (idx * 2ULL);
+    if ((const void *)(p + 2) > c->data_end)
+        return 1;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    c->sum += (__u32)p[0] | ((__u32)p[1] << 8);
+#else
+    c->sum += ((__u32)p[0] << 8) | (__u32)p[1];
+#endif
+    return 0;
+}
+
+static __always_inline void plug_reply_tx(struct xdp_md *ctx,
+                                          struct ethhdr *eth,
+                                          struct iphdr *ip,
+                                          struct udphdr *udp,
+                                          struct v2_msg *msg) {
+    msg->ack    = msg->seq;
+    msg->opcode = V2_OP_PLUGIN_EXEC | V2_OP_RESP_BIT;
+
+    __u8 tmp_mac[ETH_ALEN];
+#pragma unroll
+    for (int i = 0; i < ETH_ALEN; i++) {
+        tmp_mac[i] = eth->h_dest[i];
+        eth->h_dest[i] = eth->h_source[i];
+        eth->h_source[i] = tmp_mac[i];
+    }
+    __be32 tmp_ip = ip->saddr;
+    ip->saddr     = ip->daddr;
+    ip->daddr     = tmp_ip;
+    ip->ttl       = 64;
+    ip->check     = 0;
+    ip->check     = v2_ipv4_csum(ip);
+
+    __be16 tmp_port = udp->source;
+    udp->source     = udp->dest;
+    udp->dest       = tmp_port;
+    udp->check      = 0;
+
+    __u32 sum = 0;
+    sum += (ip->saddr & 0xFFFFU) + (ip->saddr >> 16);
+    sum += (ip->daddr & 0xFFFFU) + (ip->daddr >> 16);
+    sum += bpf_htons(IPPROTO_UDP);
+    sum += udp->len;
+    sum += udp->source;
+    sum += udp->dest;
+    sum += udp->len;
+
+    struct plug_csum_ctx lctx = {
+        .base     = (const __u8 *)msg,
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+        .sum      = sum,
+    };
+    bpf_loop(V2_FRAME_SIZE / 2, plug_csum_cb, &lctx, 0);
+    sum = lctx.sum;
+    sum = (sum & 0xFFFFU) + (sum >> 16);
+    sum = (sum & 0xFFFFU) + (sum >> 16);
+    __u16 res = (__u16)(~sum);
+    udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
+}
+
+static __always_inline void plug_write_be32(__u8 *dst, __u32 v) {
+    dst[0] = (__u8)(v >> 24);
+    dst[1] = (__u8)(v >> 16);
+    dst[2] = (__u8)(v >> 8);
+    dst[3] = (__u8)(v);
+}
+
+static __always_inline void plug_write_be64(__u8 *dst, __u64 v) {
+    plug_write_be32(dst, (__u32)(v >> 32));
+    plug_write_be32(dst + 4, (__u32)(v));
+}
+
+/* ==================== PLUGIN 0: Wire-Speed Byte Entropy & Payload Classifier ==================== */
+struct entropy_ctx {
+    const __u8 *base;
+    const void *data_end;
+    __u32       len;
+    __u32       printable;
+    __u32       highbit;
+    __u32       zeros;
+    __u32       transitions;
+    __u8        prev;
+};
+
+static long entropy_cb(__u64 idx, void *ctx) {
+    struct entropy_ctx *c = ctx;
+    if (idx >= c->len || idx >= V2_SWARM_OPERAND_MAX)
+        return 1;
+    const __u8 *p = c->base + idx;
+    if ((const void *)(p + 1) > c->data_end)
+        return 1;
+    __u8 b = *p;
+    if (b == 0)
+        c->zeros++;
+    else if (b >= 0x20 && b <= 0x7e)
+        c->printable++;
+    else if (b >= 0x80)
+        c->highbit++;
+    if (idx > 0 && b != c->prev)
+        c->transitions++;
+    c->prev = b;
+    return 0;
+}
+
+SEC("xdp")
+int mod_entropy_probe(struct xdp_md *ctx) {
+    struct ethhdr *eth;
+    struct iphdr *ip;
+    struct udphdr *udp;
+    struct v2_msg *msg;
+    if (plug_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0)
+        return XDP_PASS;
+
+    __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
+    struct v2_plugin_cfg *cfg = bpf_map_lookup_elem(&v2_plugin_cfg_map, &slot);
+    if (cfg)
+        cfg->hits++;
+
+    __u32 plen = ((__u32)msg->body[12] << 8) | (__u32)msg->body[13];
+    if (plen == 0 || plen > V2_SWARM_OPERAND_MAX)
+        plen = V2_SWARM_OPERAND_MAX;
+
+    struct entropy_ctx ectx = {
+        .base     = &msg->body[V2_SWARM_OPERAND_OFF],
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+        .len      = plen,
+    };
+    bpf_loop(V2_SWARM_OPERAND_MAX, entropy_cb, &ectx, 0);
+
+    /* Integer entropy score in [0..255]: blends transition rate + high-bit density */
+    __u32 trans_pct = (plen > 1) ? ((ectx.transitions * 160U) / (plen - 1)) : 0;
+    __u32 high_pct  = (plen > 0) ? ((ectx.highbit * 160U) / plen) : 0;
+    __u32 score     = trans_pct + high_pct;
+    if (score > 255U)
+        score = 255U;
+
+    msg->body[0] = 1; /* plugin_id = mod_entropy_probe */
+    msg->body[1] = (__u8)slot;
+    msg->body[2] = (__u8)score;
+    msg->body[3] = (score >= 180U) ? 1 : 0; /* high-entropy / encrypted-or-compressed flag */
+    plug_write_be32(&msg->body[4],  plen);
+    plug_write_be32(&msg->body[8],  ectx.printable);
+    plug_write_be32(&msg->body[12], ectx.highbit);
+    plug_write_be32(&msg->body[16], ectx.zeros);
+    plug_write_be32(&msg->body[20], ectx.transitions);
+
+    plug_reply_tx(ctx, eth, ip, udp, msg);
+    return XDP_TX;
+}
+
+/* ==================== PLUGIN 1: Wire-Speed Keyed XOR Transform + FNV-1a 64-bit Hash ==================== */
+struct xor_ctx {
+    __u8       *base;
+    const void *data_end;
+    __u32       len;
+    __u8        key;
+    __u64       fnv;
+};
+
+static long xor_cb(__u64 idx, void *ctx) {
+    struct xor_ctx *c = ctx;
+    if (idx >= c->len || idx >= V2_SWARM_OPERAND_MAX)
+        return 1;
+    __u8 *p = c->base + idx;
+    if ((const void *)(p + 1) > c->data_end)
+        return 1;
+    __u8 out_b = (*p) ^ c->key;
+    *p = out_b;
+    c->fnv ^= (__u64)out_b;
+    c->fnv *= 1099511628211ULL;
+    return 0;
+}
+
+SEC("xdp")
+int mod_xor_cipher(struct xdp_md *ctx) {
+    struct ethhdr *eth;
+    struct iphdr *ip;
+    struct udphdr *udp;
+    struct v2_msg *msg;
+    if (plug_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0)
+        return XDP_PASS;
+
+    __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
+    struct v2_plugin_cfg *cfg = bpf_map_lookup_elem(&v2_plugin_cfg_map, &slot);
+    __u8 key = 0x5A;
+    if (cfg) {
+        cfg->hits++;
+        if (cfg->param0 != 0)
+            key = (__u8)(cfg->param0 & 0xFFU);
+    }
+
+    __u32 plen = ((__u32)msg->body[12] << 8) | (__u32)msg->body[13];
+    if (plen == 0 || plen > V2_SWARM_OPERAND_MAX)
+        plen = V2_SWARM_OPERAND_MAX;
+
+    struct xor_ctx xctx = {
+        .base     = &msg->body[V2_SWARM_OPERAND_OFF],
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+        .len      = plen,
+        .key      = key,
+        .fnv      = 14695981039346656037ULL,
+    };
+    bpf_loop(V2_SWARM_OPERAND_MAX, xor_cb, &xctx, 0);
+
+    msg->body[0] = 2; /* plugin_id = mod_xor_cipher */
+    msg->body[1] = (__u8)slot;
+    msg->body[2] = key;
+    msg->body[3] = 0;
+    plug_write_be32(&msg->body[4], plen);
+    plug_write_be64(&msg->body[8], xctx.fnv);
+
+    plug_reply_tx(ctx, eth, ip, udp, msg);
+    return XDP_TX;
+}
+
+/* ==================== PLUGIN 2: Ad-Hoc Wire-Speed 4-Byte DPI Signature Guard ==================== */
+struct pattern_ctx {
+    const __u8 *base;
+    const void *data_end;
+    __u32       len;
+    __u8        sig[4];
+    __u32       matches;
+    __u32       first_off;
+};
+
+static long pattern_cb(__u64 idx, void *ctx) {
+    struct pattern_ctx *c = ctx;
+    if (c->len < 4 || idx > (c->len - 4) || idx > (V2_SWARM_OPERAND_MAX - 4))
+        return 1;
+    const __u8 *p = c->base + idx;
+    if ((const void *)(p + 4) > c->data_end)
+        return 1;
+    if (p[0] == c->sig[0] && p[1] == c->sig[1] && p[2] == c->sig[2] && p[3] == c->sig[3]) {
+        if (c->matches == 0)
+            c->first_off = (__u32)idx;
+        c->matches++;
+    }
+    return 0;
+}
+
+SEC("xdp")
+int mod_pattern_guard(struct xdp_md *ctx) {
+    struct ethhdr *eth;
+    struct iphdr *ip;
+    struct udphdr *udp;
+    struct v2_msg *msg;
+    if (plug_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0)
+        return XDP_PASS;
+
+    __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
+    struct v2_plugin_cfg *cfg = bpf_map_lookup_elem(&v2_plugin_cfg_map, &slot);
+    __u32 pat = 0x7f454c46U; /* default "\x7fELF" */
+    __u32 drop_on_match = 0;
+    if (cfg) {
+        cfg->hits++;
+        if (cfg->param0 != 0)
+            pat = cfg->param0;
+        drop_on_match = cfg->param1;
+    }
+
+    __u32 plen = ((__u32)msg->body[12] << 8) | (__u32)msg->body[13];
+    if (plen == 0 || plen > V2_SWARM_OPERAND_MAX)
+        plen = V2_SWARM_OPERAND_MAX;
+
+    struct pattern_ctx pctx = {
+        .base     = &msg->body[V2_SWARM_OPERAND_OFF],
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+        .len      = plen,
+        .sig      = {(__u8)(pat >> 24), (__u8)(pat >> 16), (__u8)(pat >> 8), (__u8)pat},
+    };
+    bpf_loop(V2_SWARM_OPERAND_MAX, pattern_cb, &pctx, 0);
+
+    if (pctx.matches > 0 && drop_on_match != 0)
+        return XDP_DROP;
+
+    msg->body[0] = 3; /* plugin_id = mod_pattern_guard */
+    msg->body[1] = (__u8)slot;
+    msg->body[2] = (pctx.matches > 0) ? 1 : 0;
+    msg->body[3] = 0;
+    plug_write_be32(&msg->body[4],  pctx.matches);
+    plug_write_be32(&msg->body[8],  pctx.first_off);
+    plug_write_be32(&msg->body[12], pat);
+
+    plug_reply_tx(ctx, eth, ip, udp, msg);
+    return XDP_TX;
+}
+
+/* ==================== PLUGIN 3: Precision Kernel Clock & CPU-Affinity Beacon ==================== */
+SEC("xdp")
+int mod_latency_beacon(struct xdp_md *ctx) {
+    struct ethhdr *eth;
+    struct iphdr *ip;
+    struct udphdr *udp;
+    struct v2_msg *msg;
+    if (plug_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0)
+        return XDP_PASS;
+
+    __u32 slot = (__u32)(msg->batch_len & (V2_MAX_PLUGINS - 1));
+    struct v2_plugin_cfg *cfg = bpf_map_lookup_elem(&v2_plugin_cfg_map, &slot);
+    __u32 hits = 1;
+    if (cfg) {
+        cfg->hits++;
+        hits = cfg->hits;
+    }
+
+    __u64 now   = bpf_ktime_get_ns();
+    __u32 cpu   = bpf_get_smp_processor_id();
+    __u32 ifidx = BPF_CORE_READ(ctx, ingress_ifindex);
+
+    msg->body[0] = 4; /* plugin_id = mod_latency_beacon */
+    msg->body[1] = (__u8)slot;
+    msg->body[2] = 0;
+    msg->body[3] = 0;
+    plug_write_be64(&msg->body[4],  now);
+    plug_write_be32(&msg->body[12], cpu);
+    plug_write_be32(&msg->body[16], ifidx);
+    plug_write_be32(&msg->body[20], hits);
+
+    plug_reply_tx(ctx, eth, ip, udp, msg);
+    return XDP_TX;
+}
+
+char _license[] SEC("license") = "Dual BSD/GPL";

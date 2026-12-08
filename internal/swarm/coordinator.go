@@ -1,6 +1,7 @@
 package swarm
 
 import (
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -152,7 +153,7 @@ func (c *Coordinator) recvLoop() {
 				continue
 			}
 		}
-		res, err := wire.UnmarshalSwarmResult(buf[:n])
+		res, err := wire.UnmarshalSwarmResultVerified(buf[:n], c.k0, c.k1)
 		if err != nil {
 			continue
 		}
@@ -377,6 +378,132 @@ func (c *Coordinator) LatentRelay(srcName, dstName string, srcModelID, dstModelI
 		RelayRTTUS:   time.Since(start).Microseconds(),
 		LatentVec:    srcReports[0].StateVec,
 	}, nil
+}
+
+// PluginExecReport summarizes one node's direct XDP_TX reply from a hot-plugged kernel module.
+type PluginExecReport struct {
+	Node       string         `json:"node"`
+	Addr       string         `json:"addr"`
+	Slot       uint8          `json:"slot"`
+	Loaded     bool           `json:"loaded"`
+	PluginID   uint8          `json:"plugin_id"`
+	PluginName string         `json:"plugin_name"`
+	RTTUS      int64          `json:"rtt_us"`
+	Fields     map[string]any `json:"fields,omitempty"`
+	Error      string         `json:"error,omitempty"`
+}
+
+// LoadPlugin dynamically hot-plugs a named eBPF XDP module into slot (0..7) across selected nodes
+// via SipHash-authenticated OP_SWARM_INTENT without restarting the data plane.
+func (c *Coordinator) LoadPlugin(targets []string, slot uint8, moduleName string, param0, param1 uint32) ([]NodeActionReport, error) {
+	key := fmt.Sprintf("%d:%s", slot&(wire.V2MaxPlugins-1), moduleName)
+	var val [8]byte
+	binary.BigEndian.PutUint32(val[0:4], param0)
+	binary.BigEndian.PutUint32(val[4:8], param1)
+	operand, err := wire.EncodeBinaryOperand([]byte(key), val[:])
+	if err != nil {
+		return nil, err
+	}
+	return c.DispatchLatent(targets, 0, wire.SwarmSubopPluginLoad, nn.EncodeLatentIntent(nn.SwarmActNetPolicy, 0, 0), operand)
+}
+
+// UnloadPlugin removes the dynamically loaded eBPF module from slot (0..7) across selected nodes.
+func (c *Coordinator) UnloadPlugin(targets []string, slot uint8) ([]NodeActionReport, error) {
+	key := fmt.Sprintf("%d", slot&(wire.V2MaxPlugins-1))
+	operand, err := wire.EncodeBinaryOperand([]byte(key), nil)
+	if err != nil {
+		return nil, err
+	}
+	return c.DispatchLatent(targets, 0, wire.SwarmSubopPluginUnload, nn.EncodeLatentIntent(nn.SwarmActNetPolicy, 0, 0), operand)
+}
+
+// ExecPlugin dispatches a SipHash-authenticated OP_PLUGIN_EXEC frame directly into the
+// hot-plugged kernel eBPF module in slot (0..7) and decodes its immediate XDP_TX reply.
+func (c *Coordinator) ExecPlugin(targets []string, slot uint8, payload []byte) ([]PluginExecReport, error) {
+	nodes, err := c.selectNodes(targets)
+	if err != nil {
+		return nil, err
+	}
+	reports := make([]PluginExecReport, len(nodes))
+	var wg sync.WaitGroup
+	for i, node := range nodes {
+		wg.Add(1)
+		go func(idx int, nd NodeEndpoint) {
+			defer wg.Done()
+			tseq := c.taskSeq.Add(1)
+			cl, err := client.DialV2(nd.Addr, c.timeout, c.retries, tseq)
+			if err != nil {
+				reports[idx] = PluginExecReport{Node: nd.Name, Addr: nd.Addr, Slot: slot, Error: err.Error()}
+				return
+			}
+			defer cl.Close()
+
+			frame := wire.NewV2PluginExec(tseq, 0, c.k0, c.k1, tseq, slot, payload)
+			rep, err := cl.Exchange(frame)
+			if err != nil {
+				reports[idx] = PluginExecReport{Node: nd.Name, Addr: nd.Addr, Slot: slot, Error: err.Error()}
+				return
+			}
+			b := rep.Frame.Body
+			if b[0] == wire.V2PluginNotLoaded {
+				reports[idx] = PluginExecReport{
+					Node:   nd.Name,
+					Addr:   nd.Addr,
+					Slot:   b[1],
+					Loaded: false,
+					RTTUS:  rep.RTT.Microseconds(),
+				}
+				return
+			}
+			pr := PluginExecReport{
+				Node:     nd.Name,
+				Addr:     nd.Addr,
+				Slot:     b[1],
+				Loaded:   true,
+				PluginID: b[0],
+				RTTUS:    rep.RTT.Microseconds(),
+				Fields:   make(map[string]any),
+			}
+			switch b[0] {
+			case 1:
+				pr.PluginName = "mod_entropy_probe"
+				pr.Fields["entropy_score"] = b[2]
+				pr.Fields["high_entropy"] = b[3] == 1
+				pr.Fields["len"] = binary.BigEndian.Uint32(b[4:8])
+				pr.Fields["printable"] = binary.BigEndian.Uint32(b[8:12])
+				pr.Fields["highbit"] = binary.BigEndian.Uint32(b[12:16])
+				pr.Fields["zeros"] = binary.BigEndian.Uint32(b[16:20])
+				pr.Fields["transitions"] = binary.BigEndian.Uint32(b[20:24])
+			case 2:
+				pr.PluginName = "mod_xor_cipher"
+				pr.Fields["xor_key"] = b[2]
+				pLen := binary.BigEndian.Uint32(b[4:8])
+				if pLen > wire.SwarmOperandMax {
+					pLen = wire.SwarmOperandMax
+				}
+				pr.Fields["len"] = pLen
+				pr.Fields["fnv64_hex"] = fmt.Sprintf("%016x", binary.BigEndian.Uint64(b[8:16]))
+				pr.Fields["transformed_hex"] = hex.EncodeToString(b[wire.SwarmOperandOffset : wire.SwarmOperandOffset+pLen])
+			case 3:
+				pr.PluginName = "mod_pattern_guard"
+				pr.Fields["matched"] = b[2] == 1
+				pr.Fields["matches"] = binary.BigEndian.Uint32(b[4:8])
+				pr.Fields["first_offset"] = binary.BigEndian.Uint32(b[8:12])
+				pr.Fields["signature_hex"] = fmt.Sprintf("%08x", binary.BigEndian.Uint32(b[12:16]))
+			case 4:
+				pr.PluginName = "mod_latency_beacon"
+				pr.Fields["ktime_ns"] = binary.BigEndian.Uint64(b[4:12])
+				pr.Fields["cpu_id"] = binary.BigEndian.Uint32(b[12:16])
+				pr.Fields["ingress_ifindex"] = binary.BigEndian.Uint32(b[16:20])
+				pr.Fields["hits"] = binary.BigEndian.Uint32(b[20:24])
+			default:
+				pr.PluginName = fmt.Sprintf("plugin_%d", b[0])
+			}
+			reports[idx] = pr
+		}(i, node)
+	}
+	wg.Wait()
+	return reports, nil
 }
 
 // PushPolicyAll broadcasts a SipHash-authenticated OP_POLICY_SET frame across selected nodes.

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -228,6 +229,47 @@ func (s *Server) toolSpecs() []toolSpec {
 				},
 			},
 		},
+		{
+			Name:        "swarm_plugin_load",
+			Description: "Dynamically load and hot-plug an eBPF XDP kernel module (mod_entropy_probe, mod_xor_cipher, mod_pattern_guard, mod_latency_beacon) into v2_plugins[slot] on target node(s) without restarting XDP.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"slot", "module"},
+				"properties": map[string]any{
+					"nodes":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"slot":   map[string]any{"type": "integer", "minimum": 0, "maximum": 7},
+					"module": map[string]any{"type": "string", "enum": []string{"mod_entropy_probe", "mod_xor_cipher", "mod_pattern_guard", "mod_latency_beacon"}},
+					"param0": map[string]any{"type": "integer"},
+					"param1": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			Name:        "swarm_plugin_unload",
+			Description: "Dynamically unload an eBPF XDP kernel module from v2_plugins[slot] on target node(s).",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"slot"},
+				"properties": map[string]any{
+					"nodes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"slot":  map[string]any{"type": "integer", "minimum": 0, "maximum": 7},
+				},
+			},
+		},
+		{
+			Name:        "swarm_plugin_exec",
+			Description: "Execute a hot-plugged eBPF XDP kernel module in slot (0..7) directly in the datapath via SipHash-authenticated OP_PLUGIN_EXEC.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"slot"},
+				"properties": map[string]any{
+					"nodes":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"slot":        map[string]any{"type": "integer", "minimum": 0, "maximum": 7},
+					"payload":     map[string]any{"type": "string", "description": "UTF-8 payload bytes (used if payload_hex omitted)"},
+					"payload_hex": map[string]any{"type": "string", "description": "hex-encoded binary payload (up to 176 bytes)"},
+				},
+			},
+		},
 	}
 }
 
@@ -359,6 +401,51 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			}
 		}
 		return s.coord.LatentRelay(a.SourceNode, a.TargetNode, 0, a.TargetModel, act, operand)
+
+	case "swarm_plugin_load":
+		var a struct {
+			Nodes  []string `json:"nodes"`
+			Slot   uint8    `json:"slot"`
+			Module string   `json:"module"`
+			Param0 uint32   `json:"param0"`
+			Param1 uint32   `json:"param1"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		return s.coord.LoadPlugin(a.Nodes, a.Slot, a.Module, a.Param0, a.Param1)
+
+	case "swarm_plugin_unload":
+		var a struct {
+			Nodes []string `json:"nodes"`
+			Slot  uint8    `json:"slot"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		return s.coord.UnloadPlugin(a.Nodes, a.Slot)
+
+	case "swarm_plugin_exec":
+		var a struct {
+			Nodes      []string `json:"nodes"`
+			Slot       uint8    `json:"slot"`
+			Payload    string   `json:"payload"`
+			PayloadHex string   `json:"payload_hex"`
+		}
+		if err := json.Unmarshal(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		var data []byte
+		if a.PayloadHex != "" {
+			var err error
+			data, err = hex.DecodeString(a.PayloadHex)
+			if err != nil {
+				return nil, fmt.Errorf("decode payload_hex: %w", err)
+			}
+		} else {
+			data = []byte(a.Payload)
+		}
+		return s.coord.ExecPlugin(a.Nodes, a.Slot, data)
 
 	default:
 		return nil, fmt.Errorf("unknown tool %q", name)

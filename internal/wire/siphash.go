@@ -62,16 +62,16 @@ func SipHash24(k0, k1 uint64, msg []byte) uint64 {
 	return v0 ^ v1 ^ v2 ^ v3
 }
 
-// SignV2Control writes the 64-bit SipHash-2-4 MAC into f.Body[0..7] covering
-// the 40-byte authenticated control block (seq BE, opcode, model_id, 0, 0, body[8..39]).
+// SignV2Control writes the full-frame (256-byte) 64-bit SipHash-2-4 MAC into f.Body[0..7]
+// covering (seq BE, opcode, model_id, batch_len, 0, body[8..255]) — zero unauthenticated bytes.
 func SignV2Control(k0, k1 uint64, f *V2Frame) {
-	var authBuf [40]byte
+	var authBuf [256]byte
 	binary.BigEndian.PutUint32(authBuf[0:4], f.Seq)
 	authBuf[4] = f.Opcode
 	authBuf[5] = f.ModelID
-	authBuf[6] = 0
+	authBuf[6] = f.BatchLen
 	authBuf[7] = 0
-	copy(authBuf[8:40], f.Body[8:40])
+	copy(authBuf[8:256], f.Body[8:256])
 	tag := SipHash24(k0, k1, authBuf[:])
 	binary.BigEndian.PutUint64(f.Body[0:8], tag)
 }
