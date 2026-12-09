@@ -420,3 +420,90 @@ func TestKVMeshGCWatermarkPreventsTombstoneResurrection(t *testing.T) {
 		t.Fatalf("legitimate live pre-GC key lost on m2: ok=%v val=%q", ok, v)
 	}
 }
+
+func TestKVMeshSecurityInvariants(t *testing.T) {
+	k0, k1, err := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocAddr := func() string {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := c.LocalAddr().String()
+		c.Close()
+		return a
+	}
+	a1, a2 := allocAddr(), allocAddr()
+	peers := []PeerSyncEndpoint{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
+	m1, err := NewKVMesh("n1", a1, peers, k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m1.Close()
+
+	// 1. Release with token=0 MUST fail when lock is held.
+	m2, err := NewKVMesh("n2", a2, peers, k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+
+	acq := m1.AcquireLock(context.Background(), "crit", 5*time.Second)
+	if !acq.Acquired || acq.Token == 0 {
+		t.Fatalf("expected lock acquisition, got %+v", acq)
+	}
+	if ok, _ := m1.ReleaseLock("crit", 0); ok {
+		t.Fatalf("ReleaseLock(token=0) MUST fail when lock is held")
+	}
+	if ok, _ := m1.ReleaseLock("crit", acq.Token); !ok {
+		t.Fatalf("ReleaseLock with valid token failed")
+	}
+
+	// 2. Malicious BlobChunk with raw TotalChunks=65535 header MUST NOT OOM or allocate giant slices.
+	rawChunk := make([]byte, wire.BlobChunkHeaderLen+1)
+	rawChunk[0] = wire.BlobKindFile
+	rawChunk[4] = 0xFF
+	rawChunk[5] = 0xFF // total_chunks = 65535 (exceeds MaxBlobChunks=405)
+	rawChunk[wire.BlobChunkHeaderLen] = 'x'
+	badChunk := wire.KVSyncMsg{
+		Op:       wire.KVSyncOpBlobChunk,
+		MsgID:    900001,
+		OriginID: "n2",
+		Key:      []byte("evil.bin"),
+		Val:      rawChunk,
+	}
+	dst, _ := net.ResolveUDPAddr("udp4", a1)
+	conn, err := net.DialUDP("udp4", nil, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if raw, err := badChunk.MarshalSigned(k0, k1); err == nil {
+		_, _ = conn.Write(raw)
+	}
+	time.Sleep(30 * time.Millisecond)
+
+	// 3. Replayed LockReq MsgID MUST be ignored by sliding replay window.
+	lr := wire.KVSyncMsg{
+		Op:       wire.KVSyncOpLockReq,
+		MsgID:    900002,
+		OriginID: "n2",
+		Key:      []byte("replay-lock"),
+		Token:    1,
+		TTLMS:    5000,
+	}
+	rawLR, err := lr.MarshalSigned(k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = conn.Write(rawLR)
+	_, _ = conn.Write(rawLR) // exact duplicate MsgID
+	time.Sleep(30 * time.Millisecond)
+	// Verify mesh is still healthy and responsive.
+	m1.Put("post-security-check", []byte("ok"))
+	if v, _, _, ok := m1.Get("post-security-check"); !ok || string(v) != "ok" {
+		t.Fatalf("mesh degraded after malformed frames")
+	}
+}

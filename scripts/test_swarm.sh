@@ -8,6 +8,11 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT_DIR}/bin/syn4ps3"
+if [[ ! -x "${BIN}" ]]; then
+    echo "error: ${BIN} not found; run 'make build' first" >&2
+    exit 1
+fi
+
 BR="br-syn-sw"
 NS_COORD="syn-sw-coord"
 NS_N1="syn-sw-n1"
@@ -15,26 +20,26 @@ NS_N2="syn-sw-n2"
 IP_COORD="10.99.5.1"
 IP_N1="10.99.5.2"
 IP_N2="10.99.5.3"
-AUTH_KEY="000102030405060708090a0b0c0d0e0f"
 XDP_MODE="${XDP_MODE:-driver}"
 BPFFS_MNT="/run/syn4ps3-swarm-bpffs-$$"
 PIN_N1="${BPFFS_MNT}/n1"
 PIN_N2="${BPFFS_MNT}/n2"
-SANDBOX_N1="$(mktemp -d /tmp/syn4ps3-sw-n1.XXXXXX)"
-SANDBOX_N2="$(mktemp -d /tmp/syn4ps3-sw-n2.XXXXXX)"
-LOG_N1="$(mktemp /tmp/syn4ps3-sw-n1.XXXXXX.log)"
-LOG_N2="$(mktemp /tmp/syn4ps3-sw-n2.XXXXXX.log)"
-STUB_RDY_N1="/tmp/syn4ps3-sw-stub-n1-$$"
-STUB_RDY_N2="/tmp/syn4ps3-sw-stub-n2-$$"
+RUN_DIR="$(mktemp -d /tmp/syn4ps3-swarm.XXXXXX)"
+chmod 0700 "${RUN_DIR}"
+SANDBOX_N1="${RUN_DIR}/sandbox-n1"
+SANDBOX_N2="${RUN_DIR}/sandbox-n2"
+mkdir -p "${SANDBOX_N1}" "${SANDBOX_N2}"
+LOG_N1="${RUN_DIR}/n1.log"
+LOG_N2="${RUN_DIR}/n2.log"
+STUB_RDY_N1="${RUN_DIR}/stub-n1"
+STUB_RDY_N2="${RUN_DIR}/stub-n2"
+AUTH_KEY_FILE="${RUN_DIR}/auth.key"
+printf '%s\n' "000102030405060708090a0b0c0d0e0f" > "${AUTH_KEY_FILE}"
+chmod 0600 "${AUTH_KEY_FILE}"
 PID_N1=""
 PID_N2=""
 PID_STUB1=""
 PID_STUB2=""
-
-if [[ ! -x "${BIN}" ]]; then
-    echo "error: ${BIN} not found; run 'make build' first" >&2
-    exit 1
-fi
 
 cleanup() {
     local rc=$?
@@ -44,7 +49,7 @@ cleanup() {
             wait "${pid}" 2>/dev/null || true
         fi
     done
-    rm -rf "${PIN_N1}" "${PIN_N2}" "${SANDBOX_N1}" "${SANDBOX_N2}" "${STUB_RDY_N1}" "${STUB_RDY_N2}" 2>/dev/null || true
+    rm -rf "${PIN_N1}" "${PIN_N2}" 2>/dev/null || true
     if mountpoint -q "${BPFFS_MNT}" 2>/dev/null; then
         umount "${BPFFS_MNT}" 2>/dev/null || true
     fi
@@ -53,11 +58,14 @@ cleanup() {
     ip netns del "${NS_N1}" 2>/dev/null || true
     ip netns del "${NS_N2}" 2>/dev/null || true
     ip link del "${BR}" 2>/dev/null || true
+    for lk in brp-sw-c brp-sw-n1 brp-sw-n2; do
+        ip link del "${lk}" 2>/dev/null || true
+    done
     if [[ "${rc}" -ne 0 ]]; then
         echo "--- node 1 log ---" >&2; cat "${LOG_N1}" >&2 || true
         echo "--- node 2 log ---" >&2; cat "${LOG_N2}" >&2 || true
     fi
-    rm -f "${LOG_N1}" "${LOG_N2}"
+    rm -rf "${RUN_DIR}"
     exit "${rc}"
 }
 trap cleanup EXIT
@@ -111,7 +119,7 @@ ip netns exec "${NS_N1}" ping -c 1 -W 2 "${IP_N2}" >/dev/null
 
 # Pre-seed a 4 KiB binary artifact in n1's sandbox for multi-KB SYNK blob sync proof
 mkdir -p "${SANDBOX_N1}/state"
-python3 -c 'open(r"'"${SANDBOX_N1}/state/big.bin"'", "wb").write(bytes((i*41+7)&0xFF for i in range(4096)))'
+python3 -c 'import sys; open(sys.argv[1], "wb").write(bytes((i*41+7)&0xFF for i in range(4096)))' "${SANDBOX_N1}/state/big.bin"
 
 echo "[2/6] Starting native ${XDP_MODE}-mode XDP swarm nodes (n1, n2) with SYNK mesh, XDP forward routes & n2 --auto-adapt..."
 ip netns exec "${NS_N1}" "${BIN}" swarm-node \
@@ -119,7 +127,7 @@ ip netns exec "${NS_N1}" "${BIN}" swarm-node \
     --swarm-model "${ROOT_DIR}/testdata/v2_swarm_model.json" \
     --infer-model "${ROOT_DIR}/testdata/v2_weights_0.json" \
     --root "${SANDBOX_N1}" \
-    --auth-key "${AUTH_KEY}" \
+    --auth-key-file "${AUTH_KEY_FILE}" \
     --sync-listen "${IP_N1}:9997" \
     --peers "n2=${IP_N2}:9997" \
     --fwd-peers "0=${IP_N2}:9998" \
@@ -131,7 +139,7 @@ ip netns exec "${NS_N2}" "${BIN}" swarm-node \
     --swarm-model "${ROOT_DIR}/testdata/v2_swarm_model.json" \
     --infer-model "${ROOT_DIR}/testdata/v2_weights_0.json" \
     --root "${SANDBOX_N2}" \
-    --auth-key "${AUTH_KEY}" \
+    --auth-key-file "${AUTH_KEY_FILE}" \
     --sync-listen "${IP_N2}:9997" \
     --peers "n1=${IP_N1}:9997" \
     --fwd-peers "0=${IP_N1}:9998" \
@@ -150,12 +158,12 @@ echo "[3/6] Proving cold-ARP zero-drop v2_fwd_rb fallback (retries=0, deleted pe
 ip -n "${NS_N1}" neigh del "${IP_N2}" dev veth-sw-n1 2>/dev/null || true
 ip -n "${NS_N2}" neigh del "${IP_COORD}" dev veth-sw-n2 2>/dev/null || true
 
-ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY}" "${IP_N2}" <<'PY'
+ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY_FILE}" "${IP_N2}" <<'PY'
 import json, subprocess, sys
 
-bin_path, n1_addr, n2_addr, auth_key, ip_n2 = sys.argv[1:6]
+bin_path, n1_addr, n2_addr, auth_key_file, ip_n2 = sys.argv[1:6]
 proc = subprocess.Popen(
-    [bin_path, "mcp-serve", "--nodes", f"n1={n1_addr},n2={n2_addr}", "--auth-key", auth_key, "--retries", "0"],
+    [bin_path, "mcp-serve", "--nodes", f"n1={n1_addr},n2={n2_addr}", "--auth-key-file", auth_key_file, "--retries", "0"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
 )
 
@@ -186,12 +194,12 @@ proc.wait(timeout=5)
 PY
 
 echo "[4/6] Driving live 14-tool MCP JSON-RPC 2.0 LLM bridge across the native ${XDP_MODE}-mode XDP swarm..."
-ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY}" "${IP_N2}" <<'PY'
+ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY_FILE}" "${IP_N2}" <<'PY'
 import json, subprocess, sys, time
 
-bin_path, n1_addr, n2_addr, auth_key, ip_n2 = sys.argv[1:6]
+bin_path, n1_addr, n2_addr, auth_key_file, ip_n2 = sys.argv[1:6]
 proc = subprocess.Popen(
-    [bin_path, "mcp-serve", "--nodes", f"n1={n1_addr},n2={n2_addr}", "--auth-key", auth_key],
+    [bin_path, "mcp-serve", "--nodes", f"n1={n1_addr},n2={n2_addr}", "--auth-key-file", auth_key_file, "--allow-mutations"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
 )
 
@@ -339,12 +347,12 @@ PY
 echo "[4/6] Running Track 2 chaos test: SYNK anti-entropy self-healing under 30% tc netem packet loss..."
 if command -v tc >/dev/null 2>&1; then
     ip netns exec "${NS_N1}" tc qdisc add dev veth-sw-n1 root netem loss 30%
-    ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY}" <<'PY'
+    ip netns exec "${NS_COORD}" python3 - "${BIN}" "${IP_N1}:9998" "${IP_N2}:9998" "${AUTH_KEY_FILE}" <<'PY'
 import json, subprocess, sys, time
 
-bin_path, n1_addr, n2_addr, auth_key = sys.argv[1:5]
+bin_path, n1_addr, n2_addr, auth_key_file = sys.argv[1:5]
 proc = subprocess.Popen(
-    [bin_path, "mcp-serve", "--nodes", f"n1={n1_addr},n2={n2_addr}", "--auth-key", auth_key],
+    [bin_path, "mcp-serve", "--nodes", f"n1={n1_addr},n2={n2_addr}", "--auth-key-file", auth_key_file, "--allow-mutations"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
 )
 

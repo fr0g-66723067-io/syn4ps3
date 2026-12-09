@@ -8,6 +8,11 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT_DIR}/bin/syn4ps3"
+if [[ ! -x "${BIN}" ]]; then
+    echo "error: ${BIN} not found; run 'make build' first" >&2
+    exit 1
+fi
+
 NS_TX="syn-tx"
 NS_RX="syn-rx"
 VETH_TX="veth-tx"
@@ -17,39 +22,39 @@ IP_RX="10.99.0.2"
 BPFFS_MNT="/run/syn4ps3-bpffs-$$"
 PIN_DIR="${BPFFS_MNT}/maps"
 XDP_MODE="${XDP_MODE:-driver}"
-SERVE_LOG="$(mktemp /tmp/syn4ps3-serve.XXXXXX.log)"
-STUB_LOG="$(mktemp /tmp/syn4ps3-stub.XXXXXX.log)"
-STUB_READY="/tmp/syn4ps3-stub-ready-$$"
+RUN_DIR="$(mktemp -d /tmp/syn4ps3-netns.XXXXXX)"
+chmod 0700 "${RUN_DIR}"
+SERVE_LOG="${RUN_DIR}/serve.log"
+STUB_LOG="${RUN_DIR}/stub.log"
+STUB_READY="${RUN_DIR}/stub-ready"
+RB_LOG="${RUN_DIR}/ringbuf.jsonl"
 SERVE_PID=""
 STUB_PID=""
-
-if [[ ! -x "${BIN}" ]]; then
-    echo "error: ${BIN} not found; run 'make build' first" >&2
-    exit 1
-fi
+WATCH_PID=""
 
 cleanup() {
     local rc=$?
-    for pid in "${SERVE_PID}" "${STUB_PID}"; do
+    for pid in "${WATCH_PID}" "${SERVE_PID}" "${STUB_PID}"; do
         if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
             kill -TERM "${pid}" 2>/dev/null || true
             wait "${pid}" 2>/dev/null || true
         fi
     done
-    rm -rf "${PIN_DIR}" "${STUB_READY}" 2>/dev/null || true
+    rm -rf "${PIN_DIR}" 2>/dev/null || true
     if mountpoint -q "${BPFFS_MNT}" 2>/dev/null; then
         umount "${BPFFS_MNT}" 2>/dev/null || true
     fi
     rmdir "${BPFFS_MNT}" 2>/dev/null || true
     ip netns del "${NS_TX}" 2>/dev/null || true
     ip netns del "${NS_RX}" 2>/dev/null || true
+    ip link del "${VETH_TX}" 2>/dev/null || true
     if [[ "${rc}" -ne 0 ]]; then
         echo "--- serve log ---" >&2
         cat "${SERVE_LOG}" >&2 || true
         echo "--- stub log ---" >&2
         cat "${STUB_LOG}" >&2 || true
     fi
-    rm -f "${SERVE_LOG}" "${STUB_LOG}"
+    rm -rf "${RUN_DIR}"
     exit "${rc}"
 }
 trap cleanup EXIT
@@ -59,6 +64,7 @@ mount -t bpf bpffs "${BPFFS_MNT}"
 
 ip netns del "${NS_TX}" 2>/dev/null || true
 ip netns del "${NS_RX}" 2>/dev/null || true
+ip link del "${VETH_TX}" 2>/dev/null || true
 
 echo "[1/7] Setting up network namespaces (${NS_TX} <-> ${NS_RX}) and veth pair..."
 ip netns add "${NS_TX}"
@@ -85,6 +91,7 @@ if [[ "${XDP_MODE}" == "driver" ]]; then
         kill -0 "${STUB_PID}" 2>/dev/null || { echo "error: stub exited prematurely" >&2; exit 1; }
         sleep 0.05
     done
+    [[ -e "${STUB_READY}" ]] || { echo "error: timed out waiting for XDP stub" >&2; exit 1; }
 else
     echo "[2/7] Attaching XDP MLP on ${VETH_RX} (${NS_RX}) in ${XDP_MODE} mode..."
 fi
@@ -216,7 +223,6 @@ ip netns exec "${NS_RX}" "${BIN}" swap \
     --weights "${ROOT_DIR}/testdata/weights_trained.json"
 
 echo "[8/8] Streaming asynchronous BPF_MAP_TYPE_RINGBUF telemetry while classifying 16 samples..."
-RB_LOG="$(mktemp /tmp/syn4ps3-rb.XXXXXX.jsonl)"
 ip netns exec "${NS_RX}" "${BIN}" watch \
     --pin-dir "${PIN_DIR}" \
     --count 16 \
@@ -231,9 +237,9 @@ ip netns exec "${NS_TX}" "${BIN}" send \
     --weights "${ROOT_DIR}/testdata/weights_trained.json"
 
 wait "${WATCH_PID}"
+WATCH_PID=""
 rb_lines="$(wc -l < "${RB_LOG}")"
 echo "  ringbuf streamed ${rb_lines} telemetry events (sample: $(head -n1 "${RB_LOG}"))"
-rm -f "${RB_LOG}"
 [[ "${rb_lines}" -eq 16 ]] || { echo "error: expected 16 ringbuf events, got ${rb_lines}" >&2; exit 1; }
 
 echo "--- final kernel stats ---"

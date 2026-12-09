@@ -8,17 +8,19 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT_DIR}/bin/syn4ps3"
-DEV_ID=99
-SERVE_LOG="$(mktemp /tmp/syn4ps3-offload.XXXXXX.log)"
-BPFFS_MNT="/run/syn4ps3-offload-bpffs-$$"
-PIN_DIR="${BPFFS_MNT}/offload"
-SERVE_PID=""
-CREATED_NSIM=0
-
 if [[ ! -x "${BIN}" ]]; then
     echo "error: ${BIN} not found; run 'make build' first" >&2
     exit 1
 fi
+
+DEV_ID=99
+RUN_DIR="$(mktemp -d /tmp/syn4ps3-offload.XXXXXX)"
+chmod 0700 "${RUN_DIR}"
+SERVE_LOG="${RUN_DIR}/offload.log"
+BPFFS_MNT="/run/syn4ps3-offload-bpffs-$$"
+PIN_DIR="${BPFFS_MNT}/offload"
+SERVE_PID=""
+CREATED_NSIM=0
 
 cleanup() {
     local rc=$?
@@ -38,7 +40,7 @@ cleanup() {
         echo "--- offload serve log ---" >&2
         cat "${SERVE_LOG}" >&2 || true
     fi
-    rm -f "${SERVE_LOG}"
+    rm -rf "${RUN_DIR}"
     exit "${rc}"
 }
 trap cleanup EXIT
@@ -46,12 +48,12 @@ trap cleanup EXIT
 echo "[1/4] Probing physical/host NICs for SmartNIC XDP hardware offload..."
 "${BIN}" probe
 
-echo "[2/4] Loading Linux netdevsim SmartNIC simulator (dev_id=${DEV_ID})..."
+echo "[2/4] Loading Linux netdevsim SmartNIC simulator..."
 modprobe netdevsim
-# Clean any stale dev_id=99
-if [[ -d "/sys/bus/netdevsim/devices/netdevsim${DEV_ID}" ]]; then
-    echo "${DEV_ID}" > /sys/bus/netdevsim/del_device
-fi
+# Pick an unused dev_id starting at 99 to avoid clobbering any pre-existing netdevsim device.
+while [[ -d "/sys/bus/netdevsim/devices/netdevsim${DEV_ID}" ]]; do
+    DEV_ID=$((DEV_ID + 1))
+done
 echo "${DEV_ID} 1" > /sys/bus/netdevsim/new_device
 CREATED_NSIM=1
 udevadm settle --timeout=3 2>/dev/null || sleep 0.2
@@ -90,6 +92,7 @@ for _ in $(seq 1 50); do
     kill -0 "${SERVE_PID}" 2>/dev/null || { echo "error: offload serve exited prematurely" >&2; exit 1; }
     sleep 0.05
 done
+[[ -e "${PIN_DIR}/offload_model_map" ]] || { echo "error: timed out waiting for offload_model_map" >&2; exit 1; }
 
 link_state="$(ip -d link show dev "${NSIM_IF}")"
 echo "${link_state}" | grep -E "prog/xdp|xdpoffload|${NSIM_IF}"

@@ -1,6 +1,9 @@
 package nn
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestForwardFixedPointSemantics(t *testing.T) {
 	var m Model
@@ -45,5 +48,24 @@ func TestValidateRejectsHugeShift(t *testing.T) {
 	m := Model{Shift1: MaxShift + 1}
 	if err := m.Validate(); err == nil {
 		t.Fatalf("expected error for shift1=%d", m.Shift1)
+	}
+}
+
+func TestForwardInt64BiasSaturationAndDatasets(t *testing.T) {
+	var m Model
+	m.W1[0][0] = 127
+	m.B1[0] = math.MaxInt32
+	m.W2[0][0] = 127
+	m.B2[0] = math.MaxInt32
+	m.W2[1][0] = -127
+	m.B2[1] = math.MinInt32
+	var in [InDim]int8
+	in[0] = 127
+	out := m.Forward(in)
+	if out[0] != 127 || out[1] != -128 {
+		t.Fatalf("expected saturated [+127,-128], got %v", out)
+	}
+	if got := GenerateTelemetryDataset(1, -3); got != nil {
+		t.Fatalf("expected nil for negative perClass, got %d", len(got))
 	}
 }

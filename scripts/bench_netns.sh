@@ -8,6 +8,11 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT_DIR}/bin/syn4ps3"
+if [[ ! -x "${BIN}" ]]; then
+    echo "error: ${BIN} not found; run 'make build' first" >&2
+    exit 1
+fi
+
 NS_TX="syn-b-tx"
 NS_RX="syn-b-rx"
 IP_TX="10.99.3.1"
@@ -16,14 +21,11 @@ COUNT="${COUNT:-3000}"
 WARMUP="${WARMUP:-200}"
 BPFFS_MNT="/run/syn4ps3-bench-bpffs-$$"
 PIN_DIR="${BPFFS_MNT}/maps"
-STUB_READY="/tmp/syn4ps3-bench-stub-$$"
+RUN_DIR="$(mktemp -d /tmp/syn4ps3-bench.XXXXXX)"
+chmod 0700 "${RUN_DIR}"
+STUB_READY="${RUN_DIR}/stub-ready"
 SRV_PID=""
 STUB_PID=""
-
-if [[ ! -x "${BIN}" ]]; then
-    echo "error: ${BIN} not found; run 'make build' first" >&2
-    exit 1
-fi
 
 stop_procs() {
     for pid in "${SRV_PID}" "${STUB_PID}"; do
@@ -38,6 +40,7 @@ stop_procs() {
 }
 
 cleanup() {
+    local rc=$?
     stop_procs
     if mountpoint -q "${BPFFS_MNT}" 2>/dev/null; then
         umount "${BPFFS_MNT}" 2>/dev/null || true
@@ -45,6 +48,9 @@ cleanup() {
     rmdir "${BPFFS_MNT}" 2>/dev/null || true
     ip netns del "${NS_TX}" 2>/dev/null || true
     ip netns del "${NS_RX}" 2>/dev/null || true
+    ip link del veth-b-tx 2>/dev/null || true
+    rm -rf "${RUN_DIR}"
+    exit "${rc}"
 }
 trap cleanup EXIT
 
@@ -53,6 +59,7 @@ mount -t bpf bpffs "${BPFFS_MNT}"
 
 ip netns del "${NS_TX}" 2>/dev/null || true
 ip netns del "${NS_RX}" 2>/dev/null || true
+ip link del veth-b-tx 2>/dev/null || true
 
 ip netns add "${NS_TX}"
 ip netns add "${NS_RX}"
@@ -74,10 +81,12 @@ echo "=== syn4ps3 Benchmark (count=${COUNT}, warmup=${WARMUP}, verified bit-exac
 ip netns exec "${NS_TX}" "${BIN}" stub --iface veth-b-tx --mode driver --ready-file "${STUB_READY}" >/dev/null 2>&1 &
 STUB_PID=$!
 for _ in $(seq 1 50); do [[ -e "${STUB_READY}" ]] && break; sleep 0.05; done
+[[ -e "${STUB_READY}" ]] || { echo "error: timed out waiting for bench stub (1a)" >&2; exit 1; }
 
 ip netns exec "${NS_RX}" "${BIN}" serve --iface veth-b-rx --mode driver --telemetry=false --weights "${ROOT_DIR}/testdata/weights_trained.json" --pin-dir "${PIN_DIR}" >/dev/null 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 50); do [[ -e "${PIN_DIR}/stats_map" ]] && break; sleep 0.05; done
+[[ -e "${PIN_DIR}/stats_map" ]] || { echo "error: timed out waiting for bench serve (1a)" >&2; exit 1; }
 
 ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-drv-no-rb-1w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 1 --weights "${ROOT_DIR}/testdata/weights_trained.json"
 ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-drv-no-rb-4w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 4 --weights "${ROOT_DIR}/testdata/weights_trained.json"
@@ -87,10 +96,12 @@ stop_procs
 ip netns exec "${NS_TX}" "${BIN}" stub --iface veth-b-tx --mode driver --ready-file "${STUB_READY}" >/dev/null 2>&1 &
 STUB_PID=$!
 for _ in $(seq 1 50); do [[ -e "${STUB_READY}" ]] && break; sleep 0.05; done
+[[ -e "${STUB_READY}" ]] || { echo "error: timed out waiting for bench stub (1b)" >&2; exit 1; }
 
 ip netns exec "${NS_RX}" "${BIN}" serve --iface veth-b-rx --mode driver --telemetry=true --weights "${ROOT_DIR}/testdata/weights_trained.json" --pin-dir "${PIN_DIR}" >/dev/null 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 50); do [[ -e "${PIN_DIR}/stats_map" ]] && break; sleep 0.05; done
+[[ -e "${PIN_DIR}/stats_map" ]] || { echo "error: timed out waiting for bench serve (1b)" >&2; exit 1; }
 
 ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-drv-rb-1w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 1 --weights "${ROOT_DIR}/testdata/weights_trained.json"
 ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-drv-rb-4w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 4 --weights "${ROOT_DIR}/testdata/weights_trained.json"
@@ -100,6 +111,7 @@ stop_procs
 ip netns exec "${NS_RX}" "${BIN}" serve --iface veth-b-rx --mode generic --telemetry=false --weights "${ROOT_DIR}/testdata/weights_trained.json" --pin-dir "${PIN_DIR}" >/dev/null 2>&1 &
 SRV_PID=$!
 for _ in $(seq 1 50); do [[ -e "${PIN_DIR}/stats_map" ]] && break; sleep 0.05; done
+[[ -e "${PIN_DIR}/stats_map" ]] || { echo "error: timed out waiting for bench serve (generic)" >&2; exit 1; }
 
 ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-gen-no-rb-1w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 1 --weights "${ROOT_DIR}/testdata/weights_trained.json"
 ip netns exec "${NS_TX}" "${BIN}" bench --label "xdp-gen-no-rb-4w" --addr "${IP_RX}:9999" --count "${COUNT}" --warmup "${WARMUP}" --workers 4 --weights "${ROOT_DIR}/testdata/weights_trained.json"

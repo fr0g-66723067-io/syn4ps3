@@ -301,3 +301,159 @@ func TestXDPV2TailCallSuite(t *testing.T) {
 		t.Fatalf("VerifyPluginsAll failed: rep=%+v err=%v", prep, err)
 	}
 }
+
+func TestXDPV2HardeningAndPluginsProgTestRun(t *testing.T) {
+	if !hasBPFVerifyCap() {
+		t.Skip("requires root or CAP_BPF for BPF_PROG_TEST_RUN")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	zero := uint32(0)
+	luts := v2LutsToBPF(nn.DefaultV2LUTs())
+	if err := objs.V2LutMap.Update(&zero, &luts, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	for idx, prog := range map[uint32]*ebpf.Program{
+		v2StageL1: objs.XdpV2Layer1,
+		v2StageL2: objs.XdpV2Layer2,
+		v2StageL3: objs.XdpV2Layer3,
+	} {
+		fd := uint32(prog.FD())
+		if err := objs.V2Progs.Update(&idx, &fd, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	k0, k1, _ := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	ctrl := xdpv2V2ModelCtrl{ActiveSlot: 0, EvalStride: 8, ConfThreshold: 60, AuthK0: k0, AuthK1: k1}
+	if err := objs.V2CtrlMap.Update(&zero, &ctrl, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	// Load all 4 plugin modules into v2_plugins[0..3] sharing v2_plugin_cfg_map/v2_ctrl_map/v2_runtime_map.
+	pspec, err := loadXdpplug()
+	if err != nil {
+		t.Fatalf("loadXdpplug: %v", err)
+	}
+	var plugProgs []*ebpf.Program
+	defer func() {
+		for _, p := range plugProgs {
+			_ = p.Close()
+		}
+	}()
+	for slot, modName := range AvailablePlugins {
+		minSpec := &ebpf.CollectionSpec{
+			Maps: map[string]*ebpf.MapSpec{
+				xdpplugMapV2PluginCfgMap: pspec.Maps[xdpplugMapV2PluginCfgMap].Copy(),
+				xdpplugMapV2CtrlMap:      pspec.Maps[xdpplugMapV2CtrlMap].Copy(),
+				xdpplugMapV2RuntimeMap:   pspec.Maps[xdpplugMapV2RuntimeMap].Copy(),
+			},
+			Programs:  map[string]*ebpf.ProgramSpec{modName: pspec.Programs[modName].Copy()},
+			ByteOrder: pspec.ByteOrder,
+		}
+		coll, err := ebpf.NewCollectionWithOptions(minSpec, ebpf.CollectionOptions{
+			MapReplacements: map[string]*ebpf.Map{
+				xdpplugMapV2PluginCfgMap: objs.V2PluginCfgMap,
+				xdpplugMapV2CtrlMap:      objs.V2CtrlMap,
+				xdpplugMapV2RuntimeMap:   objs.V2RuntimeMap,
+			},
+		})
+		if err != nil {
+			t.Fatalf("load plugin %s: %v", modName, err)
+		}
+		cloned, err := coll.Programs[modName].Clone()
+		coll.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		plugProgs = append(plugProgs, cloned)
+		s := uint32(slot)
+		cfg := xdpv2V2PluginCfg{Active: 1, Param0: 0x5A, Param1: 0}
+		if modName == xdpplugProgModPatternGuard {
+			cfg.Param0 = 0x7f454c46
+		}
+		if err := objs.V2PluginCfgMap.Update(&s, &cfg, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+		fd := uint32(cloned.FD())
+		if err := objs.V2Plugins.Update(&s, &fd, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const xdpPass = 2
+	const xdpTx = 3
+	const xdpDrop = 1
+	srcMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	dstMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	srcIP := net.IPv4(10, 99, 4, 1)
+	dstIP := net.IPv4(10, 99, 4, 2)
+	runRaw := func(pkt []byte) (uint32, []byte) {
+		ret, out, err := objs.XdpV2Entry.Test(pkt)
+		if err != nil {
+			t.Fatalf("XdpV2Entry.Test: %v", err)
+		}
+		return ret, out
+	}
+
+	// 1. Exercise all 4 loaded plugins via OP_PLUGIN_EXEC and verify signed reply MACs.
+	for slot := uint8(0); slot < 4; slot++ {
+		payload := []byte("SYN4PS3-TEST-PAYLOAD-\x7fELF-1234567890")
+		f := wire.NewV2PluginExec(uint32(10+slot), 0, k0, k1, uint32(slot+1), slot, payload)
+		ret, out := runRaw(buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, f.MarshalBinary()))
+		if ret != xdpTx {
+			t.Fatalf("plugin slot %d (%s): got ret=%d want XDP_TX", slot, AvailablePlugins[slot], ret)
+		}
+		resp, err := wire.UnmarshalV2(out[42:])
+		if err != nil {
+			t.Fatalf("unmarshal plugin slot %d reply: %v", slot, err)
+		}
+		if resp.Body[0] == wire.V2PluginNotLoaded || !wire.VerifyV2ReplyMAC32(k0, k1, resp) {
+			t.Fatalf("plugin slot %d invalid reply: status=0x%02x mac_ok=%v", slot, resp.Body[0], wire.VerifyV2ReplyMAC32(k0, k1, resp))
+		}
+	}
+
+	// 2. Sliding replay window: out-of-order seq=10 after seq=12 succeeds, exact duplicate seq=10 drops!
+	f12 := wire.NewV2PolicySet(20, 0, k0, k1, 12, 0x06, false, 8, 80, 0)
+	if ret, _ := runRaw(buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, f12.MarshalBinary())); ret != xdpTx {
+		t.Fatalf("seq=12 expected XDP_TX, got %d", ret)
+	}
+	f10 := wire.NewV2PolicySet(21, 0, k0, k1, 10, 0x06, false, 8, 80, 0)
+	if ret, _ := runRaw(buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, f10.MarshalBinary())); ret != xdpTx {
+		t.Fatalf("out-of-order seq=10 within 64-entry window expected XDP_TX, got %d", ret)
+	}
+	if ret, _ := runRaw(buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, f10.MarshalBinary())); ret != xdpDrop {
+		t.Fatalf("duplicate seq=10 expected XDP_DROP, got %d", ret)
+	}
+
+	// 3. Forged Hop-2 OP_SWARM_FORWARD (hop=1 without valid V2_DOMAIN_FWD MAC) MUST be dropped.
+	var forgedFwd wire.V2Frame
+	forgedFwd.Magic = wire.V2Magic
+	forgedFwd.Version = wire.V2Version
+	forgedFwd.Opcode = wire.V2OpSwarmForward
+	forgedFwd.Seq = 30
+	forgedFwd.Body[2] = 1 // hop=1 claiming to come from Hop-1 peer
+	if ret, _ := runRaw(buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, forgedFwd.MarshalBinary())); ret != xdpDrop {
+		t.Fatalf("forged Hop-2 OP_SWARM_FORWARD expected XDP_DROP, got %d", ret)
+	}
+
+	// 4. Broadcast dstIP (255.255.255.255) and fragmented IPv4 must XDP_PASS (never amplify/reflect).
+	pingRaw := wire.NewV2Ping(31, 0).MarshalBinary()
+	bcastPkt := buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, net.IPv4(255, 255, 255, 255), 45000, wire.V2DefaultPort, pingRaw)
+	if ret, _ := runRaw(bcastPkt); ret != xdpPass {
+		t.Fatalf("broadcast dstIP expected XDP_PASS, got %d", ret)
+	}
+	fragPkt := buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, pingRaw)
+	fragPkt[14+6] = 0x20 // set MF (More Fragments) bit in IPv4 frag_off
+	if ret, _ := runRaw(fragPkt); ret != xdpPass {
+		t.Fatalf("fragmented IPv4 expected XDP_PASS, got %d", ret)
+	}
+}
