@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net"
 	"sort"
 	"sync"
@@ -31,6 +32,11 @@ const (
 	defaultTombstoneTTL          = 5 * time.Minute
 	defaultHistoryTTL            = 10 * time.Minute
 	defaultMaxAssemblies         = 256
+	defaultMaxKVEntries          = 4096
+	defaultMaxLocks              = 512
+	maxLockTTL                   = 5 * time.Minute
+	maxLamportSafe               = math.MaxUint64 / 2
+	syncRespMinInterval          = 50 * time.Millisecond
 )
 
 type kvEntry struct {
@@ -45,6 +51,57 @@ type lockEntry struct {
 	Holder    string
 	Token     uint64
 	ExpiresAt time.Time
+	Pending   bool
+}
+
+type peerMsgReplay struct {
+	maxID  uint32
+	bitmap uint64
+	seenAt time.Time
+}
+
+func (r *peerMsgReplay) accept(id uint32, now time.Time) bool {
+	if id == 0 {
+		return true
+	}
+	r.seenAt = now
+	if r.maxID == 0 && r.bitmap == 0 {
+		r.maxID = id
+		r.bitmap = 1
+		return true
+	}
+	diff := int32(id - r.maxID)
+	if diff > 0 {
+		shift := uint32(diff)
+		if shift >= 64 {
+			r.bitmap = 1
+		} else {
+			r.bitmap = (r.bitmap << shift) | 1
+		}
+		r.maxID = id
+		return true
+	}
+	behind := uint32(-diff)
+	if behind >= 64 {
+		return false
+	}
+	bit := uint64(1) << behind
+	if r.bitmap&bit != 0 {
+		return false
+	}
+	r.bitmap |= bit
+	return true
+}
+
+func remainingMS(exp time.Time) uint32 {
+	rem := time.Until(exp).Milliseconds()
+	if rem <= 0 {
+		return 0
+	}
+	if rem > math.MaxUint32 {
+		return math.MaxUint32
+	}
+	return uint32(rem)
 }
 
 // LockDecision reports the outcome of a distributed lock acquire/release/status operation.
@@ -102,17 +159,18 @@ type lockVote struct {
 // KVMesh implements a lightweight, SipHash-2-4 authenticated binary LWW KV replication
 // and quorum distributed lease-locking protocol ("SYNK") directly between swarm nodes.
 type KVMesh struct {
-	nodeID string
-	k0, k1 uint64
-	peers  []PeerSyncEndpoint
-	conn   *net.UDPConn
+	nodeID  string
+	k0, k1  uint64
+	peers   []PeerSyncEndpoint
+	peerIPs map[string]struct{}
+	conn    *net.UDPConn
 
-	msgSeq      atomic.Uint32
-	sentCnt     atomic.Uint64
-	appCnt      atomic.Uint64
-	authRej     atomic.Uint64
-	aeRepairs   atomic.Uint64
-	keysRep     atomic.Uint64
+	msgSeq          atomic.Uint32
+	sentCnt         atomic.Uint64
+	appCnt          atomic.Uint64
+	authRej         atomic.Uint64
+	aeRepairs       atomic.Uint64
+	keysRep         atomic.Uint64
 	blobsRecv       atomic.Uint64
 	evictedCnt      atomic.Uint64
 	watermarkResets atomic.Uint64
@@ -123,25 +181,31 @@ type KVMesh struct {
 	tombstoneTTL  time.Duration
 	historyTTL    time.Duration
 	maxAssemblies int
+	maxKVEntries  int
+	maxLocks      int
 
-	mu          sync.RWMutex
-	lamport     uint64
-	gcWatermark uint64
-	lastToken   uint64
-	kv        map[string]kvEntry
-	locks     map[string]lockEntry
+	mu            sync.RWMutex
+	lamport       uint64
+	gcWatermark   uint64
+	lastToken     uint64
+	kv            map[string]kvEntry
+	locks         map[string]lockEntry
+	lockHighToken map[string]uint64
 
 	voteMu sync.Mutex
 	votes  map[uint32]chan lockVote
 
-	aeMu        sync.Mutex
-	lastSyncReq map[string]time.Time
+	aeMu         sync.Mutex
+	lastSyncReq  map[string]time.Time
+	lastSyncResp map[string]time.Time
+	peerReplays  map[string]*peerMsgReplay
 
 	blobMu      sync.Mutex
 	assemblies  map[string]*blobAssembly
-	blobAcks    map[uint64]chan string
+	blobAcks    map[uint64][]chan string
 	blobHandler BlobReceiveHandler
 
+	wg       sync.WaitGroup
 	stopOnce sync.Once
 	done     chan struct{}
 }
@@ -149,7 +213,14 @@ type KVMesh struct {
 // NewKVMesh constructs a binary KV/lock replication mesh. If listenAddr is empty,
 // the mesh operates in local-only mode without opening a UDP sync socket.
 func NewKVMesh(nodeID, listenAddr string, peers []PeerSyncEndpoint, k0, k1 uint64) (*KVMesh, error) {
+	if k0 == 0 && k1 == 0 {
+		return nil, wire.ErrZeroAuthKey
+	}
+	if len(nodeID) > wire.KVSyncMaxOriginLen {
+		return nil, fmt.Errorf("nodeID %q exceeds %d bytes", nodeID, wire.KVSyncMaxOriginLen)
+	}
 	resolved := make([]PeerSyncEndpoint, 0, len(peers))
+	peerIPs := make(map[string]struct{}, len(peers))
 	for _, p := range peers {
 		if p.Addr == "" || p.ID == nodeID {
 			continue
@@ -160,6 +231,7 @@ func NewKVMesh(nodeID, listenAddr string, peers []PeerSyncEndpoint, k0, k1 uint6
 		}
 		p.udp = ua
 		resolved = append(resolved, p)
+		peerIPs[ua.IP.String()] = struct{}{}
 	}
 
 	var conn *net.UDPConn
@@ -180,27 +252,50 @@ func NewKVMesh(nodeID, listenAddr string, peers []PeerSyncEndpoint, k0, k1 uint6
 		k0:            k0,
 		k1:            k1,
 		peers:         resolved,
+		peerIPs:       peerIPs,
 		conn:          conn,
 		completedTTL:  defaultCompletedAssemblyTTL,
 		incompleteTTL: defaultIncompleteAssemblyTTL,
 		tombstoneTTL:  defaultTombstoneTTL,
 		historyTTL:    defaultHistoryTTL,
 		maxAssemblies: defaultMaxAssemblies,
+		maxKVEntries:  defaultMaxKVEntries,
+		maxLocks:      defaultMaxLocks,
 		kv:            make(map[string]kvEntry),
 		locks:         make(map[string]lockEntry),
+		lockHighToken: make(map[string]uint64),
 		votes:         make(map[uint32]chan lockVote),
 		lastSyncReq:   make(map[string]time.Time),
+		lastSyncResp:  make(map[string]time.Time),
+		peerReplays:   make(map[string]*peerMsgReplay),
 		assemblies:    make(map[string]*blobAssembly),
-		blobAcks:      make(map[uint64]chan string),
+		blobAcks:      make(map[uint64][]chan string),
 		done:          make(chan struct{}),
 	}
+	seed := uint32((time.Now().UnixMilli()) & 0x7FFFFFFF)
+	if seed < 1000 {
+		seed = 1000
+	}
+	m.msgSeq.Store(seed)
 	if conn != nil {
-		go m.recvLoop()
+		m.wg.Add(1)
+		go func() {
+			defer m.wg.Done()
+			m.recvLoop()
+		}()
 		if len(resolved) > 0 {
-			go m.antiEntropyLoop()
+			m.wg.Add(1)
+			go func() {
+				defer m.wg.Done()
+				m.antiEntropyLoop()
+			}()
 		}
 	}
-	go m.maintenanceLoop()
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		m.maintenanceLoop()
+	}()
 	return m, nil
 }
 
@@ -320,11 +415,21 @@ func (m *KVMesh) Sweep(now time.Time) uint64 {
 	}
 	m.mu.Unlock()
 
-	// 3. Stale rate-limit entries
+	// 3. Stale rate-limit and replay entries
 	m.aeMu.Lock()
 	for peer, ts := range m.lastSyncReq {
 		if now.Sub(ts) > time.Minute {
 			delete(m.lastSyncReq, peer)
+		}
+	}
+	for peer, ts := range m.lastSyncResp {
+		if now.Sub(ts) > time.Minute {
+			delete(m.lastSyncResp, peer)
+		}
+	}
+	for peer, rw := range m.peerReplays {
+		if now.Sub(rw.seenAt) > 10*time.Minute {
+			delete(m.peerReplays, peer)
 		}
 	}
 	m.aeMu.Unlock()
@@ -344,7 +449,9 @@ func keyBucket(key string) uint8 {
 	return uint8(h & (KVMeshBuckets - 1))
 }
 
-func (m *KVMesh) computeBucketDigests() (root uint64, buckets [KVMeshBuckets]uint32, liveCount uint32, lamport uint64) {
+// computeBucketDigests computes unkeyed SHA-256-derived hierarchical digests and reads
+// lamport + gcWatermark atomically under a single RLock (never reusing the auth key as a digest oracle).
+func (m *KVMesh) computeBucketDigests() (root uint64, buckets [KVMeshBuckets]uint32, liveCount uint32, lamport uint64, gcWatermark uint64) {
 	var perBucket [KVMeshBuckets][]string
 	m.mu.RLock()
 	for k, e := range m.kv {
@@ -355,24 +462,26 @@ func (m *KVMesh) computeBucketDigests() (root uint64, buckets [KVMeshBuckets]uin
 		}
 	}
 	lamport = m.lamport
+	gcWatermark = m.gcWatermark
 	for b := 0; b < KVMeshBuckets; b++ {
 		if len(perBucket[b]) == 0 {
 			buckets[b] = 0
 			continue
 		}
 		sort.Strings(perBucket[b])
-		var raw []byte
+		h := sha256.New()
+		var hdr [12]byte
 		for _, k := range perBucket[b] {
 			e := m.kv[k]
-			var hdr [12]byte
 			binary.BigEndian.PutUint16(hdr[0:2], uint16(len(k)))
 			binary.BigEndian.PutUint16(hdr[2:4], uint16(len(e.Value)))
 			binary.BigEndian.PutUint64(hdr[4:12], e.Lamport)
-			raw = append(raw, hdr[:]...)
-			raw = append(raw, k...)
-			raw = append(raw, e.Value...)
+			_, _ = h.Write(hdr[:])
+			_, _ = h.Write([]byte(k))
+			_, _ = h.Write(e.Value)
 		}
-		buckets[b] = uint32(wire.SipHash24(m.k0, m.k1, raw))
+		sum := h.Sum(nil)
+		buckets[b] = binary.BigEndian.Uint32(sum[:4])
 	}
 	m.mu.RUnlock()
 
@@ -380,15 +489,13 @@ func (m *KVMesh) computeBucketDigests() (root uint64, buckets [KVMeshBuckets]uin
 	for b := 0; b < KVMeshBuckets; b++ {
 		binary.BigEndian.PutUint32(rootBuf[b*4:b*4+4], buckets[b])
 	}
-	root = wire.SipHash24(m.k0, m.k1, rootBuf[:])
-	return root, buckets, liveCount, lamport
+	rsum := sha256.Sum256(rootBuf[:])
+	root = binary.BigEndian.Uint64(rsum[:8])
+	return root, buckets, liveCount, lamport, gcWatermark
 }
 
 func (m *KVMesh) buildDigestPayload() (root uint64, buckets [KVMeshBuckets]uint32, lamport uint64, gcWatermark uint64, val []byte) {
-	root, buckets, _, lamport = m.computeBucketDigests()
-	m.mu.RLock()
-	gcWatermark = m.gcWatermark
-	m.mu.RUnlock()
+	root, buckets, _, lamport, gcWatermark = m.computeBucketDigests()
 	var bval [KVMeshBuckets*4 + 8]byte
 	for b := 0; b < KVMeshBuckets; b++ {
 		binary.BigEndian.PutUint32(bval[b*4:b*4+4], buckets[b])
@@ -422,7 +529,7 @@ func (m *KVMesh) ListenAddr() string {
 	return m.conn.LocalAddr().String()
 }
 
-// Close shuts down the sync UDP loop cleanly.
+// Close shuts down the sync UDP loop and background goroutines cleanly.
 func (m *KVMesh) Close() error {
 	var err error
 	m.stopOnce.Do(func() {
@@ -430,6 +537,7 @@ func (m *KVMesh) Close() error {
 		if m.conn != nil {
 			err = m.conn.Close()
 		}
+		m.wg.Wait()
 	})
 	return err
 }
@@ -473,6 +581,13 @@ func (m *KVMesh) recvLoop() {
 			case <-m.done:
 				return
 			default:
+				time.Sleep(5 * time.Millisecond)
+				continue
+			}
+		}
+		if len(m.peerIPs) > 0 && raddr != nil {
+			if _, allowed := m.peerIPs[raddr.IP.String()]; !allowed {
+				m.authRej.Add(1)
 				continue
 			}
 		}
@@ -481,12 +596,54 @@ func (m *KVMesh) recvLoop() {
 			m.authRej.Add(1)
 			continue
 		}
+		if msg.OriginID == m.nodeID {
+			continue
+		}
 		m.handleMsg(msg, raddr)
 	}
 }
 
+func (m *KVMesh) checkPeerReplay(origin string, msgID uint32, now time.Time) bool {
+	if msgID == 0 || origin == "" {
+		return true
+	}
+	m.aeMu.Lock()
+	defer m.aeMu.Unlock()
+	rw := m.peerReplays[origin]
+	if rw == nil {
+		if len(m.peerReplays) >= 256 {
+			// Evict oldest peer replay tracker to bound memory.
+			var oldK string
+			var oldT time.Time
+			for k, v := range m.peerReplays {
+				if oldK == "" || v.seenAt.Before(oldT) {
+					oldK, oldT = k, v.seenAt
+				}
+			}
+			delete(m.peerReplays, oldK)
+		}
+		rw = &peerMsgReplay{}
+		m.peerReplays[origin] = rw
+	}
+	return rw.accept(msgID, now)
+}
+
 func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 	now := time.Now()
+	if msg.LamportTS >= maxLamportSafe {
+		m.authRej.Add(1)
+		return
+	}
+	// Anti-replay check for non-idempotent state-mutating opcodes.
+	// Note: SyncReq is idempotent and protected by responder-side rate limiting; Put/Del are LWW-fenced by LamportTS.
+	switch msg.Op {
+	case wire.KVSyncOpFullSnapshot, wire.KVSyncOpLockReq, wire.KVSyncOpLockRelease, wire.KVSyncOpBlobChunk:
+		if !m.checkPeerReplay(msg.OriginID, msg.MsgID, now) {
+			m.authRej.Add(1)
+			return
+		}
+	}
+
 	switch msg.Op {
 	case wire.KVSyncOpPut:
 		if !m.applyRemoteKVFenced(string(msg.Key), msg.Val, msg.LamportTS, msg.OriginID, false, false) {
@@ -516,6 +673,10 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		}
 
 	case wire.KVSyncOpFullSnapshot:
+		if msg.Token >= maxLamportSafe {
+			m.authRej.Add(1)
+			return
+		}
 		m.mu.Lock()
 		if msg.Token > m.gcWatermark {
 			m.gcWatermark = msg.Token
@@ -525,9 +686,15 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 
 	case wire.KVSyncOpLockReq:
 		lockName := string(msg.Key)
+		if lockName == "" || msg.Token == 0 {
+			return
+		}
 		ttl := time.Duration(msg.TTLMS) * time.Millisecond
 		if ttl <= 0 {
 			ttl = 5 * time.Second
+		}
+		if ttl > maxLockTTL {
+			ttl = maxLockTTL
 		}
 		m.mu.Lock()
 		if msg.LamportTS >= m.lamport {
@@ -535,11 +702,31 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		}
 		cur, exists := m.locks[lockName]
 		active := exists && cur.Holder != "" && now.Before(cur.ExpiresAt)
-		if !active || (cur.Holder == msg.OriginID && msg.Token >= cur.Token) {
+		highTok := m.lockHighToken[lockName]
+
+		// Determine if this request can acquire the lock without breaking mutual exclusion.
+		canGrant := false
+		if !active {
+			// Require strictly increasing fencing token across expirations to defeat replayed LockReqs.
+			if msg.Token > highTok {
+				canGrant = true
+			}
+		} else if cur.Holder == msg.OriginID && msg.Token >= cur.Token {
+			canGrant = true
+		} else if cur.Pending && (msg.Token > cur.Token || (msg.Token == cur.Token && msg.OriginID > cur.Holder)) {
+			// Deterministic tie-breaker when two nodes concurrently reserve the same lock.
+			canGrant = true
+		}
+
+		if canGrant && (exists || len(m.locks) < m.maxLocks) {
 			m.locks[lockName] = lockEntry{
 				Holder:    msg.OriginID,
 				Token:     msg.Token,
 				ExpiresAt: now.Add(ttl),
+				Pending:   false,
+			}
+			if msg.Token > highTok {
+				m.lockHighToken[lockName] = msg.Token
 			}
 			if msg.Token > m.lastToken {
 				m.lastToken = msg.Token
@@ -549,16 +736,19 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 			_ = m.sendTo(raddr, wire.KVSyncMsg{
 				Op:        wire.KVSyncOpLockGrant,
 				MsgID:     msg.MsgID,
-				TTLMS:     msg.TTLMS,
+				TTLMS:     uint32(ttl.Milliseconds()),
 				LamportTS: msg.LamportTS,
 				Token:     msg.Token,
 				OriginID:  m.nodeID,
 				Key:       msg.Key,
 			})
 		} else {
-			rem := uint32(time.Until(cur.ExpiresAt).Milliseconds())
+			rem := remainingMS(cur.ExpiresAt)
 			holder := cur.Holder
 			tok := cur.Token
+			if !active {
+				tok = highTok
+			}
 			m.mu.Unlock()
 			_ = m.sendTo(raddr, wire.KVSyncMsg{
 				Op:        wire.KVSyncOpLockDeny,
@@ -588,40 +778,49 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 
 	case wire.KVSyncOpLockRelease:
 		lockName := string(msg.Key)
+		if msg.Token == 0 {
+			m.authRej.Add(1)
+			return
+		}
 		m.mu.Lock()
 		if msg.LamportTS >= m.lamport {
 			m.lamport = msg.LamportTS + 1
 		}
-		if cur, ok := m.locks[lockName]; ok && cur.Holder == msg.OriginID && (msg.Token == 0 || cur.Token <= msg.Token) {
+		if cur, ok := m.locks[lockName]; ok && cur.Holder == msg.OriginID && cur.Token <= msg.Token {
 			delete(m.locks, lockName)
 			m.appCnt.Add(1)
 		}
 		m.mu.Unlock()
 
 	case wire.KVSyncOpDigest:
-		localRoot, localBuckets, _, lamport := m.computeBucketDigests()
+		localRoot, localBuckets, _, lamport, _ := m.computeBucketDigests()
 		var remoteWatermark uint64
 		if len(msg.Val) >= KVMeshBuckets*4+8 {
 			remoteWatermark = binary.BigEndian.Uint64(msg.Val[KVMeshBuckets*4 : KVMeshBuckets*4+8])
 		}
+		if remoteWatermark >= maxLamportSafe {
+			m.authRej.Add(1)
+			return
+		}
 
-		// GC-watermark fence: if this node trailed behind the cluster's tombstone GC horizon,
-		// purge stale pre-watermark entries and request a clean live snapshot so deleted keys cannot resurrect.
+		// GC-watermark fence: whenever remoteWatermark advances past our gcWatermark,
+		// purge ONLY pre-watermark entries (e.Lamport <= remoteWatermark) while preserving
+		// any higher-Lamport local writes, then request an authoritative live snapshot.
 		needFullReset := false
 		if remoteWatermark > 0 {
 			m.mu.Lock()
-			if m.lamport < remoteWatermark && m.gcWatermark < remoteWatermark {
+			if remoteWatermark > m.gcWatermark {
 				for k, e := range m.kv {
 					if e.Lamport <= remoteWatermark {
 						delete(m.kv, k)
 					}
 				}
 				m.gcWatermark = remoteWatermark
-				m.lamport = remoteWatermark
+				if m.lamport < remoteWatermark {
+					m.lamport = remoteWatermark
+				}
 				lamport = m.lamport
 				needFullReset = true
-			} else if remoteWatermark > m.gcWatermark {
-				m.gcWatermark = remoteWatermark
 			}
 			m.mu.Unlock()
 		}
@@ -629,7 +828,9 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		if needFullReset {
 			m.watermarkResets.Add(1)
 			m.aeMu.Lock()
-			m.lastSyncReq[msg.OriginID] = now
+			if len(m.lastSyncReq) < 256 {
+				m.lastSyncReq[msg.OriginID] = now
+			}
 			m.aeMu.Unlock()
 			_ = m.sendTo(raddr, wire.KVSyncMsg{
 				Op:        wire.KVSyncOpSyncReq,
@@ -658,7 +859,7 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 			m.aeMu.Lock()
 			last := m.lastSyncReq[msg.OriginID]
 			allow := time.Since(last) >= 60*time.Millisecond
-			if allow {
+			if allow && (len(m.lastSyncReq) < 256 || !last.IsZero()) {
 				m.lastSyncReq[msg.OriginID] = now
 			}
 			m.aeMu.Unlock()
@@ -674,6 +875,18 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		}
 
 	case wire.KVSyncOpSyncReq:
+		// Responder-side rate limit prevents UDP amplification via repeated SyncReq.
+		m.aeMu.Lock()
+		lastR := m.lastSyncResp[msg.OriginID]
+		if !lastR.IsZero() && now.Sub(lastR) < syncRespMinInterval {
+			m.aeMu.Unlock()
+			return
+		}
+		if len(m.lastSyncResp) < 256 || !lastR.IsZero() {
+			m.lastSyncResp[msg.OriginID] = now
+		}
+		m.aeMu.Unlock()
+
 		fullSnap := len(msg.Val) >= 1 && msg.Val[0] == 1
 		diffMask := uint16(msg.Token)
 		if diffMask == 0 || fullSnap {
@@ -723,7 +936,8 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 
 	case wire.KVSyncOpBlobChunk:
 		ch, err := wire.DecodeBlobChunk(msg.Val)
-		if err != nil || ch.TotalChunks == 0 || ch.ChunkIdx >= ch.TotalChunks {
+		if err != nil {
+			m.authRej.Add(1)
 			return
 		}
 		blobName := string(msg.Key)
@@ -732,14 +946,33 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		m.blobMu.Lock()
 		asm, ok := m.assemblies[akey]
 		if !ok {
+			// Enforce maxAssemblies cap immediately on insertion (blocks OOM flood inside Sweep window).
+			for len(m.assemblies) >= m.maxAssemblies && m.maxAssemblies > 0 {
+				var oldK string
+				var oldT time.Time
+				for k, v := range m.assemblies {
+					if oldK == "" || v.updatedAt.Before(oldT) {
+						oldK, oldT = k, v.updatedAt
+					}
+				}
+				if oldK == "" {
+					break
+				}
+				delete(m.assemblies, oldK)
+				m.evictedCnt.Add(1)
+			}
 			asm = &blobAssembly{
 				kind:        ch.Kind,
 				modelID:     ch.ModelID,
 				totalChunks: ch.TotalChunks,
 				hashPrefix:  ch.HashPrefix,
-				chunks:      make(map[uint16][]byte, ch.TotalChunks),
+				chunks:      make(map[uint16][]byte), // lazy allocation (no pre-alloc on TotalChunks)
 			}
 			m.assemblies[akey] = asm
+		} else if asm.kind != ch.Kind || asm.modelID != ch.ModelID || asm.totalChunks != ch.TotalChunks {
+			m.blobMu.Unlock()
+			m.authRej.Add(1)
+			return
 		}
 		asm.updatedAt = now
 		if !asm.completed {
@@ -755,10 +988,7 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 				assembled = append(assembled, asm.chunks[i]...)
 			}
 			sum := sha256.Sum256(assembled)
-			if binary.BigEndian.Uint64(sum[:8]) == asm.hashPrefix {
-				asm.completed = true
-				asm.chunks = nil // free reassembly memory
-			} else {
+			if binary.BigEndian.Uint64(sum[:8]) != asm.hashPrefix {
 				delete(m.assemblies, akey)
 				ready = false
 			}
@@ -769,9 +999,19 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 		if ready {
 			if handler != nil {
 				if herr := handler(blobName, ch.Kind, ch.ModelID, assembled); herr != nil {
+					// Do not mark completed or send BlobAck if handler failed.
+					m.blobMu.Lock()
+					delete(m.assemblies, akey)
+					m.blobMu.Unlock()
 					return
 				}
 			}
+			m.blobMu.Lock()
+			if cur, exists := m.assemblies[akey]; exists {
+				cur.completed = true
+				cur.chunks = nil // free reassembly memory only after handler succeeds
+			}
+			m.blobMu.Unlock()
 			m.blobsRecv.Add(1)
 			m.appCnt.Add(1)
 		}
@@ -787,9 +1027,9 @@ func (m *KVMesh) handleMsg(msg wire.KVSyncMsg, raddr *net.UDPAddr) {
 
 	case wire.KVSyncOpBlobAck:
 		m.blobMu.Lock()
-		ch := m.blobAcks[msg.Token]
+		waiters := append([]chan string(nil), m.blobAcks[msg.Token]...)
 		m.blobMu.Unlock()
-		if ch != nil {
+		for _, ch := range waiters {
 			select {
 			case ch <- msg.OriginID:
 			default:
@@ -815,6 +1055,9 @@ func (m *KVMesh) applyRemoteKV(key string, val []byte, ts uint64, origin string,
 }
 
 func (m *KVMesh) applyRemoteKVFenced(key string, val []byte, ts uint64, origin string, deleted, bypassWatermark bool) bool {
+	if len(key) == 0 || len(key) > wire.KVSyncMaxKey || len(val) > wire.KVSyncMaxVal || ts >= maxLamportSafe {
+		return false
+	}
 	m.mu.Lock()
 	if !bypassWatermark && m.gcWatermark > 0 && ts <= m.gcWatermark {
 		m.mu.Unlock()
@@ -825,6 +1068,10 @@ func (m *KVMesh) applyRemoteKVFenced(key string, val []byte, ts uint64, origin s
 		m.lamport = ts + 1
 	}
 	cur, ok := m.kv[key]
+	if !ok && len(m.kv) >= m.maxKVEntries && m.maxKVEntries > 0 {
+		m.mu.Unlock()
+		return false
+	}
 	if !ok || ts > cur.Lamport || (ts == cur.Lamport && origin > cur.Origin) {
 		m.kv[key] = kvEntry{
 			Value:     append([]byte(nil), val...),
@@ -841,8 +1088,16 @@ func (m *KVMesh) applyRemoteKVFenced(key string, val []byte, ts uint64, origin s
 
 // Put writes a key-value entry locally with a monotonic Lamport timestamp and
 // asynchronously replicates the signed binary SYNK frame to all swarm peers.
+// Returns 0 if key/value exceed wire limits or the KV map is at capacity.
 func (m *KVMesh) Put(key string, val []byte) uint64 {
+	if len(key) == 0 || len(key) > wire.KVSyncMaxKey || len(val) > wire.KVSyncMaxVal {
+		return 0
+	}
 	m.mu.Lock()
+	if _, exists := m.kv[key]; !exists && len(m.kv) >= m.maxKVEntries && m.maxKVEntries > 0 {
+		m.mu.Unlock()
+		return 0
+	}
 	m.lamport++
 	ts := m.lamport
 	m.kv[key] = kvEntry{
@@ -867,6 +1122,9 @@ func (m *KVMesh) Put(key string, val []byte) uint64 {
 
 // Delete records a LWW tombstone for key and replicates it across all swarm peers.
 func (m *KVMesh) Delete(key string) uint64 {
+	if len(key) == 0 || len(key) > wire.KVSyncMaxKey {
+		return 0
+	}
 	m.mu.Lock()
 	m.lamport++
 	ts := m.lamport
@@ -900,18 +1158,24 @@ func (m *KVMesh) Get(key string) ([]byte, uint64, string, bool) {
 }
 
 // AcquireLock runs a signed binary quorum lease protocol across the swarm mesh.
-// Returns Acquired=true with a monotonic fencing token iff a majority (unanimous for 2 nodes)
-// grants the lock; otherwise returns Acquired=false along with the active holder and token.
+// Records a tentative local reservation before broadcasting to prevent concurrent split-brain,
+// deduplicates votes by peer ID, and enforces strictly monotonic fencing tokens.
 func (m *KVMesh) AcquireLock(ctx context.Context, name string, ttl time.Duration) LockDecision {
+	if len(name) == 0 || len(name) > wire.KVSyncMaxKey {
+		return LockDecision{LockName: name}
+	}
 	if ttl <= 0 {
 		ttl = 5 * time.Second
+	}
+	if ttl > maxLockTTL {
+		ttl = maxLockTTL
 	}
 	ttlMS := uint32(ttl.Milliseconds())
 	now := time.Now()
 
 	m.mu.Lock()
 	if cur, ok := m.locks[name]; ok && cur.Holder != "" && now.Before(cur.ExpiresAt) && cur.Holder != m.nodeID {
-		rem := uint32(time.Until(cur.ExpiresAt).Milliseconds())
+		rem := remainingMS(cur.ExpiresAt)
 		dec := LockDecision{
 			LockName:    name,
 			Acquired:    false,
@@ -923,19 +1187,28 @@ func (m *KVMesh) AcquireLock(ctx context.Context, name string, ttl time.Duration
 		m.mu.Unlock()
 		return dec
 	}
+	if _, exists := m.locks[name]; !exists && len(m.locks) >= m.maxLocks && m.maxLocks > 0 {
+		m.mu.Unlock()
+		return LockDecision{LockName: name}
+	}
 	m.lamport++
 	ts := m.lamport
 	token := m.lastToken + 1
 	if ts > token {
 		token = ts
 	}
+	if ht := m.lockHighToken[name]; ht >= token {
+		token = ht + 1
+	}
 	m.lastToken = token
+	m.lockHighToken[name] = token
 
 	if len(m.peers) == 0 || m.conn == nil {
 		m.locks[name] = lockEntry{
 			Holder:    m.nodeID,
 			Token:     token,
 			ExpiresAt: now.Add(ttl),
+			Pending:   false,
 		}
 		m.mu.Unlock()
 		return LockDecision{
@@ -947,10 +1220,18 @@ func (m *KVMesh) AcquireLock(ctx context.Context, name string, ttl time.Duration
 			RemainingMS: ttlMS,
 		}
 	}
+
+	// Reserve tentatively before unlocking so concurrent peer LockReqs cannot double-grant.
+	m.locks[name] = lockEntry{
+		Holder:    m.nodeID,
+		Token:     token,
+		ExpiresAt: now.Add(ttl),
+		Pending:   true,
+	}
 	m.mu.Unlock()
 
 	msgID := m.msgSeq.Add(1)
-	voteCh := make(chan lockVote, len(m.peers))
+	voteCh := make(chan lockVote, len(m.peers)*2)
 	m.voteMu.Lock()
 	m.votes[msgID] = voteCh
 	m.voteMu.Unlock()
@@ -973,17 +1254,23 @@ func (m *KVMesh) AcquireLock(ctx context.Context, name string, ttl time.Duration
 	totalNodes := len(m.peers) + 1
 	quorum := totalNodes/2 + 1
 	grants := 1 // self vote
+	seenVoters := make(map[string]struct{}, len(m.peers))
 	var denied lockVote
 	hasDeny := false
 
 	timer := time.NewTimer(250 * time.Millisecond)
 	defer timer.Stop()
 
-	received := 0
-	for grants < quorum && received < len(m.peers) {
+	for grants < quorum && len(seenVoters) < len(m.peers) {
 		select {
 		case v := <-voteCh:
-			received++
+			if v.holder == "" || v.holder == m.nodeID {
+				continue
+			}
+			if _, dup := seenVoters[v.holder]; dup {
+				continue
+			}
+			seenVoters[v.holder] = struct{}{}
 			if v.granted {
 				grants++
 			} else if !hasDeny {
@@ -991,35 +1278,58 @@ func (m *KVMesh) AcquireLock(ctx context.Context, name string, ttl time.Duration
 				denied = v
 			}
 		case <-timer.C:
-			received = len(m.peers)
+			goto doneVotes
 		case <-ctx.Done():
-			received = len(m.peers)
+			goto doneVotes
 		}
 	}
+doneVotes:
 
 	if grants >= quorum && !hasDeny {
 		m.mu.Lock()
-		m.locks[name] = lockEntry{
-			Holder:    m.nodeID,
-			Token:     token,
-			ExpiresAt: time.Now().Add(ttl),
+		cur, ok := m.locks[name]
+		// Confirm our tentative reservation was not superseded by a higher-priority peer tie-break.
+		if ok && cur.Holder == m.nodeID && cur.Token == token {
+			m.locks[name] = lockEntry{
+				Holder:    m.nodeID,
+				Token:     token,
+				ExpiresAt: time.Now().Add(ttl),
+				Pending:   false,
+			}
+			m.mu.Unlock()
+			return LockDecision{
+				LockName:    name,
+				Acquired:    true,
+				Held:        true,
+				Holder:      m.nodeID,
+				Token:       token,
+				RemainingMS: ttlMS,
+			}
+		}
+		if ok && cur.Holder != m.nodeID && time.Now().Before(cur.ExpiresAt) {
+			hasDeny = true
+			denied = lockVote{
+				holder:      cur.Holder,
+				token:       cur.Token,
+				remainingMS: remainingMS(cur.ExpiresAt),
+			}
 		}
 		m.mu.Unlock()
-		return LockDecision{
-			LockName:    name,
-			Acquired:    true,
-			Held:        true,
-			Holder:      m.nodeID,
-			Token:       token,
-			RemainingMS: ttlMS,
-		}
 	}
 
-	// Roll back any partial peer grant
+	// Roll back tentative local reservation (if still ours) and any partial peer grant.
+	m.mu.Lock()
+	if cur, ok := m.locks[name]; ok && cur.Holder == m.nodeID && cur.Token == token {
+		delete(m.locks, name)
+	}
+	m.lamport++
+	relTS := m.lamport
+	m.mu.Unlock()
+
 	m.broadcast(wire.KVSyncMsg{
 		Op:        wire.KVSyncOpLockRelease,
 		MsgID:     m.msgSeq.Add(1),
-		LamportTS: ts + 1,
+		LamportTS: relTS,
 		Token:     token,
 		OriginID:  m.nodeID,
 		Key:       []byte(name),
@@ -1034,7 +1344,7 @@ func (m *KVMesh) AcquireLock(ctx context.Context, name string, ttl time.Duration
 	}
 }
 
-// ReleaseLock releases a held distributed lock if holder and fencing token match.
+// ReleaseLock releases a held distributed lock if holder and exact non-zero fencing token match.
 func (m *KVMesh) ReleaseLock(name string, token uint64) (bool, LockDecision) {
 	now := time.Now()
 	m.mu.Lock()
@@ -1044,13 +1354,13 @@ func (m *KVMesh) ReleaseLock(name string, token uint64) (bool, LockDecision) {
 		m.mu.Unlock()
 		return false, LockDecision{LockName: name, Held: false}
 	}
-	if cur.Holder != m.nodeID || (token != 0 && cur.Token != token) {
+	if token == 0 || cur.Holder != m.nodeID || cur.Token != token {
 		dec := LockDecision{
 			LockName:    name,
 			Held:        true,
 			Holder:      cur.Holder,
 			Token:       cur.Token,
-			RemainingMS: uint32(time.Until(cur.ExpiresAt).Milliseconds()),
+			RemainingMS: remainingMS(cur.ExpiresAt),
 		}
 		m.mu.Unlock()
 		return false, dec
@@ -1078,7 +1388,7 @@ func (m *KVMesh) LockStatus(name string) LockDecision {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	cur, ok := m.locks[name]
-	if !ok || cur.Holder == "" || !now.Before(cur.ExpiresAt) {
+	if !ok || cur.Holder == "" || cur.Pending || !now.Before(cur.ExpiresAt) {
 		return LockDecision{LockName: name, Held: false}
 	}
 	return LockDecision{
@@ -1086,21 +1396,20 @@ func (m *KVMesh) LockStatus(name string) LockDecision {
 		Held:        true,
 		Holder:      cur.Holder,
 		Token:       cur.Token,
-		RemainingMS: uint32(time.Until(cur.ExpiresAt).Milliseconds()),
+		RemainingMS: remainingMS(cur.ExpiresAt),
 	}
 }
 
-// Stats computes live replication telemetry and a deterministic 64-bit SipHash-2-4 hierarchical
+// Stats computes live replication telemetry and a deterministic 64-bit SHA-256 hierarchical
 // root digest across all 16 buckets so convergence can be verified bit-for-bit.
 func (m *KVMesh) Stats() KVMeshStats {
 	now := time.Now()
-	root, _, liveCount, lamport := m.computeBucketDigests()
+	root, _, liveCount, lamport, gcWM := m.computeBucketDigests()
 
 	m.mu.RLock()
-	gcWM := m.gcWatermark
 	var activeLocks uint32
 	for _, l := range m.locks {
-		if l.Holder != "" && now.Before(l.ExpiresAt) {
+		if l.Holder != "" && !l.Pending && now.Before(l.ExpiresAt) {
 			activeLocks++
 		}
 	}
@@ -1148,11 +1457,22 @@ func (m *KVMesh) SendBlob(ctx context.Context, name string, kind, modelID uint8,
 
 	ackCh := make(chan string, len(m.peers)*4)
 	m.blobMu.Lock()
-	m.blobAcks[hashPrefix] = ackCh
+	m.blobAcks[hashPrefix] = append(m.blobAcks[hashPrefix], ackCh)
 	m.blobMu.Unlock()
 	defer func() {
 		m.blobMu.Lock()
-		delete(m.blobAcks, hashPrefix)
+		list := m.blobAcks[hashPrefix]
+		for i, c := range list {
+			if c == ackCh {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(m.blobAcks, hashPrefix)
+		} else {
+			m.blobAcks[hashPrefix] = list
+		}
 		m.blobMu.Unlock()
 	}()
 
