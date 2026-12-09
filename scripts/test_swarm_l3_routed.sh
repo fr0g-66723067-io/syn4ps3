@@ -152,7 +152,7 @@ import json, subprocess, sys, time
 bin_path, auth_key_file = sys.argv[1:3]
 # --retries 0 proves packet #1 succeeds on the VERY FIRST try with ZERO packet drops even on cold ARP!
 proc = subprocess.Popen(
-    [bin_path, "mcp-serve", "--nodes", "n1=10.99.7.2:9998,n2=10.99.8.2:9998", "--auth-key-file", auth_key_file, "--retries", "0"],
+    [bin_path, "mcp-serve", "--nodes", "n1=10.99.7.2:9998,n2=10.99.8.2:9998", "--auth-key-file", auth_key_file, "--retries", "0", "--allow-mutations"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
 )
 

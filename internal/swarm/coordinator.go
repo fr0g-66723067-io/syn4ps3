@@ -47,24 +47,24 @@ type NodePingReport struct {
 // NodeActionReport captures both the kernel XDP neural-routing ACK and the
 // sandboxed actuator's binary execution result for one node.
 type NodeActionReport struct {
-	Node            string  `json:"node"`
-	Addr            string  `json:"addr"`
-	TaskSeq         uint32  `json:"task_seq"`
-	XDPDecodedClass uint8   `json:"xdp_decoded_class"`
-	XDPActionName   string  `json:"xdp_action_name"`
-	XDPConfidence   uint8   `json:"xdp_confidence"`
-	XDPDispatched   bool    `json:"xdp_dispatched"`
-	XDPRejectedConf bool    `json:"xdp_rejected_low_conf"`
-	XDPConfThresh   uint8   `json:"xdp_conf_threshold"`
-	XDPACKVerified  bool    `json:"xdp_ack_verified"`
-	XDPRTTUS        int64   `json:"xdp_rtt_us"`
-	ActuatorStatus  uint8   `json:"actuator_status"`
-	ActuatorExecUS  uint32  `json:"actuator_exec_us"`
-	TotalRTTUS      int64   `json:"total_rtt_us"`
-	StateVec        []int   `json:"state_vec,omitempty"`
-	DataHex         string  `json:"data_hex,omitempty"`
-	DataUTF8        string  `json:"data_utf8,omitempty"`
-	Error           string  `json:"error,omitempty"`
+	Node            string `json:"node"`
+	Addr            string `json:"addr"`
+	TaskSeq         uint32 `json:"task_seq"`
+	XDPDecodedClass uint8  `json:"xdp_decoded_class"`
+	XDPActionName   string `json:"xdp_action_name"`
+	XDPConfidence   uint8  `json:"xdp_confidence"`
+	XDPDispatched   bool   `json:"xdp_dispatched"`
+	XDPRejectedConf bool   `json:"xdp_rejected_low_conf"`
+	XDPConfThresh   uint8  `json:"xdp_conf_threshold"`
+	XDPACKVerified  bool   `json:"xdp_ack_verified"`
+	XDPRTTUS        int64  `json:"xdp_rtt_us"`
+	ActuatorStatus  uint8  `json:"actuator_status"`
+	ActuatorExecUS  uint32 `json:"actuator_exec_us"`
+	TotalRTTUS      int64  `json:"total_rtt_us"`
+	StateVec        []int  `json:"state_vec,omitempty"`
+	DataHex         string `json:"data_hex,omitempty"`
+	DataUTF8        string `json:"data_utf8,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 // LatentRelayReport captures a zero-human-language model-to-model relay where
@@ -294,11 +294,11 @@ func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, 
 		replays:   make(map[string]*replayWindow),
 		done:      make(chan struct{}),
 	}
-	// Seed taskSeq from UnixSeconds << 10 so restarted coordinators stay ahead of XDP's
-	// 64-entry RFC-1982 sliding replay window across restarts and wrap safely across 32-bit bounds.
-	seed := uint32((time.Now().Unix() << 10) & 0xFFFFFFFF)
-	if seed < 1000 {
-		seed = 1000
+	// Seed taskSeq from 64-microsecond Unix ticks (full 32-bit wrap) so rapid back-to-back
+	// coordinator invocations stay strictly ahead of XDP's RFC-1982 64-entry replay window.
+	seed := uint32(time.Now().UnixMicro() >> 6)
+	if seed == 0 {
+		seed = 1
 	}
 	c.taskSeq.Store(seed)
 	c.wg.Add(1)
