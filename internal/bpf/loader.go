@@ -1,3 +1,5 @@
+//go:build linux
+
 package bpf
 
 import (
@@ -6,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -26,43 +29,15 @@ const (
 	statRingDrop  uint32 = 8
 )
 
-// Stats holds aggregated per-CPU counters from stats_map plus active slot and telemetry flag.
-type Stats struct {
-	RxValid          uint64 `json:"rx_valid"`
-	TxOK             uint64 `json:"tx_ok"`
-	DropDup          uint64 `json:"drop_dup"`
-	ReplayDup        uint64 `json:"replay_dup"`
-	PassOther        uint64 `json:"pass_other"`
-	ErrMap           uint64 `json:"err_map"`
-	ChainFwd         uint64 `json:"chain_fwd"`
-	RingEmit         uint64 `json:"ring_emit"`
-	RingDrop         uint64 `json:"ring_drop"`
-	ActiveSlot       uint32 `json:"active_slot"`
-	TelemetryEnabled bool   `json:"telemetry_enabled"`
-}
-
-// PeerState mirrors struct peer_state in dedup_map.
-type PeerState struct {
-	LastSeq uint32  `json:"last_seq"`
-	LastOut [4]int8 `json:"last_out"`
-}
-
-// ChainConfig holds L2/L3 routing parameters for Node A in chained two-node inference.
-type ChainConfig struct {
-	InIface    string
-	OutIface   string
-	LocalInIP  net.IP
-	LocalOutIP net.IP
-	NextIP     net.IP
-	NextMAC    net.HardwareAddr
-	ClientMAC  net.HardwareAddr
-}
-
 // Runner manages loaded XDP program(s), BPF maps, and interface attachment(s).
 type Runner struct {
-	objs   xdpnnObjects
-	links  []link.Link
-	pinDir string
+	objs      xdpnnObjects
+	links     []link.Link
+	pinDir    string
+	swapMu    sync.Mutex
+	closeOnce sync.Once
+	closeErr  error
+	passProg  *ebpf.Program
 }
 
 func parseAttachMode(mode string) (link.XDPAttachFlags, error) {
@@ -294,24 +269,32 @@ func AttachPassStub(ifaceName, mode string) (*Runner, error) {
 		return nil, err
 	}
 
-	var objs xdpnnObjects
-	if err := loadXdpnnObjects(&objs, nil); err != nil {
-		return nil, fmt.Errorf("load eBPF objects: %w", err)
+	spec, err := loadXdpnn()
+	if err != nil {
+		return nil, fmt.Errorf("load eBPF spec: %w", err)
+	}
+	passSpec, ok := spec.Programs[xdpnnProgXdpPassProg]
+	if !ok {
+		return nil, fmt.Errorf("embedded spec missing %s", xdpnnProgXdpPassProg)
+	}
+	prog, err := ebpf.NewProgram(passSpec)
+	if err != nil {
+		return nil, fmt.Errorf("load xdp_pass_prog: %w", err)
 	}
 
 	xdpLink, err := link.AttachXDP(link.XDPOptions{
-		Program:   objs.XdpPassProg,
+		Program:   prog,
 		Interface: iface.Index,
 		Flags:     flags,
 	})
 	if err != nil {
-		objs.Close()
+		_ = prog.Close()
 		return nil, fmt.Errorf("attach XDP pass stub (%s) to %s: %w", mode, ifaceName, err)
 	}
 
 	return &Runner{
-		objs:  objs,
-		links: []link.Link{xdpLink},
+		links:    []link.Link{xdpLink},
+		passProg: prog,
 	}, nil
 }
 
@@ -321,31 +304,47 @@ func (r *Runner) UpdateModel(model nn.Model) (uint32, error) {
 	if err := model.Validate(); err != nil {
 		return 0, err
 	}
+	r.swapMu.Lock()
+	defer r.swapMu.Unlock()
+	if r.objs.ModelMap == nil || r.objs.ActiveMap == nil {
+		return 0, fmt.Errorf("runner has no model maps loaded")
+	}
 	return atomicSwapModel(r.objs.ModelMap, r.objs.ActiveMap, model)
 }
 
 // Stats returns aggregated per-CPU kernel counters, active slot, and telemetry state.
 func (r *Runner) Stats() (Stats, error) {
+	if r.objs.StatsMap == nil || r.objs.ActiveMap == nil {
+		return Stats{}, fmt.Errorf("runner has no stats maps loaded")
+	}
 	return readStats(r.objs.StatsMap, r.objs.ActiveMap)
 }
 
 // Close detaches all XDP links, removes pinned maps (if pinned), and closes all FDs.
 func (r *Runner) Close() error {
-	var firstErr error
-	for _, l := range r.links {
-		if l != nil {
-			if err := l.Close(); err != nil && firstErr == nil {
+	r.closeOnce.Do(func() {
+		var firstErr error
+		for _, l := range r.links {
+			if l != nil {
+				if err := l.Close(); err != nil && firstErr == nil {
+					firstErr = err
+				}
+			}
+		}
+		if r.pinDir != "" {
+			unpinMaps(r.pinDir)
+		}
+		if r.passProg != nil {
+			if err := r.passProg.Close(); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
-	}
-	if r.pinDir != "" {
-		unpinMaps(r.pinDir)
-	}
-	if err := r.objs.Close(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
+		if err := r.objs.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+		r.closeErr = firstErr
+	})
+	return r.closeErr
 }
 
 // HotSwapPinned atomically swaps weights, biases, and shifts on a running instance
@@ -537,7 +536,6 @@ func unpinMaps(pinDir string) {
 		xdpnnMapDedupMap,
 		xdpnnMapStatsMap,
 		xdpnnMapEventsRb,
-		xdpnnMapOffloadModelMap,
 	}
 	for _, name := range names {
 		_ = os.Remove(filepath.Join(pinDir, name))

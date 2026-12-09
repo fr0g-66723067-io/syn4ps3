@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -22,85 +24,143 @@ import (
 )
 
 func main() {
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return 2
 	}
 
 	var err error
-	switch os.Args[1] {
+	switch args[0] {
+	case "-h", "--help", "help":
+		usage(os.Stdout)
+		return 0
+	case "version", "-v", "--version":
+		err = cmdVersion(args[1:])
 	case "serve":
-		err = cmdServe(os.Args[2:], false)
+		err = cmdServe(args[1:], false)
 	case "serve-stage1":
-		err = cmdServeStage1(os.Args[2:])
+		err = cmdServeStage1(args[1:])
 	case "serve-stage2":
-		err = cmdServe(os.Args[2:], true)
+		err = cmdServe(args[1:], true)
 	case "serve-udp":
-		err = cmdServeUDP(os.Args[2:])
+		err = cmdServeUDP(args[1:])
 	case "stub":
-		err = cmdStub(os.Args[2:])
+		err = cmdStub(args[1:])
 	case "send":
-		err = cmdSend(os.Args[2:])
+		err = cmdSend(args[1:])
 	case "bench":
-		err = cmdBench(os.Args[2:])
+		err = cmdBench(args[1:])
 	case "train":
-		err = cmdTrain(os.Args[2:])
+		err = cmdTrain(args[1:])
 	case "swap":
-		err = cmdSwap(os.Args[2:])
+		err = cmdSwap(args[1:])
 	case "stats":
-		err = cmdStats(os.Args[2:])
+		err = cmdStats(args[1:])
 	case "watch":
-		err = cmdWatch(os.Args[2:])
+		err = cmdWatch(args[1:])
 	case "probe":
-		err = cmdProbe(os.Args[2:])
+		err = cmdProbe(args[1:])
 	case "verify":
-		err = cmdVerify(os.Args[2:])
+		err = cmdVerify(args[1:])
 	case "v2-train":
-		err = cmdV2Train(os.Args[2:])
+		err = cmdV2Train(args[1:])
 	case "v2-train-flow":
-		err = cmdV2TrainFlow(os.Args[2:])
+		err = cmdV2TrainFlow(args[1:])
 	case "v2-train-swarm":
-		err = cmdV2TrainSwarm(os.Args[2:])
+		err = cmdV2TrainSwarm(args[1:])
 	case "v2-serve":
-		err = cmdV2Serve(os.Args[2:])
+		err = cmdV2Serve(args[1:])
 	case "v2-send":
-		err = cmdV2Send(os.Args[2:])
+		err = cmdV2Send(args[1:])
 	case "v2-swap":
-		err = cmdV2Swap(os.Args[2:])
+		err = cmdV2Swap(args[1:])
 	case "v2-stats":
-		err = cmdV2Stats(os.Args[2:])
+		err = cmdV2Stats(args[1:])
 	case "v2-flows":
-		err = cmdV2Flows(os.Args[2:])
+		err = cmdV2Flows(args[1:])
 	case "v2-watch":
-		err = cmdV2Watch(os.Args[2:])
+		err = cmdV2Watch(args[1:])
 	case "v2-adapt":
-		err = cmdV2Adapt(os.Args[2:])
+		err = cmdV2Adapt(args[1:])
 	case "v2-bench":
-		err = cmdV2Bench(os.Args[2:])
+		err = cmdV2Bench(args[1:])
 	case "swarm-node":
-		err = cmdSwarmNode(os.Args[2:])
+		err = cmdSwarmNode(args[1:])
 	case "swarm-exec":
-		err = cmdSwarmExec(os.Args[2:])
+		err = cmdSwarmExec(args[1:])
 	case "mcp-serve":
-		err = cmdMCPServe(os.Args[2:])
+		err = cmdMCPServe(args[1:])
 	default:
-		usage()
-		os.Exit(2)
+		fmt.Fprintf(os.Stderr, "error: unknown command %q\n\n", args[0])
+		usage(os.Stderr)
+		return 2
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		var ue usageError
+		if errors.As(err, &ue) {
+			fmt.Fprintf(os.Stderr, "usage error: %v\n", err)
+			return 2
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, "usage: syn4ps3 <serve|serve-stage1|serve-stage2|serve-udp|stub|send|bench|train|swap|stats|watch|probe|verify> [flags]")
+func usage(w io.Writer) {
+	fmt.Fprintln(w, `usage: syn4ps3 <command> [flags]
+
+v1 XDP Data Plane (16->8->4 int8 MLP):
+  train          Train and quantize a v1 4-class telemetry MLP
+  serve          Attach standalone v1 XDP MLP (or hardware offload)
+  serve-stage1   Attach Node A chained Layer-1 XDP forwarder
+  serve-stage2   Attach Node B chained Layer-2 XDP responder
+  serve-udp      Run unprivileged userspace UDP baseline server
+  stub           Attach minimal XDP_PASS peer stub for veth driver mode
+  send           Send v1 inference requests or evaluate a sample set
+  bench          Benchmark v1 UDP/XDP inference throughput and latency
+  swap           Atomically hot-swap pinned v1 weights
+  stats          Read pinned v1 per-CPU counters and dedup state
+  watch          Stream pinned v1 ringbuf telemetry events
+
+v2 Tail-Call ML Engine (64->32->16->8 residual GELU MLP):
+  v2-train       Train and quantize a v2 8-class telemetry MLP
+  v2-train-flow  Train a flow-calibrated v2 model for inline L3/L4 defense
+  v2-train-swarm Train an 8-action latent-intent swarm router model
+  v2-serve       Attach the 4-stage tail-called v2 XDP engine
+  v2-send        Send v2 infer/batch/policy/flow/control opcodes
+  v2-swap        Atomically hot-swap a pinned v2 model slot (0..7)
+  v2-stats       Read pinned v2 per-CPU counters
+  v2-flows       Inspect live kernel v2 flow table and verdicts
+  v2-watch       Stream pinned v2 ringbuf telemetry events
+  v2-adapt       Run closed-loop ringbuf -> SipHash weight-delta controller
+  v2-bench       Benchmark v2 single/batched inference throughput
+
+Swarm & MCP:
+  swarm-node     Run an XDP-backed sandboxed swarm worker + KVMesh node
+  swarm-exec     Dispatch a latent-intent swarm action via CLI
+  mcp-serve      Serve MCP JSON-RPC 2.0 over stdio (read-only by default)
+
+Audit & Diagnostics:
+  verify         Audit embedded CO-RE BTF ELFs (and kernel verifier if privileged)
+  probe          Probe Linux NICs for XDP hardware offload support
+  version        Print build version and platform metadata
+
+Run "syn4ps3 <command> -h" for command-specific flags.`)
 }
 
 func waitForSignal() os.Signal {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
 	return <-sigCh
 }
 
@@ -115,11 +175,11 @@ func cmdServe(args []string, stage2 bool) error {
 	weightsPath := fs.String("weights", "", "path to quantized MLP weights JSON (required)")
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3", "bpffs pin directory for hot-swap/stats/ringbuf (empty disables)")
 	telemetry := fs.Bool("telemetry", true, "enable asynchronous BPF_MAP_TYPE_RINGBUF telemetry emission")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *iface == "" || *weightsPath == "" {
-		return fmt.Errorf("%s requires --iface and --weights", name)
+		return errUsage("%s requires --iface and --weights", name)
 	}
 
 	model, err := nn.LoadJSON(*weightsPath)
@@ -187,34 +247,46 @@ func cmdServeStage1(args []string) error {
 	nextIP := fs.String("next-ip", "", "Node B IPv4 address (required)")
 	nextMAC := fs.String("next-mac", "", "Node B MAC address (required)")
 	clientMAC := fs.String("client-mac", "", "Client MAC address on in-iface segment (required)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *inIface == "" || *outIface == "" || *weightsPath == "" ||
 		*localInIP == "" || *localOutIP == "" || *nextIP == "" ||
 		*nextMAC == "" || *clientMAC == "" {
-		return fmt.Errorf("serve-stage1 requires --in-iface, --out-iface, --weights, --local-in-ip, --local-out-ip, --next-ip, --next-mac, --client-mac")
+		return errUsage("serve-stage1 requires --in-iface, --out-iface, --weights, --local-in-ip, --local-out-ip, --next-ip, --next-mac, --client-mac")
 	}
 
 	model, err := nn.LoadJSON(*weightsPath)
 	if err != nil {
 		return err
 	}
+	lInIP, err := parseIPv4Flag("--local-in-ip", *localInIP)
+	if err != nil {
+		return err
+	}
+	lOutIP, err := parseIPv4Flag("--local-out-ip", *localOutIP)
+	if err != nil {
+		return err
+	}
+	nIP, err := parseIPv4Flag("--next-ip", *nextIP)
+	if err != nil {
+		return err
+	}
 	nMAC, err := net.ParseMAC(*nextMAC)
 	if err != nil {
-		return fmt.Errorf("parse --next-mac: %w", err)
+		return errUsage("parse --next-mac: %v", err)
 	}
 	cMAC, err := net.ParseMAC(*clientMAC)
 	if err != nil {
-		return fmt.Errorf("parse --client-mac: %w", err)
+		return errUsage("parse --client-mac: %v", err)
 	}
 
 	cfg := synbpf.ChainConfig{
 		InIface:    *inIface,
 		OutIface:   *outIface,
-		LocalInIP:  net.ParseIP(*localInIP),
-		LocalOutIP: net.ParseIP(*localOutIP),
-		NextIP:     net.ParseIP(*nextIP),
+		LocalInIP:  lInIP,
+		LocalOutIP: lOutIP,
+		NextIP:     nIP,
 		NextMAC:    nMAC,
 		ClientMAC:  cMAC,
 	}
@@ -245,11 +317,11 @@ func cmdServeUDP(args []string) error {
 	fs := flag.NewFlagSet("serve-udp", flag.ContinueOnError)
 	listen := fs.String("listen", fmt.Sprintf("0.0.0.0:%d", wire.DefaultPort), "IPv4 UDP listen address")
 	weightsPath := fs.String("weights", "", "path to quantized MLP weights JSON (required)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *weightsPath == "" {
-		return fmt.Errorf("serve-udp requires --weights")
+		return errUsage("serve-udp requires --weights")
 	}
 
 	model, err := nn.LoadJSON(*weightsPath)
@@ -279,11 +351,11 @@ func cmdStub(args []string) error {
 	iface := fs.String("iface", "", "peer interface to attach minimal XDP_PASS stub (required)")
 	mode := fs.String("mode", "driver", "XDP attach mode: driver, generic, or auto")
 	readyFile := fs.String("ready-file", "", "optional file touched once XDP stub is attached")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *iface == "" {
-		return fmt.Errorf("stub requires --iface")
+		return errUsage("stub requires --iface")
 	}
 
 	runner, err := synbpf.AttachPassStub(*iface, *mode)
@@ -294,7 +366,9 @@ func cmdStub(args []string) error {
 		if *readyFile != "" {
 			_ = os.Remove(*readyFile)
 		}
-		_ = runner.Close()
+		if err := runner.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "cleanup warning: %v\n", err)
+		}
 	}()
 
 	if *readyFile != "" {
@@ -319,11 +393,20 @@ func cmdSend(args []string) error {
 	timeout := fs.Duration("timeout", 200*time.Millisecond, "per-attempt receive timeout")
 	retries := fs.Int("retries", 5, "maximum retransmission count")
 	weightsPath := fs.String("weights", "", "optional model JSON to assert bit-exact parity against Go reference MLP")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *inputStr == "" && *samplesPath == "" {
-		return fmt.Errorf("send requires --input or --samples")
+		return errUsage("send requires --input or --samples")
+	}
+	if *localPort < 0 || *localPort > 65535 {
+		return errUsage("--local-port %d out of range [0..65535]", *localPort)
+	}
+	if *timeout <= 0 {
+		return errUsage("--timeout must be > 0")
+	}
+	if *retries < 0 {
+		return errUsage("--retries must be >= 0")
 	}
 
 	var refModel *nn.Model
@@ -334,6 +417,9 @@ func cmdSend(args []string) error {
 		}
 		refModel = &m
 	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
 
 	cl, err := client.DialLocalPort(*addr, *localPort, *timeout, *retries, uint32(*seq))
 	if err != nil {
@@ -346,9 +432,12 @@ func cmdSend(args []string) error {
 		if err != nil {
 			return err
 		}
+		if len(samples) == 0 {
+			return fmt.Errorf("samples file %q contains 0 samples", *samplesPath)
+		}
 		correct := 0
 		for i, s := range samples {
-			rep, err := cl.Send(s.Features)
+			rep, err := cl.SendContext(ctx, s.Features)
 			if err != nil {
 				return fmt.Errorf("sample %d: %w", i, err)
 			}
@@ -370,10 +459,10 @@ func cmdSend(args []string) error {
 
 	input, err := parseInt8Vec16(*inputStr)
 	if err != nil {
-		return err
+		return errUsage("%v", err)
 	}
 
-	reply, err := cl.SendSeq(uint32(*seq), input)
+	reply, err := cl.SendSeqContext(ctx, uint32(*seq), input)
 	if err != nil {
 		return err
 	}
@@ -406,13 +495,28 @@ func cmdBench(args []string) error {
 	inputStr := fs.String("input", "10,20,30,40,50,60,70,80,15,25,35,45,55,65,75,85", "comma-separated 16 int8 payload values")
 	weightsPath := fs.String("weights", "", "optional model JSON to verify every reply")
 	label := fs.String("label", "bench", "display label for benchmark output")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *count <= 0 {
+		return errUsage("--count must be > 0")
+	}
+	if *warmup < 0 {
+		return errUsage("--warmup must be >= 0")
+	}
+	if *workers <= 0 || *workers > bench.MaxWorkers {
+		return errUsage("--workers must be in [1..%d]", bench.MaxWorkers)
+	}
+	if *timeout <= 0 {
+		return errUsage("--timeout must be > 0")
+	}
+	if *retries < 0 {
+		return errUsage("--retries must be >= 0")
 	}
 
 	input, err := parseInt8Vec16(*inputStr)
 	if err != nil {
-		return err
+		return errUsage("%v", err)
 	}
 	var refModel *nn.Model
 	if *weightsPath != "" {
@@ -423,7 +527,10 @@ func cmdBench(args []string) error {
 		refModel = &m
 	}
 
-	res, err := bench.Run(bench.Config{
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
+	res, err := bench.RunContext(ctx, bench.Config{
 		Addr:       *addr,
 		Count:      *count,
 		Warmup:     *warmup,
@@ -454,8 +561,11 @@ func cmdTrain(args []string) error {
 	epochs := fs.Int("epochs", 250, "training epochs")
 	outWeights := fs.String("out-weights", "testdata/weights_trained.json", "output quantized weights JSON path")
 	outSamples := fs.String("out-samples", "testdata/samples_trained.json", "output labeled evaluation samples JSON path")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *epochs < 0 {
+		return errUsage("--epochs must be >= 0")
 	}
 
 	rep, err := nn.TrainAndQuantize(*seed, *epochs)
@@ -481,11 +591,11 @@ func cmdSwap(args []string) error {
 	fs := flag.NewFlagSet("swap", flag.ContinueOnError)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3", "bpffs pin directory")
 	weightsPath := fs.String("weights", "", "path to new quantized MLP weights JSON (required)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *weightsPath == "" {
-		return fmt.Errorf("swap requires --weights")
+		return errUsage("swap requires --weights")
 	}
 
 	model, err := nn.LoadJSON(*weightsPath)
@@ -504,7 +614,7 @@ func cmdStats(args []string) error {
 	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3", "bpffs pin directory")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -538,8 +648,11 @@ func cmdWatch(args []string) error {
 	count := fs.Int("count", 0, "stop after receiving N events (0 = stream until SIGINT/timeout)")
 	timeout := fs.Duration("timeout", 0, "optional watch timeout (0 = none)")
 	asJSON := fs.Bool("json", false, "output NDJSON events")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *count < 0 {
+		return errUsage("--count must be >= 0")
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -552,10 +665,14 @@ func cmdWatch(args []string) error {
 
 	enc := json.NewEncoder(os.Stdout)
 	seen := 0
+	var writeErr error
 	err := synbpf.WatchEvents(ctx, *pinDir, func(ev synbpf.Event) bool {
 		seen++
 		if *asJSON {
-			_ = enc.Encode(ev)
+			if err := enc.Encode(ev); err != nil {
+				writeErr = err
+				return false
+			}
 		} else {
 			fmt.Printf("ts=%d if=%d src=%s:%d seq=%d action=%s slot=%d out=[%d,%d,%d,%d] pred=%s\n",
 				ev.TimestampNS, ev.IngressIfindex, ev.SrcIP, ev.SrcPort, ev.Seq,
@@ -570,6 +687,9 @@ func cmdWatch(args []string) error {
 	if err != nil {
 		return err
 	}
+	if writeErr != nil {
+		return fmt.Errorf("encode watch event: %w", writeErr)
+	}
 	if *count > 0 && seen < *count {
 		return fmt.Errorf("watch received %d/%d events before exit", seen, *count)
 	}
@@ -580,7 +700,7 @@ func cmdProbe(args []string) error {
 	fs := flag.NewFlagSet("probe", flag.ContinueOnError)
 	iface := fs.String("iface", "", "optional single interface to probe (default: all non-loopback)")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 
@@ -607,7 +727,7 @@ func cmdProbe(args []string) error {
 func cmdVerify(args []string) error {
 	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 

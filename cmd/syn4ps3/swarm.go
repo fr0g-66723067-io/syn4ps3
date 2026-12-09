@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -25,8 +26,11 @@ func cmdV2TrainSwarm(args []string) error {
 	seed := fs.Int64("seed", 7777, "deterministic RNG seed")
 	epochs := fs.Int("epochs", 200, "training epochs")
 	outWeights := fs.String("out-weights", "testdata/v2_swarm_model.json", "output swarm latent-intent router model JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *epochs < 0 {
+		return errUsage("--epochs must be >= 0")
 	}
 
 	rep, err := nn.TrainV2SwarmRouter(*seed, *epochs)
@@ -50,22 +54,34 @@ func cmdSwarmNode(args []string) error {
 	mode := fs.String("mode", "driver", "XDP attach mode: driver, generic, or auto")
 	swarmModel := fs.String("swarm-model", "", "path to model_id=0 latent-intent router JSON (required)")
 	inferModel := fs.String("infer-model", "", "optional path to model_id=1 secondary classifier JSON (for latent relay)")
-	sandboxDir := fs.String("root", "/tmp/syn4ps3-sandbox", "strict sandbox root directory for FS operations")
+	sandboxDir := fs.String("root", "", "strict sandbox root directory for FS operations (default: $XDG_STATE_HOME/syn4ps3/sandbox, mode 0700)")
 	confThreshold := fs.Uint("conf-threshold", 60, "minimum Softmax confidence (0..255) to dispatch swarm actions")
-	authKeyHex := fs.String("auth-key", wire.DefaultSipHashKeyHex, "32-hex-char 128-bit SipHash-2-4 secret key")
+	authFlags := bindAuthKeyFlags(fs)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_swarm", "bpffs pin directory")
 	syncListen := fs.String("sync-listen", "", "optional UDP listen addr for binary SYNK KV/lock peer replication (e.g. 10.99.5.2:9997)")
 	peersSpec := fs.String("peers", "", "optional comma-separated peer sync addresses: id=ip:port,...")
 	fwdPeersSpec := fs.String("fwd-peers", "", "optional comma-separated XDP forward routes: slot=ip:port[@fallback_mac],... (uses Linux bpf_fib_lookup)")
 	autoAdapt := fs.Bool("auto-adapt", false, "enable background plugin-telemetry-driven autonomous micro-updates")
-	if err := fs.Parse(args); err != nil {
+	allowHostMetrics := fs.Bool("allow-host-metrics", false, "expose host hostname, PID, and RSS in sys_metrics responses")
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *iface == "" || *swarmModel == "" {
-		return fmt.Errorf("swarm-node requires --iface and --swarm-model")
+		return errUsage("swarm-node requires --iface and --swarm-model")
+	}
+	if *confThreshold > 255 {
+		return errUsage("--conf-threshold %d out of range [0..255]", *confThreshold)
+	}
+	rootDir := strings.TrimSpace(*sandboxDir)
+	if rootDir == "" {
+		var err error
+		rootDir, err = defaultSandboxDir()
+		if err != nil {
+			return err
+		}
 	}
 
-	k0, k1, err := wire.ParseHexKey128(*authKeyHex)
+	k0, k1, err := authFlags.resolve()
 	if err != nil {
 		return err
 	}
@@ -96,7 +112,11 @@ func cmdSwarmNode(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer runner.Close()
+	defer func() {
+		if err := runner.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "cleanup warning: %v\n", err)
+		}
+	}()
 
 	if strings.TrimSpace(*fwdPeersSpec) != "" {
 		ifc, err := net.InterfaceByName(*iface)
@@ -147,16 +167,17 @@ func cmdSwarmNode(args []string) error {
 		}
 	}
 
-	worker, err := swarm.NewWorkerWithMesh(*nodeID, *sandboxDir, runner, k0, k1, *syncListen, peers, *autoAdapt)
+	worker, err := swarm.NewWorkerWithMesh(*nodeID, rootDir, runner, k0, k1, *syncListen, peers, *autoAdapt)
 	if err != nil {
 		return err
 	}
+	worker.SetHostMetricsEnabled(*allowHostMetrics)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
 	fmt.Printf("syn4ps3 swarm-node ready id=%s iface=%s mode=%s root=%s conf_th=%d sync=%s peers=%d auto_adapt=%v pin_dir=%s\n",
-		*nodeID, *iface, *mode, *sandboxDir, *confThreshold, *syncListen, len(peers), *autoAdapt, *pinDir)
+		*nodeID, *iface, *mode, rootDir, *confThreshold, *syncListen, len(peers), *autoAdapt, *pinDir)
 
 	if err := worker.Run(ctx); err != nil {
 		return err
@@ -170,7 +191,7 @@ func cmdSwarmNode(args []string) error {
 
 func parseNodeSpecs(spec string) ([]swarm.NodeEndpoint, error) {
 	if strings.TrimSpace(spec) == "" {
-		return nil, fmt.Errorf("--nodes is required (e.g. n1=10.99.5.2:9998,n2=10.99.5.3:9998)")
+		return nil, errUsage("--nodes is required (e.g. n1=10.99.5.2:9998,n2=10.99.5.3:9998)")
 	}
 	var nodes []swarm.NodeEndpoint
 	for i, part := range strings.Split(spec, ",") {
@@ -186,23 +207,36 @@ func parseNodeSpecs(spec string) ([]swarm.NodeEndpoint, error) {
 		}
 		nodes = append(nodes, swarm.NodeEndpoint{Name: name, Addr: addr})
 	}
+	if len(nodes) == 0 {
+		return nil, errUsage("--nodes must specify at least one valid node endpoint")
+	}
 	return nodes, nil
 }
 
 func cmdMCPServe(args []string) error {
 	fs := flag.NewFlagSet("mcp-serve", flag.ContinueOnError)
 	nodesSpec := fs.String("nodes", "", "comma-separated swarm nodes: name=ip:port,... (required)")
-	authKeyHex := fs.String("auth-key", wire.DefaultSipHashKeyHex, "32-hex-char 128-bit SipHash-2-4 secret key")
+	authFlags := bindAuthKeyFlags(fs)
 	timeout := fs.Duration("timeout", 500*time.Millisecond, "per-node RPC timeout")
 	retries := fs.Int("retries", 2, "per-node UDP retries")
-	if err := fs.Parse(args); err != nil {
+	allowMutations := fs.Bool("allow-mutations", false, "allow mutating MCP tools/ops (default: false, read-only)")
+	toolsAllow := fs.String("tools", "", "optional comma-separated explicit MCP tool allowlist")
+	requireInit := fs.Bool("require-init", false, "require MCP initialize handshake before tools/list or tools/call")
+	auditLog := fs.Bool("audit-log", true, "emit structured JSON audit records for MCP tool calls to stderr")
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *timeout <= 0 {
+		return errUsage("--timeout must be > 0")
+	}
+	if *retries < 0 {
+		return errUsage("--retries must be >= 0")
 	}
 	nodes, err := parseNodeSpecs(*nodesSpec)
 	if err != nil {
 		return err
 	}
-	k0, k1, err := wire.ParseHexKey128(*authKeyHex)
+	k0, k1, err := authFlags.resolve()
 	if err != nil {
 		return err
 	}
@@ -212,8 +246,29 @@ func cmdMCPServe(args []string) error {
 	}
 	defer coord.Close()
 
-	srv := mcp.NewServer(coord)
-	return srv.ServeStdio(os.Stdin, os.Stdout)
+	var allowedTools []string
+	if strings.TrimSpace(*toolsAllow) != "" {
+		for _, t := range strings.Split(*toolsAllow, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				allowedTools = append(allowedTools, t)
+			}
+		}
+	}
+	var auditSink io.Writer = os.Stderr
+	if !*auditLog {
+		auditSink = io.Discard
+	}
+	ver, _ := buildVersionInfo()
+	srv := mcp.NewServerWithOptions(coord, mcp.ServerOptions{
+		Version:        ver,
+		AllowMutations: *allowMutations,
+		AllowedTools:   allowedTools,
+		AuditLog:       auditSink,
+		RequireInit:    *requireInit,
+	})
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	return srv.ServeStdioContext(ctx, os.Stdin, os.Stdout)
 }
 
 func cmdSwarmExec(args []string) error {
@@ -223,22 +278,28 @@ func cmdSwarmExec(args []string) error {
 	key := fs.String("key", "", "binary operand key/path")
 	val := fs.String("value", "", "binary operand value/content")
 	subop := fs.Uint("subop", 0, "sub-operation byte (e.g. kv_state: 0=get, 1=put)")
-	authKeyHex := fs.String("auth-key", wire.DefaultSipHashKeyHex, "32-hex-char 128-bit SipHash-2-4 secret key")
+	authFlags := bindAuthKeyFlags(fs)
 	timeout := fs.Duration("timeout", 500*time.Millisecond, "per-node timeout")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *subop > 255 {
+		return errUsage("--subop %d out of range [0..255]", *subop)
+	}
+	if *timeout <= 0 {
+		return errUsage("--timeout must be > 0")
 	}
 	nodes, err := parseNodeSpecs(*nodesSpec)
 	if err != nil {
 		return err
 	}
-	k0, k1, err := wire.ParseHexKey128(*authKeyHex)
+	k0, k1, err := authFlags.resolve()
 	if err != nil {
 		return err
 	}
 	act, err := nn.ParseSwarmAction(*action)
 	if err != nil {
-		return err
+		return errUsage("%v", err)
 	}
 	var operand []byte
 	if *key != "" || *val != "" {

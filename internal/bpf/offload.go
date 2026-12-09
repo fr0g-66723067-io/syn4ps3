@@ -1,3 +1,5 @@
+//go:build linux
+
 package bpf
 
 import (
@@ -5,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"unsafe"
 
 	"github.com/cilium/ebpf"
@@ -17,23 +20,12 @@ import (
 
 // OffloadRunner manages a hardware-offloaded XDP MLP (XDP_FLAGS_HW_MODE / SmartNIC).
 type OffloadRunner struct {
-	modelMap *ebpf.Map
-	prog     *ebpf.Program
-	link     link.Link
-	pinDir   string
-}
-
-// NICProbe summarizes a network interface's driver and XDP hardware-offload capability.
-type NICProbe struct {
-	Name              string `json:"name"`
-	Index             int    `json:"index"`
-	Driver            string `json:"driver"`
-	Flags             string `json:"flags"`
-	MAC               string `json:"mac"`
-	OffloadLoadOK     bool   `json:"offload_load_ok"`
-	OffloadDetail     string `json:"offload_detail"`
-	HostProgOffloadOK bool   `json:"host_prog_offload_ok"`
-	HostProgDetail    string `json:"host_prog_detail"`
+	modelMap  *ebpf.Map
+	prog      *ebpf.Program
+	link      link.Link
+	pinDir    string
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // bpfMapCreateOffloadAttr matches struct bpf_attr's map-create fields up to map_ifindex.
@@ -179,10 +171,11 @@ func LoadAndAttachOffload(ifaceName, pinDir string, model nn.Model) (*OffloadRun
 	if err != nil {
 		if pinDir != "" {
 			_ = os.Remove(filepath.Join(pinDir, xdpnnMapOffloadModelMap))
+			_ = os.Remove(pinDir)
 		}
 		progClone.Close()
 		offMap.Close()
-		return nil, fmt.Errorf("attach XDP_FLAGS_HW_MODE on %s: %w", ifaceName, err)
+		return nil, DiagnoseBPFError(fmt.Sprintf("attach XDP_FLAGS_HW_MODE on %s", ifaceName), err)
 	}
 
 	return &OffloadRunner{
@@ -195,27 +188,30 @@ func LoadAndAttachOffload(ifaceName, pinDir string, model nn.Model) (*OffloadRun
 
 // Close detaches hardware-offloaded XDP and closes all FDs.
 func (o *OffloadRunner) Close() error {
-	var firstErr error
-	if o.link != nil {
-		if err := o.link.Close(); err != nil && firstErr == nil {
-			firstErr = err
+	o.closeOnce.Do(func() {
+		var firstErr error
+		if o.link != nil {
+			if err := o.link.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-	}
-	if o.pinDir != "" {
-		_ = os.Remove(filepath.Join(o.pinDir, xdpnnMapOffloadModelMap))
-		_ = os.Remove(o.pinDir)
-	}
-	if o.prog != nil {
-		if err := o.prog.Close(); err != nil && firstErr == nil {
-			firstErr = err
+		if o.pinDir != "" {
+			_ = os.Remove(filepath.Join(o.pinDir, xdpnnMapOffloadModelMap))
+			_ = os.Remove(o.pinDir)
 		}
-	}
-	if o.modelMap != nil {
-		if err := o.modelMap.Close(); err != nil && firstErr == nil {
-			firstErr = err
+		if o.prog != nil {
+			if err := o.prog.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
-	}
-	return firstErr
+		if o.modelMap != nil {
+			if err := o.modelMap.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		o.closeErr = firstErr
+	})
+	return o.closeErr
 }
 
 // ProbeInterfaces inspects network interfaces (or a single named iface when filter != "")
@@ -230,7 +226,9 @@ func ProbeInterfaces(filter string) ([]NICProbe, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = rlimit.RemoveMemlock()
+	if err := rlimit.RemoveMemlock(); err != nil {
+		return nil, DiagnoseBPFError("remove memlock rlimit", err)
+	}
 
 	var out []NICProbe
 	for _, iface := range ifaces {

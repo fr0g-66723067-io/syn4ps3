@@ -8,28 +8,34 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT_DIR}/bin/syn4ps3"
+if [[ ! -x "${BIN}" ]]; then
+    echo "error: ${BIN} not found; run 'make build' first" >&2
+    exit 1
+fi
+
 NS_TX="syn-v2-tx"
 NS_RX="syn-v2-rx"
 VETH_TX="veth-v2-tx"
 VETH_RX="veth-v2-rx"
 IP_TX="10.99.4.1"
 IP_RX="10.99.4.2"
-AUTH_KEY="000102030405060708090a0b0c0d0e0f"
-BAD_KEY="ffffffffffffffffffffffffffffffff"
 BPFFS_MNT="/run/syn4ps3-v2-bpffs-$$"
 PIN_DIR="${BPFFS_MNT}/maps"
 XDP_MODE="${XDP_MODE:-driver}"
-SERVE_LOG="$(mktemp /tmp/syn4ps3-v2-serve.XXXXXX.log)"
-STUB_LOG="$(mktemp /tmp/syn4ps3-v2-stub.XXXXXX.log)"
-STUB_READY="/tmp/syn4ps3-v2-stub-ready-$$"
+RUN_DIR="$(mktemp -d /tmp/syn4ps3-v2.XXXXXX)"
+chmod 0700 "${RUN_DIR}"
+SERVE_LOG="${RUN_DIR}/serve.log"
+STUB_LOG="${RUN_DIR}/stub.log"
+ADAPT_LOG="${RUN_DIR}/adapt.log"
+STUB_READY="${RUN_DIR}/stub-ready"
+AUTH_KEY_FILE="${RUN_DIR}/auth.key"
+BAD_KEY_FILE="${RUN_DIR}/bad.key"
+printf '%s\n' "000102030405060708090a0b0c0d0e0f" > "${AUTH_KEY_FILE}"
+printf '%s\n' "ffffffffffffffffffffffffffffffff" > "${BAD_KEY_FILE}"
+chmod 0600 "${AUTH_KEY_FILE}" "${BAD_KEY_FILE}"
 SERVE_PID=""
 STUB_PID=""
 ADAPT_PID=""
-
-if [[ ! -x "${BIN}" ]]; then
-    echo "error: ${BIN} not found; run 'make build' first" >&2
-    exit 1
-fi
 
 cleanup() {
     local rc=$?
@@ -39,18 +45,20 @@ cleanup() {
             wait "${pid}" 2>/dev/null || true
         fi
     done
-    rm -rf "${PIN_DIR}" "${STUB_READY}" 2>/dev/null || true
+    rm -rf "${PIN_DIR}" 2>/dev/null || true
     if mountpoint -q "${BPFFS_MNT}" 2>/dev/null; then
         umount "${BPFFS_MNT}" 2>/dev/null || true
     fi
     rmdir "${BPFFS_MNT}" 2>/dev/null || true
     ip netns del "${NS_TX}" 2>/dev/null || true
     ip netns del "${NS_RX}" 2>/dev/null || true
+    ip link del "${VETH_TX}" 2>/dev/null || true
     if [[ "${rc}" -ne 0 ]]; then
         echo "--- v2 serve log ---" >&2; cat "${SERVE_LOG}" >&2 || true
         echo "--- v2 stub log ---" >&2; cat "${STUB_LOG}" >&2 || true
+        [[ -f "${ADAPT_LOG}" ]] && { echo "--- v2 adapt log ---" >&2; cat "${ADAPT_LOG}" >&2 || true; }
     fi
-    rm -f "${SERVE_LOG}" "${STUB_LOG}"
+    rm -rf "${RUN_DIR}"
     exit "${rc}"
 }
 trap cleanup EXIT
@@ -60,6 +68,7 @@ mount -t bpf bpffs "${BPFFS_MNT}"
 
 ip netns del "${NS_TX}" 2>/dev/null || true
 ip netns del "${NS_RX}" 2>/dev/null || true
+ip link del "${VETH_TX}" 2>/dev/null || true
 
 echo "[1/10] Setting up v2 namespaces (${NS_TX} <-> ${NS_RX}) and attaching 4-stage tail-call XDP engine (3 models, mode=${XDP_MODE})..."
 ip netns add "${NS_TX}"
@@ -80,6 +89,7 @@ if [[ "${XDP_MODE}" == "driver" ]]; then
     ip netns exec "${NS_TX}" "${BIN}" stub --iface "${VETH_TX}" --mode driver --ready-file "${STUB_READY}" >"${STUB_LOG}" 2>&1 &
     STUB_PID=$!
     for _ in $(seq 1 50); do [[ -e "${STUB_READY}" ]] && break; sleep 0.05; done
+    [[ -e "${STUB_READY}" ]] || { echo "error: timed out waiting for v2 stub" >&2; exit 1; }
 fi
 
 ip netns exec "${NS_RX}" "${BIN}" v2-serve \
@@ -89,7 +99,7 @@ ip netns exec "${NS_RX}" "${BIN}" v2-serve \
     --model1 "${ROOT_DIR}/testdata/v2_weights_1.json" \
     --model2 "${ROOT_DIR}/testdata/v2_flow_model.json" \
     --policy-mask 0x02 \
-    --auth-key "${AUTH_KEY}" \
+    --auth-key-file "${AUTH_KEY_FILE}" \
     --pin-dir "${PIN_DIR}" >"${SERVE_LOG}" 2>&1 &
 SERVE_PID=$!
 
@@ -122,8 +132,8 @@ ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --weights "${ROOT_DIR}/testdata/v2_weights_0.json"
 
 echo "[5/10] Verifying explicit OP_POLICY_ENFORCE (drop class 1 burst_ddos, allow class 0)..."
-IDX_CLS0="$(python3 -c 'import json; s=json.load(open("'"${ROOT_DIR}/testdata/v2_samples.json"'")); print(next(i for i,x in enumerate(s) if x["label"]==0))')"
-IDX_CLS1="$(python3 -c 'import json; s=json.load(open("'"${ROOT_DIR}/testdata/v2_samples.json"'")); print(next(i for i,x in enumerate(s) if x["label"]==1))')"
+IDX_CLS0="$(python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); print(next(i for i,x in enumerate(s) if x["label"]==0))' "${ROOT_DIR}/testdata/v2_samples.json")"
+IDX_CLS1="$(python3 -c 'import json, sys; s=json.load(open(sys.argv[1])); print(next(i for i,x in enumerate(s) if x["label"]==1))' "${ROOT_DIR}/testdata/v2_samples.json")"
 
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op policy --model-id 0 --sample-idx "${IDX_CLS0}" \
@@ -141,7 +151,7 @@ echo "  confirmed XDP_DROP on class 1 (burst_ddos)"
 echo "[6/10] Verifying SipHash-2-4 authenticated OP_WEIGHT_DELTA + replay guard..."
 if ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op delta --model-id 0 \
-    --auth-key "${BAD_KEY}" --update-seq 1 --neuron 7 --bias-delta 500000 \
+    --auth-key-file "${BAD_KEY_FILE}" --update-seq 1 --neuron 7 --bias-delta 500000 \
     --retries 0 --timeout 120ms >/dev/null 2>&1; then
     echo "error: wrong SipHash key should have been dropped" >&2
     exit 1
@@ -149,11 +159,11 @@ fi
 
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op delta --model-id 0 \
-    --auth-key "${AUTH_KEY}" --update-seq 1 --neuron 7 --bias-delta 500000
+    --auth-key-file "${AUTH_KEY_FILE}" --update-seq 1 --neuron 7 --bias-delta 500000
 
 if ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op delta --model-id 0 \
-    --auth-key "${AUTH_KEY}" --update-seq 1 --neuron 7 --bias-delta 500000 \
+    --auth-key-file "${AUTH_KEY_FILE}" --update-seq 1 --neuron 7 --bias-delta 500000 \
     --retries 0 --timeout 120ms >/dev/null 2>&1; then
     echo "error: replayed update_seq=1 should have been dropped" >&2
     exit 1
@@ -169,7 +179,7 @@ grep -q "pred=7(crypto_miner)" <<<"${post_delta}"
 echo "[7/10] Enabling autonomous inline XDP flow defense via SipHash OP_POLICY_SET (model2=flow-calibrated, mask=0x06)..."
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op policy-set --model-id 0 \
-    --auth-key "${AUTH_KEY}" --update-seq 2 \
+    --auth-key-file "${AUTH_KEY_FILE}" --update-seq 2 \
     --policy-mask 0x06 --inline-enforce --eval-stride 6 --conf-threshold 50 --inline-model-id 2
 
 # Benign steady pings (30ms interval) must classify as benign_web and PASS cleanly!
@@ -181,14 +191,13 @@ echo "[8/10] Launching live port-scan burst + closed-loop v2-adapt controller (O
 # Reset flow state first via SipHash OP_FLOW_RESET so the scan starts fresh
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op flow-reset --model-id 0 \
-    --auth-key "${AUTH_KEY}" --update-seq 3 --target-ip "${IP_TX}"
+    --auth-key-file "${AUTH_KEY_FILE}" --update-seq 3 --target-ip "${IP_TX}"
 
-ADAPT_LOG="$(mktemp /tmp/syn4ps3-v2-adapt.XXXXXX.log)"
 # Run v2-adapt in NS_TX (needs UDP reachability to IP_RX:9998) reading shared bpffs PIN_DIR!
 ip netns exec "${NS_TX}" "${BIN}" v2-adapt \
     --pin-dir "${PIN_DIR}" \
     --addr "${IP_RX}:9998" \
-    --auth-key "${AUTH_KEY}" \
+    --auth-key-file "${AUTH_KEY_FILE}" \
     --model-id 1 \
     --trigger-action inline_drop \
     --target-neuron 2 \
@@ -201,18 +210,18 @@ sleep 0.15
 
 # Fire a real live multi-port UDP scan burst from NS_TX to NS_RX
 ip netns exec "${NS_TX}" python3 -c '
-import socket, time
+import socket, sys, time
+ip_rx = sys.argv[1]
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 for p in range(15000, 15025):
-    s.sendto(b"P"*32, ("'"${IP_RX}"'", p))
+    s.sendto(b"P"*32, (ip_rx, p))
     time.sleep(0.0004)
-'
+' "${IP_RX}"
 
 wait "${ADAPT_PID}"
 ADAPT_PID=""
 echo "  closed-loop controller output:"
 cat "${ADAPT_LOG}"
-rm -f "${ADAPT_LOG}"
 
 flows_after_scan="$(ip netns exec "${NS_RX}" "${BIN}" v2-flows --pin-dir "${PIN_DIR}")"
 echo "  flow table after autonomous inline drop:"
@@ -229,7 +238,7 @@ echo "  confirmed live pings from blocked scanner IP are autonomously XDP_DROPpe
 echo "[9/10] Unblocking flow live via SipHash OP_FLOW_RESET and verifying connectivity restores immediately..."
 ip netns exec "${NS_TX}" "${BIN}" v2-send \
     --addr "${IP_RX}:9998" --op flow-reset --model-id 0 \
-    --auth-key "${AUTH_KEY}" --update-seq 4 --target-ip "${IP_TX}"
+    --auth-key-file "${AUTH_KEY_FILE}" --update-seq 4 --target-ip "${IP_TX}"
 
 ip netns exec "${NS_TX}" ping -c 2 -i 0.05 -W 1 "${IP_RX}" >/dev/null
 echo "  connectivity restored immediately after SipHash OP_FLOW_RESET"

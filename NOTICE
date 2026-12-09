@@ -1,0 +1,39 @@
+syn4ps3
+Copyright 2026 fr0g <fr0g@66723067.io>
+
+Unless stated otherwise below, all Go source code, scripts, and documentation
+in this repository are licensed under the Apache License, Version 2.0
+(see LICENSE).
+
+--------------------------------------------------------------------------------
+eBPF Programs and C Verification Harnesses (bpf/ and verify/)
+--------------------------------------------------------------------------------
+
+All C sources and headers under bpf/ and verify/ (and the compiled BPF object
+artifacts generated from them under internal/bpf/*_bpfel.o) are dual-licensed
+under the BSD-2-Clause License OR the GNU General Public License, Version 2.0
+only (SPDX-License-Identifier: Dual BSD-2-Clause OR GPL-2.0-only).
+
+Dual licensing is required by the Linux kernel eBPF verifier because these
+programs declare SEC("license") = "Dual BSD/GPL" to invoke GPL-only kernel BPF
+helpers (such as bpf_ringbuf_reserve, bpf_loop, bpf_fib_lookup, and
+bpf_ktime_get_ns). Recipients may elect either license as permitted by the
+Linux kernel interface.
+
+--------------------------------------------------------------------------------
+Third-Party Dependencies and Algorithms
+--------------------------------------------------------------------------------
+
+1. github.com/cilium/ebpf
+   License: MIT License
+   Used for CO-RE ELF parsing, bpf2go code generation, BPF map/program loading,
+   and XDP/ringbuf management.
+
+2. golang.org/x/sys
+   License: BSD-3-Clause License
+   Used on Linux for BPF_MAP_CREATE offload syscall attributes (internal/bpf/offload.go).
+
+3. SipHash-2-4
+   Authors: Jean-Philippe Aumasson and Daniel J. Bernstein (2012)
+   Reference specification placed in the public domain (CC0 1.0 Universal).
+   Implemented independently in bpf/v2_core.h and internal/wire/siphash.go.

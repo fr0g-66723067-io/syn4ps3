@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
 )
 
 // ClassNames maps output neuron index 0..3 to network telemetry traffic classes.
@@ -24,12 +23,12 @@ type Sample struct {
 
 // TrainReport captures offline training and post-training quantization metrics.
 type TrainReport struct {
-	Model          Model    `json:"model"`
-	TrainSamples   int      `json:"train_samples"`
-	TestSamples    int      `json:"test_samples"`
-	FloatAccuracy  float64  `json:"float_accuracy"`
-	QuantAccuracy  float64  `json:"quant_accuracy"`
-	EvalSubset     []Sample `json:"eval_subset"`
+	Model         Model    `json:"model"`
+	TrainSamples  int      `json:"train_samples"`
+	TestSamples   int      `json:"test_samples"`
+	FloatAccuracy float64  `json:"float_accuracy"`
+	QuantAccuracy float64  `json:"quant_accuracy"`
+	EvalSubset    []Sample `json:"eval_subset"`
 }
 
 // Argmax returns the index (0..3) of the maximum logit.
@@ -46,6 +45,9 @@ func Argmax(logits [OutDim]int8) int {
 // GenerateTelemetryDataset builds a deterministic synthetic 4-class network telemetry
 // dataset with overlapping noise across 16 signed int8 features.
 func GenerateTelemetryDataset(seed int64, perClass int) []Sample {
+	if perClass <= 0 {
+		return nil
+	}
 	rng := rand.New(rand.NewSource(seed))
 
 	// Distinct per-class telemetry signatures across 16 normalized features:
@@ -338,41 +340,49 @@ func TrainAndQuantize(seed int64, epochs int) (TrainReport, error) {
 	}, nil
 }
 
-// SaveJSON writes a quantized Model as formatted JSON.
+// SaveJSON atomically writes a quantized Model as formatted JSON.
 func (m Model) SaveJSON(path string) error {
+	if err := m.Validate(); err != nil {
+		return fmt.Errorf("validate model: %w", err)
+	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode model: %w", err)
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := writeFileAtomic(path, data, 0o644); err != nil {
 		return fmt.Errorf("write model %s: %w", path, err)
 	}
 	return nil
 }
 
-// SaveSamplesJSON writes labeled evaluation samples as JSON.
+// SaveSamplesJSON atomically writes labeled evaluation samples as JSON.
 func SaveSamplesJSON(path string, samples []Sample) error {
 	data, err := json.MarshalIndent(samples, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode samples: %w", err)
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0o644); err != nil {
+	if err := writeFileAtomic(path, data, 0o644); err != nil {
 		return fmt.Errorf("write samples %s: %w", path, err)
 	}
 	return nil
 }
 
-// LoadSamplesJSON reads labeled evaluation samples from JSON.
+// LoadSamplesJSON reads and validates labeled evaluation samples from JSON.
 func LoadSamplesJSON(path string) ([]Sample, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxJSONBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read samples %s: %w", path, err)
 	}
 	var samples []Sample
 	if err := json.Unmarshal(data, &samples); err != nil {
 		return nil, fmt.Errorf("decode samples %s: %w", path, err)
+	}
+	for i, s := range samples {
+		if s.Label < 0 || s.Label >= OutDim {
+			return nil, fmt.Errorf("sample[%d] label %d out of range [0..%d]", i, s.Label, OutDim-1)
+		}
 	}
 	return samples, nil
 }

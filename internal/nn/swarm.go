@@ -83,6 +83,9 @@ func EncodeLatentIntent(action uint8, seed int64, jitterStd float64) [V2InDim]in
 }
 
 func generateSwarmLatentDataset(seed int64, perClass int) []V2Sample {
+	if perClass <= 0 {
+		return nil
+	}
 	rng := rand.New(rand.NewSource(seed))
 	samples := make([]V2Sample, 0, perClass*V2OutDim)
 	for cls := 0; cls < V2OutDim; cls++ {

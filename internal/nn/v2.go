@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
-	"os"
 )
 
 const (
@@ -90,11 +89,25 @@ func DefaultV2LUTs() V2LUTs {
 	return l
 }
 
+// Validate checks v2 quantization shift and model flag bounds.
 func (m V2Model) Validate() error {
 	if m.Shift1 > V2MaxShift || m.Shift2 > V2MaxShift || m.Shift3 > V2MaxShift {
 		return fmt.Errorf("v2 shifts (%d,%d,%d) exceed max %d", m.Shift1, m.Shift2, m.Shift3, V2MaxShift)
 	}
+	if (m.Flags &^ (V2FlagGELULUT | V2FlagResidual)) != 0 {
+		return fmt.Errorf("v2 unknown model flags 0x%x", m.Flags)
+	}
 	return nil
+}
+
+func v2ClampS8S64(v int64) int8 {
+	if v < -128 {
+		return -128
+	}
+	if v > 127 {
+		return 127
+	}
+	return int8(v)
 }
 
 func v2ClampS8(v int32) int8 {
@@ -136,21 +149,21 @@ func (m V2Model) Forward(input [V2InDim]int8, luts V2LUTs) (out [V2OutDim]int8, 
 
 	var h1 [V2H1Dim]int8
 	for h := 0; h < V2H1Dim; h++ {
-		acc := m.B1[h]
+		acc64 := int64(m.B1[h])
 		for i := 0; i < V2InDim; i++ {
-			acc += int32(input[i]) * int32(m.W1[h][i])
+			acc64 += int64(input[i]) * int64(m.W1[h][i])
 		}
-		acc >>= sh1
+		acc := clampS32(acc64) >> sh1
 		h1[h] = v2Activate(acc, m.Flags, luts)
 	}
 
 	var h2 [V2H2Dim]int8
 	for j := 0; j < V2H2Dim; j++ {
-		acc := m.B2[j]
+		acc64 := int64(m.B2[j])
 		for i := 0; i < V2H1Dim; i++ {
-			acc += int32(h1[i]) * int32(m.W2[j][i])
+			acc64 += int64(h1[i]) * int64(m.W2[j][i])
 		}
-		acc >>= sh2
+		acc := clampS32(acc64) >> sh2
 		act := int32(v2Activate(acc, m.Flags, luts))
 		if (m.Flags & V2FlagResidual) != 0 {
 			skip := (int32(h1[2*j]) + int32(h1[2*j+1])) >> 1
@@ -162,11 +175,11 @@ func (m V2Model) Forward(input [V2InDim]int8, luts V2LUTs) (out [V2OutDim]int8, 
 	var best uint8
 	var bestVal int8 = -128
 	for o := 0; o < V2OutDim; o++ {
-		acc := m.B3[o]
+		acc64 := int64(m.B3[o])
 		for j := 0; j < V2H2Dim; j++ {
-			acc += int32(h2[j]) * int32(m.W3[o][j])
+			acc64 += int64(h2[j]) * int64(m.W3[o][j])
 		}
-		acc >>= sh3
+		acc := clampS32(acc64) >> sh3
 		v := v2ClampS8(acc)
 		out[o] = v
 		if o == 0 || v > bestVal {
@@ -203,6 +216,9 @@ func (m V2Model) Forward(input [V2InDim]int8, luts V2LUTs) (out [V2OutDim]int8, 
 
 // GenerateV2Dataset produces an 8-class, 64-feature temporal telemetry dataset.
 func GenerateV2Dataset(seed int64, perClass int) []V2Sample {
+	if perClass <= 0 {
+		return nil
+	}
 	rng := rand.New(rand.NewSource(seed))
 	var centroids [V2OutDim][V2InDim]float64
 
@@ -491,8 +507,9 @@ func trainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2T
 	sH1Eff := (sW1 * 127.0) / float64(uint64(1)<<shift1)
 
 	sW2 := 120.0 / maxW2
-	// Keep Layer 2 pre-residual scale aligned with sH1Eff so pooled residual add is scale-consistent!
-	shift2 := clampShift(int(math.Round(math.Log2((sW2 * sH1Eff) / sH1Eff))))
+	// Keep Layer 2 pre-residual scale aligned with sH1Eff so pooled residual add is scale-consistent:
+	// (sW2 * sH1Eff) / 2^shift2 == sH1Eff  ==>  2^shift2 == sW2.
+	shift2 := clampShift(int(math.Round(math.Log2(sW2))))
 	sH2Eff := (sW2 * sH1Eff) / float64(uint64(1)<<shift2)
 
 	sW3 := 120.0 / maxW3
@@ -568,45 +585,63 @@ func trainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2T
 	}, nil
 }
 
+// SaveJSON atomically writes a quantized V2Model as formatted JSON.
 func (m V2Model) SaveJSON(path string) error {
+	if err := m.Validate(); err != nil {
+		return fmt.Errorf("validate v2 model: %w", err)
+	}
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		return err
+		return fmt.Errorf("encode v2 model: %w", err)
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	if err := writeFileAtomic(path, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("write v2 model %s: %w", path, err)
+	}
+	return nil
 }
 
+// LoadV2JSON reads and validates a quantized V2Model from a JSON file.
 func LoadV2JSON(path string) (V2Model, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxJSONBytes)
 	if err != nil {
-		return V2Model{}, err
+		return V2Model{}, fmt.Errorf("read v2 model %s: %w", path, err)
 	}
 	var m V2Model
 	if err := json.Unmarshal(data, &m); err != nil {
-		return V2Model{}, err
+		return V2Model{}, fmt.Errorf("decode v2 model %s: %w", path, err)
 	}
 	if err := m.Validate(); err != nil {
-		return V2Model{}, err
+		return V2Model{}, fmt.Errorf("validate v2 model %s: %w", path, err)
 	}
 	return m, nil
 }
 
+// SaveV2SamplesJSON atomically writes labeled v2 evaluation samples as JSON.
 func SaveV2SamplesJSON(path string, samples []V2Sample) error {
 	data, err := json.MarshalIndent(samples, "", "  ")
 	if err != nil {
-		return err
+		return fmt.Errorf("encode v2 samples: %w", err)
 	}
-	return os.WriteFile(path, append(data, '\n'), 0o644)
+	if err := writeFileAtomic(path, append(data, '\n'), 0o644); err != nil {
+		return fmt.Errorf("write v2 samples %s: %w", path, err)
+	}
+	return nil
 }
 
+// LoadV2SamplesJSON reads and validates labeled v2 evaluation samples from JSON.
 func LoadV2SamplesJSON(path string) ([]V2Sample, error) {
-	data, err := os.ReadFile(path)
+	data, err := readFileBounded(path, MaxJSONBytes)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read v2 samples %s: %w", path, err)
 	}
 	var samples []V2Sample
 	if err := json.Unmarshal(data, &samples); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("decode v2 samples %s: %w", path, err)
+	}
+	for i, s := range samples {
+		if s.Label < 0 || s.Label >= V2OutDim {
+			return nil, fmt.Errorf("v2 sample[%d] label %d out of range [0..%d]", i, s.Label, V2OutDim-1)
+		}
 	}
 	return samples, nil
 }

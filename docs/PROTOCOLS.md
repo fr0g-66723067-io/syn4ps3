@@ -58,13 +58,15 @@ Defined in [bpf/v2_core.h](../bpf/v2_core.h), [internal/wire/v2.go](../internal/
 | `0x0C` | `V2_OP_SWARM_FORWARD` | 256B SipHash + 32B reply MAC | Runs Node 1 MLP, packs 64-D neural tensor + coord IPv4:port (`body[77..82]`, marker `0x55`), forwards via `bpf_fib_lookup` (or `v2_fwd_rb` fallback) to Node 2 `OP_INFER` |
 | `0x7F` | `V2_OP_INLINE_AUTO` | Internal | Kernel-internal sentinel for autonomous background flow classification |
 
-### Cryptographic MAC Constructions (SipHash-2-4, 128-bit Key `k0, k1`)
-- **Full-Frame 256B Request MAC (`body[0..7]`)**:
-  - Input = `seq_be(4B) || opcode(1B) || model_id(1B) || batch_len(1B) || 0x00(1B) || body[8..255](248B)` (256 bytes, computed in XDP via `bpf_loop(31, v2_sip_block_cb, ...)`).
-  - Monotonic anti-replay sequence sits in `body[8..11]` (`u32 BE`), required to satisfy `upd_seq > ctrl->update_seq`.
-- **32B XDP_TX Reply MAC (`body[24..31]`)**:
-  - Input = `seq_be(4B) || (opcode|0x80)(1B) || model_id(1B) || batch_len(1B) || 0x00(1B) || body[0..23](24B)` (32 bytes, computed via `v2_siphash24_32`).
-  - Verified by `wire.VerifyV2ReplyMAC32` on `OP_SWARM_INTENT`, `OP_PLUGIN_EXEC`, and `OP_SWARM_FORWARD` replies.
+### Cryptographic MAC Constructions (Domain-Separated SipHash-2-4, 128-bit Key `k0, k1`)
+- **Full-Frame 256B Control Request MAC (`body[0..7]`, domain `V2_DOMAIN_CTRL = 0x01`)**:
+  - Input = `seq_be(4B) || opcode(1B) || model_id(1B) || batch_len(1B) || 0x01(1B) || body[8..255](248B)` (256 bytes, computed in XDP via `bpf_loop`).
+  - Anti-replay sequence sits in `body[8..11]` (`u32 BE`), validated against a `bpf_spin_lock`-protected 64-entry sliding window in `v2_runtime_map[0]`.
+- **Full-Frame XDP_TX Reply MAC (`body[24..31]`, domain `V2_DOMAIN_REPLY = 0x02`)**:
+  - Covers `ack_be(4B) || (opcode|0x80)(1B) || model_id(1B) || batch_len(1B) || 0x02(1B) || body[0..23](24B) || magic_be(4B) || 0x00000000(4B) || body[32..255](224B)`.
+  - Verified in constant time (`EqualMAC64`) by `wire.VerifyV2ReplyMAC32` on `OP_SWARM_INTENT`, `OP_PLUGIN_EXEC`, `OP_SWARM_FORWARD`, and control-op replies.
+- **Hop-1 -> Hop-2 Forwarded Frame MAC (`body[84..91]`, domain `V2_DOMAIN_FWD = 0x03`)**:
+  - Hop 1 scrubs unused `body[92..255]` and signs `seq_be || opcode || model_id || batch_len || 0x03 || body[0..83]`. Hop 2 verifies this MAC before executing inference or sending a reply.
 
 ### Inference Result Slot Layout (16 Bytes per Batch Item)
 `body[i*16 .. i*16+15]`: `[logits[0..7] (8B int8), pred_class (1B), confidence (1B, 0..255), active_slot (1B), model_id (1B), flags (4B)]`.

@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: (Dual BSD-2-Clause OR GPL-2.0) */
 #ifndef SYN4PS3_NN_CORE_H
 #define SYN4PS3_NN_CORE_H
 
@@ -47,6 +48,14 @@ struct nn_model {
 
 _Static_assert(sizeof(struct nn_model) == 216, "nn_model must be 216 bytes");
 
+static __always_inline __s32 syn_clamp_s32(__s64 v) {
+    if (v < -2147483648LL)
+        return (-2147483647 - 1);
+    if (v > 2147483647LL)
+        return 2147483647;
+    return (__s32)v;
+}
+
 /*
  * Fixed-point Layer 1 (16 -> 8 + ReLU):
  *   Worst-case dot product: 16 * (-128) * (-128) = 262,144 (fits well within int32).
@@ -61,11 +70,11 @@ static __always_inline void run_layer1(const struct nn_model *m,
         shift1 = SYN_MAX_SHIFT;
 
     for (int h = 0; h < SYN_HID_DIM; h++) {
-        __s32 acc = m->b1[h];
+        __s64 acc64 = (__s64)m->b1[h];
         for (int i = 0; i < SYN_IN_DIM; i++) {
-            acc += (__s32)input[i] * (__s32)m->w1[h][i];
+            acc64 += (__s64)input[i] * (__s64)m->w1[h][i];
         }
-        acc >>= shift1;
+        __s32 acc = syn_clamp_s32(acc64) >> shift1;
         if (acc < 0)
             acc = 0;
         else if (acc > 127)
@@ -83,11 +92,11 @@ static __always_inline void run_layer2(const struct nn_model *m,
         shift2 = SYN_MAX_SHIFT;
 
     for (int o = 0; o < SYN_OUT_DIM; o++) {
-        __s32 acc = m->b2[o];
+        __s64 acc64 = (__s64)m->b2[o];
         for (int h = 0; h < SYN_HID_DIM; h++) {
-            acc += (__s32)hidden[h] * (__s32)m->w2[o][h];
+            acc64 += (__s64)hidden[h] * (__s64)m->w2[o][h];
         }
-        acc >>= shift2;
+        __s32 acc = syn_clamp_s32(acc64) >> shift2;
         if (acc < -128)
             acc = -128;
         else if (acc > 127)

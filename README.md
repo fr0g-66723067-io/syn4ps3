@@ -1,33 +1,105 @@
 # syn4ps3
 
-CPU-only Linux 7.0 eBPF CO-RE XDP + Go neural inference engine, hot-pluggable kernel module fabric, and machine-speed binary swarm actuator. Executes quantized fixed-point MLPs directly inside XDP hooks over IPv4 UDP (`float_ops=0`), bridges LLMs to edge nodes via 14 MCP JSON-RPC 2.0 tools over 64-byte `int8` latent vectors, forwards quantized tensors node-to-node inside XDP across L2 and strict `rp_filter=1` routed L3 networks (`bpf_fib_lookup` + zero-drop cold-ARP fallback), and synchronizes distributed KV state, quorum lease locks, and multi-KB binary blobs/models across a self-healing binary peer mesh (`"SYNK"`).
+CPU-only Linux eBPF CO-RE XDP + Go neural inference engine, hot-pluggable kernel module fabric, and machine-speed binary swarm actuator. Executes quantized fixed-point MLPs directly inside XDP hooks over IPv4 UDP (`float_ops=0`), bridges LLMs to edge nodes via 14 MCP JSON-RPC 2.0 tools over 64-byte `int8` latent vectors, forwards quantized tensors node-to-node inside XDP across L2 and strict `rp_filter=1` routed L3 networks (`bpf_fib_lookup` + zero-drop cold-ARP fallback), and synchronizes distributed KV state, quorum lease locks, and multi-KB binary blobs/models across a self-healing binary peer mesh (`"SYNK"`).
+
+## Install
+
+### Release binaries (verified with `SHA256SUMS`)
+
+Download the binary for your OS/architecture plus `SHA256SUMS` from the [GitHub Releases](https://github.com/fr0g-66723067-io/syn4ps3/releases) page:
+
+```bash
+VERSION=v0.1.0
+OS=linux   # linux | darwin | windows
+ARCH=amd64 # amd64 | arm64 (windows: amd64)
+BASE="https://github.com/fr0g-66723067-io/syn4ps3/releases/download/${VERSION}"
+
+curl -fsSLO "${BASE}/syn4ps3_${VERSION}_${OS}_${ARCH}"
+curl -fsSLO "${BASE}/SHA256SUMS"
+grep "syn4ps3_${VERSION}_${OS}_${ARCH}" SHA256SUMS | sha256sum -c -
+chmod +x "syn4ps3_${VERSION}_${OS}_${ARCH}"
+"./syn4ps3_${VERSION}_${OS}_${ARCH}" version
+```
+
+### Build from source (pure Go, no Clang required)
+
+Precompiled CO-RE eBPF objects (`internal/bpf/xdp{nn,v2,plug}_bpfel.o`) are committed in the tree, so building the CLI requires only **Go `1.27.3+`** (`CGO_ENABLED=0`):
+
+```bash
+go build -o bin/syn4ps3 ./cmd/syn4ps3
+./bin/syn4ps3 version
+./bin/syn4ps3 verify
+```
+
+To regenerate eBPF bytecode from `bpf/*.c` on Linux, install `clang` (with BPF target) and `bpftool` and run `make generate`.
+
+## Platform & Kernel Matrix
+
+| Target | Build & CLI Clients / `serve-udp` / `mcp-serve` / Static `verify` | Linux XDP / eBPF Runtime | Status |
+| --- | --- | --- | --- |
+| `linux/amd64` | Full | Full (v1: Linux `5.8+`; v2 & plugins: Linux `5.17+` with `CONFIG_DEBUG_INFO_BTF=y`) | Tested & benchmarked on Linux `7.0` |
+| `linux/arm64` | Full | CO-RE little-endian (`bpfel`) compatible | Cross-compiled in CI; not hardware-tested |
+| `darwin/amd64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
+| `darwin/arm64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
+| `windows/amd64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
+
+Privileged Linux XDP/netns integration suites additionally require `CAP_BPF` + `CAP_NET_ADMIN` (or `root`), `iproute2` (`ip`, `tc`), `python3`, `util-linux` (`mountpoint`), and `kmod` (`modprobe netdevsim` for `test-offload`).
+
+## Quick Start
+
+### Unprivileged (any OS: Linux, macOS, Windows)
+
+```bash
+# Audit all 14 embedded CO-RE eBPF programs (.BTF, .BTF.ext, float_ops=0)
+./bin/syn4ps3 verify
+
+# Run userspace v1 UDP inference baseline and verify bit-exact parity
+./bin/syn4ps3 serve-udp --listen 127.0.0.1:19999 --weights testdata/weights_trained.json &
+SRV_PID=$!
+./bin/syn4ps3 send --addr 127.0.0.1:19999 --samples testdata/samples_trained.json --weights testdata/weights_trained.json
+kill "${SRV_PID}"
+```
+
+### Privileged Linux XDP & Swarm Verification
+
+```bash
+make build          # build bin/syn4ps3 (uses committed CO-RE .o; run 'make generate' to recompile C)
+make verify         # Clang Static Analyzer + UBSan/ASan + Linux kernel verifier audit (14 progs)
+make test           # unprivileged Go -race unit suite
+make test-bpf       # privileged kernel BPF_PROG_TEST_RUN suite (v1 + v2 + all 4 plugins)
+make test-v2        # 2-netns native XDPDriverMode v2 inline-defense + throughput suite
+make test-swarm     # 3-netns native XDPDriverMode 14-tool MCP + cold-ARP + 30% loss chaos + blob sync
+make test-swarm-l3  # 4-netns 3-subnet strict rp_filter=1 L3 routed bpf_fib_lookup + SYNK suite
+make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
+```
+
+## Key Capabilities
+
+- **v1 Compact XDP Engine ([bpf/xdp_nn.c](bpf/xdp_nn.c), UDP `:9999`, `"SYN4"` 29B)**: 2-layer fixed-point ReLU MLP (`16 -> 8 -> 4`, 160 MACs), atomic double-buffered hot-swap, composite `(src_ip, src_port)` LRU hybrid dedup/replay, 2-node chained `bpf_redirect` inference, 256 KiB `events_rb` telemetry, and SmartNIC `xdp_nn_offload_prog` (`netdevsim` verified).
+- **v2 Scalable 4-Stage Tail-Call ML Engine ([bpf/xdp_v2.c](bpf/xdp_v2.c), UDP `:9998`, `"SYN5"` 272B)**: 3-layer residual quantized-GELU MLP (`64 -> 32 -> 16 -> 8`, 2,688 MACs; up to 4x batched = 10,752 MACs/pkt at `74k-90k infer/s`, `p50=38-47 us`), 8 concurrent double-buffered models, pure-integer Softmax confidence LUT, live per-flow LRU autonomous inline `XDP_DROP` defense, and closed-loop `v2-adapt`.
+- **Dynamic Hot-Pluggable eBPF Kernel Modules ([bpf/xdp_plugins.c](bpf/xdp_plugins.c))**: 8 runtime slots (`v2_plugins[0..7]`) loading 4 independently verified CO-RE modules (`mod_entropy_probe`, `mod_xor_cipher`, dual-signature `mod_pattern_guard`, `mod_latency_beacon`) via `MapReplacements` with zero XDP detach, live Q8 EWMA telemetry, and autonomous in-kernel `conf_threshold` tightening.
+- **Zero-Copy XDP-to-XDP Forwarding & Cold-ARP Fallback (`OP_SWARM_FORWARD = 0x0C`)**: Source-IP-honest 2-node triangular forwarding across L2 bridges (`69-87 us` median, 8-13x faster than userspace relay) and strict `rp_filter=1` routed 3-subnet L3 networks (`93 us` median) via `bpf_fib_lookup()`, authenticated at both Hop 1 and Hop 2, and backed by `v2_fwd_rb` zero-drop cold-ARP fallback (`retries=0`).
+- **Self-Healing Binary Peer Mesh & MCP Bridge (`"SYNK"` UDP `:9997`, `mcp-serve`)**: End-to-end domain-separated SipHash-2-4 authenticated control/return/peer frames, kernel-enforced `os.Root` filesystem sandboxing, 16-bucket hierarchical anti-entropy (verified under 30% `tc netem` loss), replicated Lamport GC watermarks + snapshot replacement, quorum lease locks with monotonic fencing tokens, multi-KB chunked file & live 2,928-byte model hot-swap sync, and 14 MCP tools over stdio (read-only by default).
+
+## Security & Threat Model
+
+- **Secret management**: Authenticated commands (`v2-serve`, `v2-send` control ops, `v2-adapt`, `swarm-node`, `swarm-exec`, `mcp-serve`) require a non-zero 128-bit SipHash-2-4 key via `--auth-key-file <path>` (mode `0600`) or `SYN4PS3_AUTH_KEY`. Commands refuse to start with the development key unless `--insecure-dev-key` is passed explicitly.
+- **MCP read-only default**: `syn4ps3 mcp-serve` blocks mutating operations (`swarm_fs_op write`, `swarm_kv put/del`, `swarm_lock acquire/release`, `swarm_plugin_load/unload`, `swarm_adapt`, `swarm_blob_sync`, `swarm_dispatch_latent`) unless `--allow-mutations` or an explicit `--tools` allowlist is configured, and writes structured JSON audit logs to `stderr`.
+- **Network trust boundaries**: v1 `"SYN4"` (`:9999`) and v2 unauthenticated inference/telemetry opcodes (`OP_INFER`, `OP_BATCH_INFER`, `OP_POLICY_ENFORCE`, `OP_FLOW_INFER`, `OP_PING`, `OP_STATS`) are intended for trusted/segmented networks. All control, swarm actuation, Hop-1/Hop-2 forwarding, return-path (`"SWR1"`), and peer-sync (`"SYNK"`) frames require domain-separated SipHash-2-4 MACs and replay protection.
+- **Sandboxing**: `swarm-node` confines all filesystem and blob operations inside `--root` using Go's kernel-enforced `os.Root` (`openat2`), rejecting symlinks escaping root, non-regular files, and writes exceeding the 64 MiB sandbox quota. Host metrics (`hostname`, PID, RSS) require opt-in via `--allow-host-metrics`.
 
 ## Documentation
 
 | Guide | Contents |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology diagram, v1/v2/plugin internals, all 14 verified CO-RE eBPF programs, full BPF map inventory, cryptographic trust boundaries, bounded-memory GC |
-| [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Byte-accurate wire layouts for `"SYN4"` (29B), `"SYN5"` (272B, 12 opcodes), `"SWR1"` (264B signed `SwarmResult`), `"SYNK"` (11 peer mesh opcodes), SipHash-2-4 MAC constructions, and all 4 kernel ring buffers |
-| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 27 CLI subcommands & flags, all 14 MCP JSON-RPC 2.0 tools with schemas & examples, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix, measured Linux 7.0 benchmarks |
-| [docs/USE_CASES.md](docs/USE_CASES.md) | 44 concrete and creative use-cases across 10 domains (LLM-to-swarm control, edge defense, distributed consensus, split-layer AI, robotics/IoT, HFT risk gates, storage triage, 5G/MEC, cyber ranges, frontier apps), capability matrix, and honest architectural boundaries |
+| [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Byte-accurate wire layouts for `"SYN4"` (29B), `"SYN5"` (272B, 12 opcodes), `"SWR1"` (264B signed `SwarmResult`), `"SYNK"` (11 peer mesh opcodes), domain-separated SipHash-2-4 MACs, and all 4 kernel ring buffers |
+| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 28 CLI subcommands & flags, all 14 MCP JSON-RPC 2.0 tools with schemas & policy flags, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix, measured Linux 7.0 benchmarks |
+| [docs/USE_CASES.md](docs/USE_CASES.md) | 44 concrete use-cases across 10 domains, capability matrix, and honest architectural boundaries |
+| [docs/release.md](docs/release.md) | Signed tag release process, artifact verification, and provenance |
+| [SECURITY.md](SECURITY.md) | Vulnerability reporting, security scope, and safe harbour |
+| [CHANGELOG.md](CHANGELOG.md) | Release history |
 
-## Key Capabilities
+## License
 
-- **v1 Compact XDP Engine ([bpf/xdp_nn.c](bpf/xdp_nn.c), UDP `:9999`, `"SYN4"` 29B)**: 2-layer fixed-point ReLU MLP (`16 -> 8 -> 4`, 160 MACs), atomic double-buffered hot-swap, composite `(src_ip, src_port)` RFC 1982 hybrid dedup/replay, 2-node chained `bpf_redirect` inference, 256 KiB `events_rb` telemetry, and SmartNIC `xdp_nn_offload_prog` (`netdevsim` verified).
-- **v2 Scalable 4-Stage Tail-Call ML Engine ([bpf/xdp_v2.c](bpf/xdp_v2.c), UDP `:9998`, `"SYN5"` 272B)**: 3-layer residual quantized-GELU MLP (`64 -> 32 -> 16 -> 8`, 2,688 MACs; up to 4× batched = 10,752 MACs/pkt at `74k–90k infer/s`, `p50=38–47 µs`), 8 concurrent double-buffered models, pure-integer Softmax confidence LUT, live per-flow autonomous inline `XDP_DROP` defense, and closed-loop `v2-adapt`.
-- **Dynamic Hot-Pluggable eBPF Kernel Modules ([bpf/xdp_plugins.c](bpf/xdp_plugins.c))**: 8 runtime slots (`v2_plugins[0..7]`) loading 4 independently verified CO-RE modules (`mod_entropy_probe`, `mod_xor_cipher`, dual-signature `mod_pattern_guard`, `mod_latency_beacon`) via `MapReplacements` with zero XDP detach, live Q8 EWMA telemetry, and autonomous in-kernel `conf_threshold` tightening.
-- **Zero-Copy XDP-to-XDP Forwarding & Cold-ARP Fallback (`OP_SWARM_FORWARD = 0x0C`)**: Source-IP-honest 2-node triangular forwarding across L2 bridges (`69–87 µs` median, 8–13× faster than userspace relay) and strict `rp_filter=1` routed 3-subnet L3 networks (`93 µs` median) via Linux 7.0 `bpf_fib_lookup()`, backed by `v2_fwd_rb` zero-drop cold-ARP fallback (`retries=0`).
-- **Self-Healing Binary Peer Mesh & MCP Bridge (`"SYNK"` UDP `:9997`, `mcp-serve`)**: End-to-end SipHash-2-4 authenticated control/return/peer frames, 16-bucket hierarchical anti-entropy (verified under 30% `tc netem` loss), replicated Lamport GC watermarks + clean snapshot replacement (zero tombstone resurrection), quorum lease locks with monotonic fencing tokens, multi-KB chunked file & live 2,928-byte model hot-swap sync, bounded-memory GC sweepers, and 14 MCP tools over stdio.
-
-## Quick Start
-
-```bash
-make build          # dump bpf/vmlinux.h, compile CO-RE eBPF objects, build bin/syn4ps3
-make verify         # Clang Static Analyzer + UBSan/ASan + Linux kernel verifier audit (14 progs)
-make test           # unprivileged Go -race unit suite
-make test-bpf       # privileged kernel BPF_PROG_TEST_RUN suite
-make test-v2        # 2-netns native XDPDriverMode v2 inline-defense + throughput suite
-make test-swarm     # 3-netns native XDPDriverMode 14-tool MCP + cold-ARP + 30% loss chaos + blob sync
-make test-swarm-l3  # 4-netns 3-subnet strict rp_filter=1 L3 routed bpf_fib_lookup + SYNK suite
-make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
-```
+Go source code, scripts, and documentation are licensed under the **Apache License 2.0** ([LICENSE](LICENSE)). eBPF C programs and verification harnesses under `bpf/` and `verify/` are dual-licensed under **BSD-2-Clause OR GPL-2.0-only** (`SEC("license") = "Dual BSD/GPL"`). See [NOTICE](NOTICE) for full license details and third-party attributions.

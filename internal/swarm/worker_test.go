@@ -2,6 +2,9 @@ package swarm
 
 import (
 	"net"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -119,5 +122,57 @@ func TestCoordinatorReturnPathForgeryAndReplayRejection(t *testing.T) {
 	st := coord.ReturnAuthStats()
 	if st.ResultAuthRejected < 1 || st.ResultVerified != 1 || st.ResultReplayRejected < 1 {
 		t.Fatalf("unexpected ReturnAuthStats: %+v", st)
+	}
+}
+
+func TestWorkerSandboxSymlinkDotAndLimits(t *testing.T) {
+	dir := t.TempDir()
+	outside := t.TempDir()
+	secretPath := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secretPath, []byte("top-secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretPath, filepath.Join(dir, "escape.link")); err != nil {
+		t.Fatal(err)
+	}
+
+	k0, k1, _ := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	w, err := NewWorker("test-node", dir, nil, k0, k1)
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	defer w.Close()
+
+	// 1. Symlink escape outside sandbox root MUST be blocked by os.Root.
+	opLink, _ := wire.EncodeBinaryOperand([]byte("escape.link"), nil)
+	res := w.Execute(synbpf.SwarmEvent{TaskSeq: 10, PredClass: nn.SwarmActFSRead, Operand: opLink})
+	if res.Status == wire.SwarmStatusOK {
+		t.Fatalf("symlink escape read succeeded unexpectedly: %q", string(res.Data[:res.DataLen]))
+	}
+
+	// 2. Writing "." MUST be rejected.
+	opDot, _ := wire.EncodeBinaryOperand([]byte("."), []byte("bad"))
+	res = w.Execute(synbpf.SwarmEvent{TaskSeq: 11, PredClass: nn.SwarmActFSWrite, Operand: opDot})
+	if res.Status != wire.SwarmStatusSandbox {
+		t.Fatalf("expected SwarmStatusSandbox for '.' write, got %d", res.Status)
+	}
+
+	// 3. Oversized KV key (>64 bytes) MUST be rejected.
+	longKey := strings.Repeat("k", 80)
+	opLongKey, _ := wire.EncodeBinaryOperand([]byte(longKey), []byte("v"))
+	res = w.Execute(synbpf.SwarmEvent{TaskSeq: 12, PredClass: nn.SwarmActKVState, Subop: 1, Operand: opLongKey})
+	if res.Status != wire.SwarmStatusInvalid {
+		t.Fatalf("expected SwarmStatusInvalid for >64B KV key, got %d", res.Status)
+	}
+
+	// 4. Host metrics flag toggle must return valid 20-byte vector both off (default) and on.
+	resOff := w.Execute(synbpf.SwarmEvent{TaskSeq: 13, PredClass: nn.SwarmActSysMetrics})
+	if resOff.Status != wire.SwarmStatusOK || resOff.DataLen != 20 {
+		t.Fatalf("SysMetrics(off) failed: status=%d len=%d", resOff.Status, resOff.DataLen)
+	}
+	w.SetHostMetricsEnabled(true)
+	resOn := w.Execute(synbpf.SwarmEvent{TaskSeq: 14, PredClass: nn.SwarmActSysMetrics})
+	if resOn.Status != wire.SwarmStatusOK || resOn.DataLen != 20 {
+		t.Fatalf("SysMetrics(on) failed: status=%d len=%d", resOn.Status, resOn.DataLen)
 	}
 }

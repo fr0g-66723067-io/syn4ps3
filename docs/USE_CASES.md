@@ -35,7 +35,7 @@ Traditional agent frameworks serialize JSON/Markdown over HTTP/TLS, parse text, 
 9. **Encrypted Exfiltration & Covert-Channel Entropy Triage**
    - *How it works*: `mod_entropy_probe` scores payload randomness (`0..255`), printable ratios, zero-byte density, and byte transitions directly in XDP (`~36–41 µs`), separating plaintext protocol traffic (`score ~ 0–80`) from compressed/encrypted staging or tunneling payloads (`score >= 180`).
 10. **Zero-Trust Cross-Subnet Micro-Segmentation Without Router Changes**
-    - *How it works*: Because `OP_SWARM_FORWARD` uses Linux 7.0 `bpf_fib_lookup()` with source-IP-honest headers (`ip->saddr` rewritten to each node's legitimate egress IP), inspection hops chain cleanly across enterprise/cloud VPC routers enforcing strict `rp_filter=1`.
+    - *How it works*: Because `OP_SWARM_FORWARD` uses Linux `bpf_fib_lookup()` with source-IP-honest headers (`ip->saddr` rewritten to each node's legitimate egress IP) and Hop-1/Hop-2 domain-separated SipHash-2-4 authentication, inspection hops chain cleanly across enterprise/cloud VPC routers enforcing strict `rp_filter=1`.
 11. **Cryptographically Authenticated In-Band Incident Response**
     - *How it works*: Responders unblock falsely quarantined hosts live via SipHash-2-4 signed `OP_FLOW_RESET`, adjust enforcement thresholds via `OP_POLICY_SET`, or nudge decision boundaries via `OP_WEIGHT_DELTA`—immune to spoofed UDP packets or replay attacks.
 12. **Dynamic Honeypot / Canary Decoy Routing**

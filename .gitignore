@@ -1,5 +1,15 @@
 bin/
+dist/
+/syn4ps3
+/cmd/syn4ps3/syn4ps3
 bpf/vmlinux.h
 *.log
 *.test
 coverage.out
+.env
+.env.*
+*.key
+*.pem
+*.tmp
+*~
+.DS_Store

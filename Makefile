@@ -1,22 +1,36 @@
+GO ?= go
 BIN := bin/syn4ps3
+RELEASE_BIN ?= syn4ps3
 VERIFY_BIN := bin/verify_core
 VERIFY_V2_BIN := bin/verify_v2
 
-.PHONY: all vmlinux generate build train v2-train verify test test-bpf test-e2e test-chain test-offload test-v2 test-swarm bench-e2e test-all clean
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo none)
+export VERSION
+export COMMIT
+LDFLAGS ?= -X main.version=$${VERSION} -X main.commit=$${COMMIT}
+RELEASE_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64
+DIST ?= dist
+RELEASE_LDFLAGS ?= -s -w $(LDFLAGS)
+
+.PHONY: all vmlinux generate build train v2-train check verify-static verify-kernel verify \
+	test test-bpf test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
+	bench-e2e test-all release-gate release-binaries verify-release release clean
 
 all: build
 
 vmlinux: bpf/vmlinux.h
 
 bpf/vmlinux.h:
-	bpftool btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h
+	bpftool btf dump file /sys/kernel/btf/vmlinux format c > bpf/vmlinux.h.tmp && mv bpf/vmlinux.h.tmp bpf/vmlinux.h
 
 generate: vmlinux
 	go generate ./internal/bpf
 
-build: generate
+# Uses committed CO-RE eBPF objects (no Clang/bpftool needed for Go builds).
+build:
 	mkdir -p bin
-	go build -o $(BIN) ./cmd/syn4ps3
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/syn4ps3
 
 train: build
 	./$(BIN) train --out-weights testdata/weights_trained.json --out-samples testdata/samples_trained.json
@@ -27,24 +41,35 @@ v2-train: build
 	./$(BIN) v2-train-flow --seed 4242 --epochs 220 --out-weights testdata/v2_flow_model.json
 	./$(BIN) v2-train-swarm --seed 7777 --epochs 200 --out-weights testdata/v2_swarm_model.json
 
-verify: build
-	@echo "[1/4] Running Clang Static Analyzer on bpf/nn_core.h + bpf/v2_core.h..."
+check:
+	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "gofmt needed: $$unformatted" >&2; exit 1; fi
+	@set -e; for t in $(RELEASE_TARGETS); do \
+	  GOOS=$${t%/*} GOARCH=$${t#*/} CGO_ENABLED=0 $(GO) vet ./...; \
+	done
+
+verify-static: build
+	@echo "[1/3] Running Clang Static Analyzer on bpf/nn_core.h + bpf/v2_core.h..."
 	clang --analyze -Xanalyzer -analyzer-output=text -Wall -Werror -Wextra -o /dev/null verify/verify_core.c
 	clang --analyze -Xanalyzer -analyzer-output=text -Wall -Werror -Wextra -o /dev/null verify/verify_v2.c
-	@echo "[2/4] Running v1 UBSan/ASan bounds & checksum proof harness (120,000 trials)..."
+	@echo "[2/3] Running v1 UBSan/ASan bounds & checksum proof harness (120,000 trials)..."
 	clang -O2 -Wall -Werror -Wextra -fsanitize=address,undefined,signed-integer-overflow,shift,bounds -fno-sanitize-recover=all verify/verify_core.c -o $(VERIFY_BIN)
 	./$(VERIFY_BIN)
-	@echo "[3/4] Running v2 3-layer residual GELU/Softmax UBSan/ASan harness (26.88M MACs)..."
+	@echo "[3/3] Running v2 3-layer residual GELU/Softmax UBSan/ASan harness (26.88M MACs)..."
 	clang -O2 -Wall -Werror -Wextra -fsanitize=address,undefined,signed-integer-overflow,shift,bounds -fno-sanitize-recover=all verify/verify_v2.c -lm -o $(VERIFY_V2_BIN)
 	./$(VERIFY_V2_BIN)
-	@echo "[4/4] Auditing CO-RE BTF metadata and Linux kernel eBPF verifier proofs (10 programs)..."
+	./$(BIN) verify
+
+verify-kernel: build
+	@echo "[4/4] Auditing CO-RE BTF metadata and Linux kernel eBPF verifier proofs (14 programs)..."
 	sudo ./$(BIN) verify
 
-test: generate
-	go test -v -race ./...
+verify: verify-static verify-kernel
 
-test-bpf: generate
-	sudo env "PATH=$$PATH" "GOPATH=$$(go env GOPATH)" "GOMODCACHE=$$(go env GOMODCACHE)" go test -v ./internal/bpf -run 'TestXDP(ProgTestRun|V2TailCallSuite)'
+test:
+	$(GO) test -race -count=1 ./...
+
+test-bpf:
+	sudo env "PATH=$$PATH" "GOPATH=$$(go env GOPATH)" "GOMODCACHE=$$(go env GOMODCACHE)" $(GO) test -v -count=1 ./internal/bpf
 
 test-e2e: build
 	sudo ./scripts/test_netns.sh
@@ -69,5 +94,29 @@ bench-e2e: build
 
 test-all: verify test test-bpf test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 bench-e2e
 
+# The gate a tag must pass before release binaries are built or published.
+release-gate: check test
+	sh tools/release/tag-check_test.sh
+
+release: release-binaries verify-release
+
+release-binaries:
+	sh tools/release/tag-check.sh "$${VERSION}"
+	rm -rf "$(DIST)"
+	mkdir -p "$(DIST)"
+	@set -e; for t in $(RELEASE_TARGETS); do \
+	  goos=$${t%/*}; goarch=$${t#*/}; \
+	  out="$(DIST)/$(RELEASE_BIN)_$${VERSION}_$${goos}_$${goarch}"; \
+	  [ "$$goos" = windows ] && out="$$out.exe"; \
+	  echo "  build $$out"; \
+	  GOOS=$$goos GOARCH=$$goarch CGO_ENABLED=0 $(GO) build -trimpath \
+	    -ldflags "$(RELEASE_LDFLAGS)" -o "$$out" ./cmd/syn4ps3; \
+	done
+	cd "$(DIST)" && sha256sum "$(RELEASE_BIN)"_* | sort -k2 > SHA256SUMS
+	@echo "  $(DIST)/SHA256SUMS"
+
+verify-release:
+	sh tools/release/verify.sh "$(DIST)" "$${VERSION}"
+
 clean:
-	rm -rf bin bpf/vmlinux.h internal/bpf/xdpnn_bpfel.go internal/bpf/xdpnn_bpfel.o internal/bpf/xdpv2_bpfel.go internal/bpf/xdpv2_bpfel.o internal/bpf/xdpplug_bpfel.go internal/bpf/xdpplug_bpfel.o
+	rm -rf bin $(DIST) bpf/vmlinux.h

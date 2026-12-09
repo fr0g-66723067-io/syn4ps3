@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/client"
@@ -45,24 +47,24 @@ type NodePingReport struct {
 // NodeActionReport captures both the kernel XDP neural-routing ACK and the
 // sandboxed actuator's binary execution result for one node.
 type NodeActionReport struct {
-	Node            string  `json:"node"`
-	Addr            string  `json:"addr"`
-	TaskSeq         uint32  `json:"task_seq"`
-	XDPDecodedClass uint8   `json:"xdp_decoded_class"`
-	XDPActionName   string  `json:"xdp_action_name"`
-	XDPConfidence   uint8   `json:"xdp_confidence"`
-	XDPDispatched   bool    `json:"xdp_dispatched"`
-	XDPRejectedConf bool    `json:"xdp_rejected_low_conf"`
-	XDPConfThresh   uint8   `json:"xdp_conf_threshold"`
-	XDPACKVerified  bool    `json:"xdp_ack_verified"`
-	XDPRTTUS        int64   `json:"xdp_rtt_us"`
-	ActuatorStatus  uint8   `json:"actuator_status"`
-	ActuatorExecUS  uint32  `json:"actuator_exec_us"`
-	TotalRTTUS      int64   `json:"total_rtt_us"`
-	StateVec        []int   `json:"state_vec,omitempty"`
-	DataHex         string  `json:"data_hex,omitempty"`
-	DataUTF8        string  `json:"data_utf8,omitempty"`
-	Error           string  `json:"error,omitempty"`
+	Node            string `json:"node"`
+	Addr            string `json:"addr"`
+	TaskSeq         uint32 `json:"task_seq"`
+	XDPDecodedClass uint8  `json:"xdp_decoded_class"`
+	XDPActionName   string `json:"xdp_action_name"`
+	XDPConfidence   uint8  `json:"xdp_confidence"`
+	XDPDispatched   bool   `json:"xdp_dispatched"`
+	XDPRejectedConf bool   `json:"xdp_rejected_low_conf"`
+	XDPConfThresh   uint8  `json:"xdp_conf_threshold"`
+	XDPACKVerified  bool   `json:"xdp_ack_verified"`
+	XDPRTTUS        int64  `json:"xdp_rtt_us"`
+	ActuatorStatus  uint8  `json:"actuator_status"`
+	ActuatorExecUS  uint32 `json:"actuator_exec_us"`
+	TotalRTTUS      int64  `json:"total_rtt_us"`
+	StateVec        []int  `json:"state_vec,omitempty"`
+	DataHex         string `json:"data_hex,omitempty"`
+	DataUTF8        string `json:"data_utf8,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 // LatentRelayReport captures a zero-human-language model-to-model relay where
@@ -225,6 +227,7 @@ func (rw *replayWindow) mark(seq uint32) {
 // and SipHash-signed 264-byte binary SwarmResult datagrams.
 type Coordinator struct {
 	nodes     []NodeEndpoint
+	nodeIPs   map[string]struct{}
 	k0, k1    uint64
 	timeout   time.Duration
 	retries   int
@@ -239,26 +242,33 @@ type Coordinator struct {
 	resAuthRej   atomic.Uint64
 	resReplayRej atomic.Uint64
 
-	pendMu  sync.Mutex
-	pending map[pendingKey]chan wire.SwarmResult
-	replays map[string]*replayWindow
-	done    chan struct{}
+	pendMu    sync.Mutex
+	pending   map[pendingKey]chan wire.SwarmResult
+	replays   map[string]*replayWindow
+	done      chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
 }
 
 func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, retries int) (*Coordinator, error) {
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("swarm coordinator requires at least one node")
 	}
+	if k0 == 0 && k1 == 0 {
+		return nil, wire.ErrZeroAuthKey
+	}
 	if timeout <= 0 {
 		timeout = 500 * time.Millisecond
 	}
 	resolved := make([]NodeEndpoint, len(nodes))
+	nodeIPs := make(map[string]struct{}, len(nodes))
 	for i, n := range nodes {
 		ua, err := net.ResolveUDPAddr("udp4", n.Addr)
 		if err != nil {
 			return nil, fmt.Errorf("resolve node %s (%s): %w", n.Name, n.Addr, err)
 		}
 		n.ip = ua.IP.String()
+		nodeIPs[n.ip] = struct{}{}
 		if n.Name == "" {
 			n.Name = fmt.Sprintf("node-%d", i+1)
 		}
@@ -273,6 +283,7 @@ func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, 
 
 	c := &Coordinator{
 		nodes:     resolved,
+		nodeIPs:   nodeIPs,
 		k0:        k0,
 		k1:        k1,
 		timeout:   timeout,
@@ -283,20 +294,29 @@ func NewCoordinator(nodes []NodeEndpoint, k0, k1 uint64, timeout time.Duration, 
 		replays:   make(map[string]*replayWindow),
 		done:      make(chan struct{}),
 	}
-	// Seed taskSeq from monotonic millisecond clock so restarted coordinators stay strictly
-	// ahead of XDP's per-node update_seq anti-replay guard.
-	seed := uint32(time.Now().UnixMilli() & 0x3FFFFFFF)
-	if seed < 1000 {
-		seed = 1000
+	// Seed taskSeq from 64-microsecond Unix ticks (full 32-bit wrap) so rapid back-to-back
+	// coordinator invocations stay strictly ahead of XDP's RFC-1982 64-entry replay window.
+	seed := uint32(time.Now().UnixMicro() >> 6)
+	if seed == 0 {
+		seed = 1
 	}
 	c.taskSeq.Store(seed)
-	go c.recvLoop()
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		c.recvLoop()
+	}()
 	return c, nil
 }
 
 func (c *Coordinator) Close() error {
-	close(c.done)
-	return c.replyConn.Close()
+	var err error
+	c.closeOnce.Do(func() {
+		close(c.done)
+		err = c.replyConn.Close()
+		c.wg.Wait()
+	})
+	return err
 }
 
 func (c *Coordinator) Nodes() []NodeEndpoint {
@@ -326,15 +346,23 @@ func (c *Coordinator) recvLoop() {
 			case <-c.done:
 				return
 			default:
+				time.Sleep(5 * time.Millisecond)
 				continue
 			}
+		}
+		if raddr == nil {
+			continue
+		}
+		ipStr := raddr.IP.String()
+		if _, allowed := c.nodeIPs[ipStr]; !allowed {
+			c.resAuthRej.Add(1)
+			continue
 		}
 		res, err := wire.UnmarshalSwarmResultVerified(buf[:n], c.k0, c.k1)
 		if err != nil {
 			c.resAuthRej.Add(1)
 			continue
 		}
-		ipStr := raddr.IP.String()
 		key := pendingKey{ip: ipStr, taskSeq: res.TaskSeq}
 		c.pendMu.Lock()
 		rw := c.replays[ipStr]
@@ -504,22 +532,27 @@ func (c *Coordinator) dispatchOne(nd NodeEndpoint, taskSeq uint32, modelID, subo
 		return rep
 	}
 
+	waitTimer := time.NewTimer(c.timeout)
+	defer waitTimer.Stop()
 	select {
 	case res := <-resCh:
 		rep.TotalRTTUS = time.Since(totalStart).Microseconds()
 		rep.ActuatorStatus = res.Status
 		rep.ActuatorExecUS = res.ExecUS
 		rep.StateVec = int8ToInts(res.StateVec[:])
-		if res.DataLen > 0 {
+		if res.DataLen > 0 && int(res.DataLen) <= len(res.Data) {
 			raw := res.Data[:res.DataLen]
 			rep.DataHex = hex.EncodeToString(raw)
 			if isPrintableUTF8(raw) {
 				rep.DataUTF8 = string(raw)
 			}
 		}
-	case <-time.After(c.timeout):
+	case <-waitTimer.C:
 		rep.TotalRTTUS = time.Since(totalStart).Microseconds()
 		rep.Error = "timed out waiting for node actuator binary result"
+	case <-c.done:
+		rep.TotalRTTUS = time.Since(totalStart).Microseconds()
+		rep.Error = "coordinator closed"
 	}
 	return rep
 }
@@ -527,6 +560,12 @@ func (c *Coordinator) dispatchOne(nd NodeEndpoint, taskSeq uint32, modelID, subo
 // LatentRelay executes srcAction on srcNode, captures its raw quantized int8[64] state vector,
 // and feeds that binary latent vector directly into dstNode's XDP 3-layer MLP with zero prose.
 func (c *Coordinator) LatentRelay(srcName, dstName string, srcModelID, dstModelID, srcAction uint8, operand []byte) (LatentRelayReport, error) {
+	if int(srcAction) >= len(nn.SwarmActionNames) {
+		return LatentRelayReport{}, fmt.Errorf("invalid srcAction %d (must be 0..%d)", srcAction, len(nn.SwarmActionNames)-1)
+	}
+	if srcModelID >= wire.V2MaxModels || dstModelID >= wire.V2MaxModels {
+		return LatentRelayReport{}, fmt.Errorf("model_id out of range [0..%d]", wire.V2MaxModels-1)
+	}
 	srcNodes, err := c.selectNodes([]string{srcName})
 	if err != nil {
 		return LatentRelayReport{}, fmt.Errorf("source node: %w", err)
@@ -604,7 +643,10 @@ func (c *Coordinator) LoadPlugin(targets []string, slot uint8, moduleName string
 // LoadPluginWithAdapt hot-plugs a module with autonomous kernel-space threshold adaptation
 // and optional secondary parameter param2 (e.g. dual-signature DPI).
 func (c *Coordinator) LoadPluginWithAdapt(targets []string, slot uint8, moduleName string, param0, param1, adaptThresh, adaptStep uint32, extraParam ...uint32) ([]NodeActionReport, error) {
-	key := fmt.Sprintf("%d:%s", slot&(wire.V2MaxPlugins-1), moduleName)
+	if slot >= wire.V2MaxPlugins {
+		return nil, fmt.Errorf("plugin slot %d out of range [0..%d]", slot, wire.V2MaxPlugins-1)
+	}
+	key := fmt.Sprintf("%d:%s", slot, moduleName)
 	var param2 uint32
 	if len(extraParam) > 0 {
 		param2 = extraParam[0]
@@ -624,7 +666,10 @@ func (c *Coordinator) LoadPluginWithAdapt(targets []string, slot uint8, moduleNa
 
 // UnloadPlugin removes the dynamically loaded eBPF module from slot (0..7) across selected nodes.
 func (c *Coordinator) UnloadPlugin(targets []string, slot uint8) ([]NodeActionReport, error) {
-	key := fmt.Sprintf("%d", slot&(wire.V2MaxPlugins-1))
+	if slot >= wire.V2MaxPlugins {
+		return nil, fmt.Errorf("plugin slot %d out of range [0..%d]", slot, wire.V2MaxPlugins-1)
+	}
+	key := fmt.Sprintf("%d", slot)
 	operand, err := wire.EncodeBinaryOperand([]byte(key), nil)
 	if err != nil {
 		return nil, err
@@ -635,6 +680,12 @@ func (c *Coordinator) UnloadPlugin(targets []string, slot uint8) ([]NodeActionRe
 // ExecPlugin dispatches a SipHash-authenticated OP_PLUGIN_EXEC frame directly into the
 // hot-plugged kernel eBPF module in slot (0..7) and cryptographically verifies its XDP_TX reply.
 func (c *Coordinator) ExecPlugin(targets []string, slot uint8, payload []byte) ([]PluginExecReport, error) {
+	if slot >= wire.V2MaxPlugins {
+		return nil, fmt.Errorf("plugin slot %d out of range [0..%d]", slot, wire.V2MaxPlugins-1)
+	}
+	if len(payload) > wire.SwarmOperandMax {
+		return nil, fmt.Errorf("plugin payload length %d exceeds max %d", len(payload), wire.SwarmOperandMax)
+	}
 	nodes, err := c.selectNodes(targets)
 	if err != nil {
 		return nil, err
@@ -777,6 +828,12 @@ func (c *Coordinator) KVDigest(targets []string) ([]NodeKVDigestReport, error) {
 // Coordinator -> SourceNode (3-layer MLP in XDP, rewrites L2/L3/L4) -> TargetNode (3-layer MLP in XDP)
 // -> Coordinator directly from TargetNode's IP (zero userspace hops on either swarm node).
 func (c *Coordinator) KernelForward(srcName, dstName string, peerSlot, srcModelID, dstModelID uint8, latent [wire.V2InDim]int8) (KernelForwardReport, error) {
+	if peerSlot >= wire.V2MaxPeers {
+		return KernelForwardReport{}, fmt.Errorf("peer_slot %d out of range [0..%d]", peerSlot, wire.V2MaxPeers-1)
+	}
+	if srcModelID >= wire.V2MaxModels || dstModelID >= wire.V2MaxModels {
+		return KernelForwardReport{}, fmt.Errorf("model_id out of range [0..%d]", wire.V2MaxModels-1)
+	}
 	srcNodes, err := c.selectNodes([]string{srcName})
 	if err != nil {
 		return KernelForwardReport{}, fmt.Errorf("source node: %w", err)
@@ -797,58 +854,62 @@ func (c *Coordinator) KernelForward(srcName, dstName string, peerSlot, srcModelI
 	}
 	defer sock.Close()
 
-	tseq := c.taskSeq.Add(1)
-	req := wire.NewV2SwarmForward(tseq, srcModelID, c.k0, c.k1, tseq, peerSlot, dstModelID, latent)
-	rawReq := req.MarshalBinary()
-
 	start := time.Now()
 	buf := make([]byte, 512)
 	for attempt := 0; attempt <= c.retries; attempt++ {
+		tseq := c.taskSeq.Add(1)
+		req := wire.NewV2SwarmForward(tseq, srcModelID, c.k0, c.k1, tseq, peerSlot, dstModelID, latent)
+		rawReq := req.MarshalBinary()
+		_ = sock.SetWriteDeadline(time.Now().Add(c.timeout))
 		if _, err := sock.WriteToUDP(rawReq, srcUDP); err != nil {
 			return KernelForwardReport{}, err
 		}
-		_ = sock.SetReadDeadline(time.Now().Add(c.timeout))
-		n, raddr, rerr := sock.ReadFromUDP(buf)
-		if rerr != nil {
-			if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+		deadline := time.Now().Add(c.timeout)
+		for {
+			_ = sock.SetReadDeadline(deadline)
+			n, raddr, rerr := sock.ReadFromUDP(buf)
+			if rerr != nil {
+				if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+					break
+				}
+				return KernelForwardReport{}, rerr
+			}
+			resp, uerr := wire.UnmarshalV2(buf[:n])
+			if uerr != nil || resp.Ack != tseq {
+				// Ignore stray/unmatched datagrams within the same attempt deadline.
 				continue
 			}
-			return KernelForwardReport{}, rerr
-		}
-		resp, uerr := wire.UnmarshalV2(buf[:n])
-		if uerr != nil || resp.Ack != tseq {
-			continue
-		}
-		verified := wire.VerifyV2ReplyMAC32(c.k0, c.k1, resp)
-		if !verified {
-			c.xdpRejected.Add(1)
-			return KernelForwardReport{}, fmt.Errorf("kernel forward reply SipHash-2-4 verification failed")
-		}
-		c.xdpVerified.Add(1)
+			verified := wire.VerifyV2ReplyMAC32(c.k0, c.k1, resp)
+			if !verified {
+				c.xdpRejected.Add(1)
+				return KernelForwardReport{}, fmt.Errorf("kernel forward reply SipHash-2-4 verification failed")
+			}
+			c.xdpVerified.Add(1)
 
-		item := resp.DecodeInferResults()[0]
-		clsName := "unknown"
-		if int(item.PredClass) < len(nn.V2ClassNames) {
-			clsName = nn.V2ClassNames[item.PredClass]
+			item := resp.DecodeInferResults()[0]
+			clsName := "unknown"
+			if int(item.PredClass) < len(nn.V2ClassNames) {
+				clsName = nn.V2ClassNames[item.PredClass]
+			}
+			return KernelForwardReport{
+				SourceNode:     srcNodes[0].Name,
+				TargetNode:     dstNodes[0].Name,
+				ReplyFromIP:    raddr.IP.String(),
+				HoppedInKernel: resp.Body[12] == 1 && resp.Body[21] == 1,
+				FIBRouted:      resp.Body[22] == 1,
+				ARPFallback:    resp.Body[22] == 2,
+				ACKVerified:    true,
+				Hop1Pred:       resp.Body[16],
+				Hop1Conf:       resp.Body[17],
+				Hop1Slot:       resp.Body[18],
+				Hop1Model:      resp.Body[19],
+				Hop2Pred:       item.PredClass,
+				Hop2Class:      clsName,
+				Hop2Conf:       item.Confidence,
+				Hop2Logits:     item.Logits,
+				TotalRTTUS:     time.Since(start).Microseconds(),
+			}, nil
 		}
-		return KernelForwardReport{
-			SourceNode:     srcNodes[0].Name,
-			TargetNode:     dstNodes[0].Name,
-			ReplyFromIP:    raddr.IP.String(),
-			HoppedInKernel: resp.Body[12] == 1 && resp.Body[21] == 1,
-			FIBRouted:      resp.Body[22] == 1,
-			ARPFallback:    resp.Body[22] == 2,
-			ACKVerified:    true,
-			Hop1Pred:       resp.Body[16],
-			Hop1Conf:       resp.Body[17],
-			Hop1Slot:       resp.Body[18],
-			Hop1Model:      resp.Body[19],
-			Hop2Pred:       item.PredClass,
-			Hop2Class:      clsName,
-			Hop2Conf:       item.Confidence,
-			Hop2Logits:     item.Logits,
-			TotalRTTUS:     time.Since(start).Microseconds(),
-		}, nil
 	}
 	return KernelForwardReport{}, fmt.Errorf("kernel forward timed out waiting for triangular reply from %s", dstNodes[0].Addr)
 }
@@ -986,14 +1047,20 @@ func (c *Coordinator) AdaptControl(targets []string, mode string, slot uint8, ad
 	var val []byte
 	switch mode {
 	case "config":
+		if slot >= wire.V2MaxPlugins {
+			return nil, fmt.Errorf("plugin slot %d out of range [0..%d]", slot, wire.V2MaxPlugins-1)
+		}
 		var b [12]byte
-		binary.BigEndian.PutUint32(b[0:4], uint32(slot&(wire.V2MaxPlugins-1)))
+		binary.BigEndian.PutUint32(b[0:4], uint32(slot))
 		binary.BigEndian.PutUint32(b[4:8], adaptThresh)
 		binary.BigEndian.PutUint32(b[8:12], adaptStep)
 		val = b[:]
 	case "apply":
+		if targetClass >= wire.V2OutDim {
+			return nil, fmt.Errorf("target_class %d out of range [0..%d]", targetClass, wire.V2OutDim-1)
+		}
 		var b [6]byte
-		b[0] = targetClass & (wire.V2OutDim - 1)
+		b[0] = targetClass
 		b[1] = confStep
 		binary.BigEndian.PutUint32(b[2:6], uint32(biasDelta))
 		val = b[:]
@@ -1058,6 +1125,12 @@ func (c *Coordinator) PushPolicyAll(targets []string, modelID uint8, policyMask 
 				reports[idx] = NodePingReport{Node: nd.Name, Addr: nd.Addr, Error: err.Error()}
 				return
 			}
+			if !wire.VerifyV2ReplyMAC32(c.k0, c.k1, rep.Frame) {
+				c.xdpRejected.Add(1)
+				reports[idx] = NodePingReport{Node: nd.Name, Addr: nd.Addr, Error: "policy reply SipHash-2-4 verification failed"}
+				return
+			}
+			c.xdpVerified.Add(1)
 			reports[idx] = NodePingReport{Node: nd.Name, Addr: nd.Addr, OK: true, RTTUS: rep.RTT.Microseconds()}
 		}(i, node)
 	}
@@ -1074,11 +1147,14 @@ func int8ToInts(v []int8) []int {
 }
 
 func isPrintableUTF8(b []byte) bool {
-	for _, c := range b {
-		if c == '\n' || c == '\r' || c == '\t' {
+	if !utf8.Valid(b) {
+		return false
+	}
+	for _, r := range string(b) {
+		if r == '\n' || r == '\r' || r == '\t' {
 			continue
 		}
-		if c < 0x20 || c > 0x7e {
+		if !unicode.IsPrint(r) {
 			return false
 		}
 	}

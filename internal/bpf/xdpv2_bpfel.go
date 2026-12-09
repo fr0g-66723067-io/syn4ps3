@@ -93,6 +93,19 @@ type xdpv2V2PluginCfg struct {
 	AdaptEvents uint32
 }
 
+type xdpv2V2RuntimeState struct {
+	_    structs.HostLayout
+	Lock struct {
+		_   structs.HostLayout
+		Val uint32
+	}
+	LastSeq        uint32
+	ReplayMask     uint64
+	LastAuthFailNs uint64
+	DynConfThresh  uint8
+	Pad            [7]uint8
+}
+
 type xdpv2V2Scratch struct {
 	_               structs.HostLayout
 	Inputs          [4][64]int8
@@ -139,6 +152,7 @@ const (
 	xdpv2MapV2PluginCfgMap = "v2_plugin_cfg_map"
 	xdpv2MapV2Plugins      = "v2_plugins"
 	xdpv2MapV2Progs        = "v2_progs"
+	xdpv2MapV2RuntimeMap   = "v2_runtime_map"
 	xdpv2MapV2ScratchMap   = "v2_scratch_map"
 	xdpv2MapV2StatsMap     = "v2_stats_map"
 	xdpv2MapV2SwarmRb      = "v2_swarm_rb"
@@ -210,6 +224,7 @@ type xdpv2MapSpecs struct {
 	V2PluginCfgMap *ebpf.MapSpec `ebpf:"v2_plugin_cfg_map"`
 	V2Plugins      *ebpf.MapSpec `ebpf:"v2_plugins"`
 	V2Progs        *ebpf.MapSpec `ebpf:"v2_progs"`
+	V2RuntimeMap   *ebpf.MapSpec `ebpf:"v2_runtime_map"`
 	V2ScratchMap   *ebpf.MapSpec `ebpf:"v2_scratch_map"`
 	V2StatsMap     *ebpf.MapSpec `ebpf:"v2_stats_map"`
 	V2SwarmRb      *ebpf.MapSpec `ebpf:"v2_swarm_rb"`
@@ -251,6 +266,7 @@ type xdpv2Maps struct {
 	V2PluginCfgMap *ebpf.Map `ebpf:"v2_plugin_cfg_map"`
 	V2Plugins      *ebpf.Map `ebpf:"v2_plugins"`
 	V2Progs        *ebpf.Map `ebpf:"v2_progs"`
+	V2RuntimeMap   *ebpf.Map `ebpf:"v2_runtime_map"`
 	V2ScratchMap   *ebpf.Map `ebpf:"v2_scratch_map"`
 	V2StatsMap     *ebpf.Map `ebpf:"v2_stats_map"`
 	V2SwarmRb      *ebpf.Map `ebpf:"v2_swarm_rb"`
@@ -268,6 +284,7 @@ func (m *xdpv2Maps) Close() error {
 		m.V2PluginCfgMap,
 		m.V2Plugins,
 		m.V2Progs,
+		m.V2RuntimeMap,
 		m.V2ScratchMap,
 		m.V2StatsMap,
 		m.V2SwarmRb,

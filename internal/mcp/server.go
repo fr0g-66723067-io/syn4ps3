@@ -2,28 +2,122 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/swarm"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
-// Server exposes the syn4ps3 XDP neural swarm to any LLM via MCP JSON-RPC 2.0 over stdio.
-type Server struct {
-	coord *swarm.Coordinator
+const (
+	defaultMaxLineBytes  = 4 * 1024 * 1024 // 4 MiB
+	defaultMaxConcurrent = 8
+)
+
+var supportedProtocolVersions = map[string]bool{
+	"2024-11-05": true,
+	"2025-03-26": true,
 }
 
+// ServerOptions configures MCP server security policy, versioning, and concurrency limits.
+type ServerOptions struct {
+	Version        string
+	AllowMutations bool
+	AllowedTools   []string  // optional explicit tool allowlist
+	AuditLog       io.Writer // structured JSON audit log sink (defaults to os.Stderr)
+	MaxLineBytes   int
+	MaxConcurrent  int
+	RequireInit    bool // if true, reject tools/list and tools/call until initialize completes
+}
+
+// Server exposes the syn4ps3 XDP neural swarm to any LLM via MCP JSON-RPC 2.0 over stdio.
+// By default, mutating tools (FS writes, KV puts/dels, lock acquire/release, plugin load/unload,
+// model adaptation, blob sync, raw latent dispatch) are blocked unless AllowMutations is enabled
+// or explicitly named in AllowedTools.
+type Server struct {
+	coord          *swarm.Coordinator
+	version        string
+	allowMutations bool
+	allowedTools   map[string]bool
+	auditLog       io.Writer
+	maxLineBytes   int
+	maxConcurrent  int
+	requireInit    bool
+
+	initialized atomic.Bool
+	writeMu     sync.Mutex
+	auditMu     sync.Mutex
+}
+
+// NewServer constructs an MCP Server with safe defaults (read-only mode, stderr audit logging).
 func NewServer(coord *swarm.Coordinator) *Server {
-	return &Server{coord: coord}
+	return NewServerWithOptions(coord, ServerOptions{})
+}
+
+// NewServerWithOptions constructs an MCP Server with explicit policy and runtime options.
+func NewServerWithOptions(coord *swarm.Coordinator, opts ServerOptions) *Server {
+	ver := opts.Version
+	if ver == "" {
+		ver = "dev"
+	}
+	maxLine := opts.MaxLineBytes
+	if maxLine <= 0 {
+		maxLine = defaultMaxLineBytes
+	}
+	maxConc := opts.MaxConcurrent
+	if maxConc <= 0 {
+		maxConc = defaultMaxConcurrent
+	}
+	audit := opts.AuditLog
+	if audit == nil {
+		audit = os.Stderr
+	}
+	var allowed map[string]bool
+	if len(opts.AllowedTools) > 0 {
+		allowed = make(map[string]bool, len(opts.AllowedTools))
+		for _, t := range opts.AllowedTools {
+			t = strings.TrimSpace(t)
+			if t != "" {
+				allowed[t] = true
+			}
+		}
+	}
+	return &Server{
+		coord:          coord,
+		version:        ver,
+		allowMutations: opts.AllowMutations,
+		allowedTools:   allowed,
+		auditLog:       audit,
+		maxLineBytes:   maxLine,
+		maxConcurrent:  maxConc,
+		requireInit:    opts.RequireInit,
+	}
+}
+
+type invalidParamsError struct {
+	msg string
+}
+
+func (e invalidParamsError) Error() string { return e.msg }
+
+func errInvalidParams(format string, args ...any) error {
+	return invalidParamsError{msg: fmt.Sprintf(format, args...)}
 }
 
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params,omitempty"`
 }
@@ -35,7 +129,7 @@ type rpcError struct {
 
 type rpcResponse struct {
 	JSONRPC string          `json:"jsonrpc"`
-	ID      json.RawMessage `json:"id,omitempty"`
+	ID      json.RawMessage `json:"id"`
 	Result  any             `json:"result,omitempty"`
 	Error   *rpcError       `json:"error,omitempty"`
 }
@@ -51,51 +145,254 @@ type toolCallParams struct {
 	Arguments json.RawMessage `json:"arguments"`
 }
 
+var nullJSON = json.RawMessage("null")
+
 // ServeStdio reads newline-delimited JSON-RPC 2.0 MCP requests from r and writes responses to w.
 func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-	enc := json.NewEncoder(w)
+	return s.ServeStdioContext(context.Background(), r, w)
+}
 
-	for sc.Scan() {
-		line := sc.Bytes()
-		if len(line) == 0 {
-			continue
+// ServeStdioContext serves MCP requests until EOF or ctx cancellation, dispatching
+// tool calls concurrently (up to MaxConcurrent) with serialized JSON-RPC writes.
+func (s *Server) ServeStdioContext(ctx context.Context, r io.Reader, w io.Writer) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	enc := json.NewEncoder(w)
+	sem := make(chan struct{}, s.maxConcurrent)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	writeResp := func(resp rpcResponse) error {
+		if len(resp.ID) == 0 {
+			resp.ID = nullJSON
 		}
-		var req rpcRequest
-		if err := json.Unmarshal(line, &req); err != nil {
-			_ = enc.Encode(rpcResponse{
+		s.writeMu.Lock()
+		defer s.writeMu.Unlock()
+		return enc.Encode(resp)
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		line, oversized, err := readLineBounded(br, s.maxLineBytes)
+		if oversized {
+			if werr := writeResp(rpcResponse{
 				JSONRPC: "2.0",
-				Error:   &rpcError{Code: -32700, Message: fmt.Sprintf("parse error: %v", err)},
-			})
+				ID:      nullJSON,
+				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("request exceeds max line size (%d bytes)", s.maxLineBytes)},
+			}); werr != nil {
+				return werr
+			}
 			continue
 		}
-		// Notifications have no id and require no response
-		if len(req.ID) == 0 || string(req.ID) == "null" {
-			continue
-		}
-		resp := s.handleRequest(req)
-		if err := enc.Encode(resp); err != nil {
+		if err != nil && !errors.Is(err, io.EOF) {
 			return err
 		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+
+		// Inspect raw JSON keys to distinguish omitted "id" (notification) from explicit "id": null.
+		var rawMap map[string]json.RawMessage
+		if uerr := json.Unmarshal(trimmed, &rawMap); uerr != nil {
+			if werr := writeResp(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      nullJSON,
+				Error:   &rpcError{Code: -32700, Message: fmt.Sprintf("parse error: %v", uerr)},
+			}); werr != nil {
+				return werr
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+
+		var req rpcRequest
+		if uerr := json.Unmarshal(trimmed, &req); uerr != nil {
+			if werr := writeResp(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      nullJSON,
+				Error:   &rpcError{Code: -32700, Message: fmt.Sprintf("parse error: %v", uerr)},
+			}); werr != nil {
+				return werr
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+
+		rawID, hasID := rawMap["id"]
+		idTrimmed := bytes.TrimSpace(rawID)
+
+		if req.JSONRPC != "2.0" || req.Method == "" {
+			if hasID {
+				respID := idTrimmed
+				if len(respID) == 0 {
+					respID = nullJSON
+				}
+				if werr := writeResp(rpcResponse{
+					JSONRPC: "2.0",
+					ID:      respID,
+					Error:   &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\" and method non-empty"},
+				}); werr != nil {
+					return werr
+				}
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+
+		// Notifications omit "id". Explicit "id": null is invalid per MCP/JSON-RPC 2.0.
+		if !hasID {
+			s.handleNotification(req)
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+		if bytes.Equal(idTrimmed, nullJSON) {
+			if werr := writeResp(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      nullJSON,
+				Error:   &rpcError{Code: -32600, Message: "invalid request: id must not be null"},
+			}); werr != nil {
+				return werr
+			}
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			continue
+		}
+		req.ID = idTrimmed
+
+		// Lifecycle methods run synchronously so initialize state is visible to subsequent requests.
+		if req.Method == "initialize" || req.Method == "ping" || req.Method == "tools/list" {
+			resp := s.handleRequestSafe(req)
+			if werr := writeResp(resp); werr != nil {
+				return werr
+			}
+		} else {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			wg.Add(1)
+			go func(r rpcRequest) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				resp := s.handleRequestSafe(r)
+				_ = writeResp(resp)
+			}(req)
+		}
+
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
 	}
-	return sc.Err()
+}
+
+func readLineBounded(br *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+	var buf []byte
+	for {
+		frag, isPrefix, err := br.ReadLine()
+		if len(frag) > 0 {
+			if len(buf)+len(frag) > maxBytes {
+				// Drain remainder of oversized line so framing recovers cleanly.
+				for isPrefix && err == nil {
+					_, isPrefix, err = br.ReadLine()
+				}
+				return nil, true, nil
+			}
+			buf = append(buf, frag...)
+		}
+		if err != nil {
+			return buf, false, err
+		}
+		if !isPrefix {
+			return buf, false, nil
+		}
+	}
+}
+
+func (s *Server) handleNotification(req rpcRequest) {
+	switch req.Method {
+	case "notifications/initialized":
+		s.initialized.Store(true)
+	case "notifications/cancelled":
+		s.writeAudit("notification", req.Method, "cancelled", 0, nil)
+	}
+}
+
+func (s *Server) handleRequestSafe(req rpcRequest) (resp rpcResponse) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.writeAudit("panic", req.Method, "recovered", 0, fmt.Errorf("%v", r))
+			resp = rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32603, Message: fmt.Sprintf("internal error: %v", r)},
+			}
+		}
+	}()
+	return s.handleRequest(req)
+}
+
+func (s *Server) writeAudit(kind, target, status string, dur time.Duration, err error) {
+	if s.auditLog == nil {
+		return
+	}
+	rec := map[string]any{
+		"ts":     time.Now().UTC().Format(time.RFC3339Nano),
+		"kind":   kind,
+		"target": target,
+		"status": status,
+		"dur_us": dur.Microseconds(),
+	}
+	if err != nil {
+		rec["error"] = err.Error()
+	}
+	raw, merr := json.Marshal(rec)
+	if merr != nil {
+		return
+	}
+	s.auditMu.Lock()
+	_, _ = s.auditLog.Write(append(raw, '\n'))
+	s.auditMu.Unlock()
 }
 
 func (s *Server) handleRequest(req rpcRequest) rpcResponse {
 	switch req.Method {
 	case "initialize":
+		protoVer := "2024-11-05"
+		if len(bytes.TrimSpace(req.Params)) > 0 {
+			var ip struct {
+				ProtocolVersion string `json:"protocolVersion"`
+			}
+			if err := json.Unmarshal(req.Params, &ip); err == nil && supportedProtocolVersions[ip.ProtocolVersion] {
+				protoVer = ip.ProtocolVersion
+			}
+		}
+		s.initialized.Store(true)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: map[string]any{
-				"protocolVersion": "2024-11-05",
+				"protocolVersion": protoVer,
 				"capabilities": map[string]any{
 					"tools": map[string]any{},
 				},
 				"serverInfo": map[string]any{
 					"name":    "syn4ps3-xdp-swarm",
-					"version": "2.0.0",
+					"version": s.version,
 				},
 			},
 		}
@@ -104,23 +401,55 @@ func (s *Server) handleRequest(req rpcRequest) rpcResponse {
 		return rpcResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}}
 
 	case "tools/list":
+		if s.requireInit && !s.initialized.Load() {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32002, Message: "server not initialized"},
+			}
+		}
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
-			Result:  map[string]any{"tools": s.toolSpecs()},
+			Result:  map[string]any{"tools": s.filteredToolSpecs()},
 		}
 
 	case "tools/call":
+		if s.requireInit && !s.initialized.Load() {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32002, Message: "server not initialized"},
+			}
+		}
+		if s.coord == nil {
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32603, Message: "coordinator not configured"},
+			}
+		}
 		var p toolCallParams
-		if err := json.Unmarshal(req.Params, &p); err != nil {
+		if err := json.Unmarshal(req.Params, &p); err != nil || p.Name == "" {
 			return rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
 				Error:   &rpcError{Code: -32602, Message: fmt.Sprintf("invalid params: %v", err)},
 			}
 		}
+		start := time.Now()
 		payload, err := s.callTool(p.Name, p.Arguments)
+		dur := time.Since(start)
 		if err != nil {
+			s.writeAudit("tool", p.Name, "error", dur, err)
+			var ipErr invalidParamsError
+			if errors.As(err, &ipErr) {
+				return rpcResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Error:   &rpcError{Code: -32602, Message: ipErr.Error()},
+				}
+			}
 			return rpcResponse{
 				JSONRPC: "2.0",
 				ID:      req.ID,
@@ -130,7 +459,16 @@ func (s *Server) handleRequest(req rpcRequest) rpcResponse {
 				},
 			}
 		}
-		raw, _ := json.Marshal(payload)
+		raw, merr := json.Marshal(payload)
+		if merr != nil {
+			s.writeAudit("tool", p.Name, "marshal_error", dur, merr)
+			return rpcResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &rpcError{Code: -32603, Message: fmt.Sprintf("marshal tool result: %v", merr)},
+			}
+		}
+		s.writeAudit("tool", p.Name, "ok", dur, nil)
 		return rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
@@ -146,6 +484,43 @@ func (s *Server) handleRequest(req rpcRequest) rpcResponse {
 			Error:   &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", req.Method)},
 		}
 	}
+}
+
+func isAlwaysMutatingTool(name string) bool {
+	switch name {
+	case "swarm_dispatch_latent", "swarm_plugin_load", "swarm_plugin_unload", "swarm_adapt", "swarm_blob_sync":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Server) toolPermitted(name string, isMutatingOp bool) error {
+	if s.allowedTools != nil && !s.allowedTools[name] {
+		return fmt.Errorf("tool %q is not in the configured --tools allowlist", name)
+	}
+	if isMutatingOp && !s.allowMutations {
+		// Explicitly allowing a mutating tool via --tools also permits it; otherwise require --allow-mutations.
+		if s.allowedTools == nil || !s.allowedTools[name] {
+			return fmt.Errorf("mutating operation on %q blocked in default read-only mode (restart mcp-serve with --allow-mutations or --tools)", name)
+		}
+	}
+	return nil
+}
+
+func (s *Server) filteredToolSpecs() []toolSpec {
+	all := s.toolSpecs()
+	out := make([]toolSpec, 0, len(all))
+	for _, spec := range all {
+		if s.allowedTools != nil && !s.allowedTools[spec.Name] {
+			continue
+		}
+		if !s.allowMutations && isAlwaysMutatingTool(spec.Name) && (s.allowedTools == nil || !s.allowedTools[spec.Name]) {
+			continue
+		}
+		out = append(out, spec)
+	}
+	return out
 }
 
 func (s *Server) toolSpecs() []toolSpec {
@@ -192,7 +567,7 @@ func (s *Server) toolSpecs() []toolSpec {
 		},
 		{
 			Name:        "swarm_sys_metrics",
-			Description: "Harvest real Linux kernel /proc telemetry quantized into 64-D int8 latent vectors from swarm nodes.",
+			Description: "Harvest Linux kernel telemetry quantized into 64-D int8 latent vectors from swarm nodes.",
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -349,16 +724,60 @@ func (s *Server) toolSpecs() []toolSpec {
 	}
 }
 
+func decodeOptionalArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, nullJSON) {
+		return nil
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		return errInvalidParams("invalid arguments: %v", err)
+	}
+	return nil
+}
+
+func decodeRequiredArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, nullJSON) {
+		return errInvalidParams("arguments object required")
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
+		return errInvalidParams("invalid arguments: %v", err)
+	}
+	return nil
+}
+
+func parseLatentVec(vals []int) ([wire.V2InDim]int8, error) {
+	var latent [wire.V2InDim]int8
+	if len(vals) != wire.V2InDim {
+		return latent, errInvalidParams("latent_vec must have exactly %d elements, got %d", wire.V2InDim, len(vals))
+	}
+	for i, v := range vals {
+		if v < -128 || v > 127 {
+			return latent, errInvalidParams("latent_vec[%d]=%d out of int8 range [-128..127]", i, v)
+		}
+		latent[i] = int8(v)
+	}
+	return latent, nil
+}
+
 func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 	switch name {
 	case "swarm_ping":
+		if err := s.toolPermitted(name, false); err != nil {
+			return nil, err
+		}
 		var a struct {
 			Nodes []string `json:"nodes"`
 		}
-		_ = json.Unmarshal(rawArgs, &a)
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
 		return s.coord.PingAll(a.Nodes)
 
 	case "swarm_dispatch_latent":
+		if err := s.toolPermitted(name, true); err != nil {
+			return nil, err
+		}
 		var a struct {
 			Nodes     []string `json:"nodes"`
 			Action    string   `json:"action"`
@@ -368,29 +787,34 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			Subop     uint8    `json:"subop"`
 			ModelID   uint8    `json:"model_id"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
 		}
+		if a.ModelID >= wire.V2MaxModels {
+			return nil, errInvalidParams("model_id %d out of range [0..%d]", a.ModelID, wire.V2MaxModels-1)
+		}
 		var latent [wire.V2InDim]int8
-		if len(a.LatentVec) == wire.V2InDim {
-			for i := 0; i < wire.V2InDim; i++ {
-				latent[i] = int8(a.LatentVec[i])
+		if len(a.LatentVec) > 0 {
+			var err error
+			latent, err = parseLatentVec(a.LatentVec)
+			if err != nil {
+				return nil, err
 			}
 		} else if a.Action != "" {
 			act, err := nn.ParseSwarmAction(a.Action)
 			if err != nil {
-				return nil, err
+				return nil, errInvalidParams("%v", err)
 			}
 			latent = nn.EncodeLatentIntent(act, 0, 0)
 		} else {
-			return nil, fmt.Errorf("provide either 64-element latent_vec or action")
+			return nil, errInvalidParams("provide either 64-element latent_vec or action")
 		}
 		var operand []byte
 		if a.Key != "" || a.Value != "" {
 			var err error
 			operand, err = wire.EncodeBinaryOperand([]byte(a.Key), []byte(a.Value))
 			if err != nil {
-				return nil, err
+				return nil, errInvalidParams("%v", err)
 			}
 		}
 		return s.coord.DispatchLatent(a.Nodes, a.ModelID, a.Subop, latent, operand)
@@ -402,33 +826,43 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			Path    string   `json:"path"`
 			Content string   `json:"content"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
 		}
 		var act uint8
+		isMutating := false
 		switch a.Op {
 		case "stat":
 			act = nn.SwarmActFSStat
 		case "write":
 			act = nn.SwarmActFSWrite
+			isMutating = true
 		case "read":
 			act = nn.SwarmActFSRead
 		case "list":
 			act = nn.SwarmActFSList
 		default:
-			return nil, fmt.Errorf("unsupported fs op %q", a.Op)
+			return nil, errInvalidParams("unsupported fs op %q (use write, read, stat, list)", a.Op)
+		}
+		if err := s.toolPermitted(name, isMutating); err != nil {
+			return nil, err
 		}
 		operand, err := wire.EncodeBinaryOperand([]byte(a.Path), []byte(a.Content))
 		if err != nil {
-			return nil, err
+			return nil, errInvalidParams("%v", err)
 		}
 		return s.coord.DispatchLatent(a.Nodes, 0, 0, nn.EncodeLatentIntent(act, 0, 0), operand)
 
 	case "swarm_sys_metrics":
+		if err := s.toolPermitted(name, false); err != nil {
+			return nil, err
+		}
 		var a struct {
 			Nodes []string `json:"nodes"`
 		}
-		_ = json.Unmarshal(rawArgs, &a)
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
 		return s.coord.DispatchLatent(a.Nodes, 0, 0, nn.EncodeLatentIntent(nn.SwarmActSysMetrics, 0, 0), nil)
 
 	case "swarm_kv":
@@ -438,57 +872,87 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			Key   string   `json:"key"`
 			Value string   `json:"value"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
 		}
 		if a.Op == "digest" {
+			if err := s.toolPermitted(name, false); err != nil {
+				return nil, err
+			}
 			return s.coord.KVDigest(a.Nodes)
 		}
 		var subop uint8
+		isMutating := false
 		switch a.Op {
 		case "get":
 			subop = wire.SwarmSubopKVGet
 		case "put":
 			subop = wire.SwarmSubopKVPut
+			isMutating = true
 		case "del":
 			subop = wire.SwarmSubopKVDel
+			isMutating = true
 		default:
-			return nil, fmt.Errorf("unsupported kv op %q (use get, put, del, digest)", a.Op)
+			return nil, errInvalidParams("unsupported kv op %q (use get, put, del, digest)", a.Op)
+		}
+		if err := s.toolPermitted(name, isMutating); err != nil {
+			return nil, err
 		}
 		operand, err := wire.EncodeBinaryOperand([]byte(a.Key), []byte(a.Value))
 		if err != nil {
-			return nil, err
+			return nil, errInvalidParams("%v", err)
 		}
 		return s.coord.DispatchLatent(a.Nodes, 0, subop, nn.EncodeLatentIntent(nn.SwarmActKVState, 0, 0), operand)
 
 	case "swarm_latent_relay":
+		if err := s.toolPermitted(name, false); err != nil {
+			return nil, err
+		}
 		var a struct {
 			SourceNode   string `json:"source_node"`
 			TargetNode   string `json:"target_node"`
 			SourceAction string `json:"source_action"`
 			Path         string `json:"path"`
-			TargetModel  uint8  `json:"target_model"`
+			TargetModel  *uint8 `json:"target_model"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
+		}
+		if a.SourceNode == "" || a.TargetNode == "" {
+			return nil, errInvalidParams("source_node and target_node are required")
+		}
+		targetModel := uint8(1)
+		if a.TargetModel != nil {
+			targetModel = *a.TargetModel
+		}
+		if targetModel >= wire.V2MaxModels {
+			return nil, errInvalidParams("target_model %d out of range [0..%d]", targetModel, wire.V2MaxModels-1)
 		}
 		if a.SourceAction == "" {
 			a.SourceAction = "sys_metrics"
 		}
 		act, err := nn.ParseSwarmAction(a.SourceAction)
 		if err != nil {
-			return nil, err
+			return nil, errInvalidParams("%v", err)
+		}
+		if act == nn.SwarmActFSWrite || act == nn.SwarmActNetPolicy {
+			if err := s.toolPermitted(name, true); err != nil {
+				return nil, err
+			}
 		}
 		var operand []byte
 		if a.Path != "" {
 			operand, err = wire.EncodeBinaryOperand([]byte(a.Path), nil)
 			if err != nil {
-				return nil, err
+				return nil, errInvalidParams("%v", err)
 			}
 		}
-		return s.coord.LatentRelay(a.SourceNode, a.TargetNode, 0, a.TargetModel, act, operand)
+		return s.coord.LatentRelay(a.SourceNode, a.TargetNode, 0, targetModel, act, operand)
 
 	case "swarm_plugin_load":
+		if err := s.toolPermitted(name, true); err != nil {
+			return nil, err
+		}
 		var a struct {
 			Nodes       []string `json:"nodes"`
 			Slot        uint8    `json:"slot"`
@@ -499,40 +963,61 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			AdaptThresh uint32   `json:"adapt_thresh"`
 			AdaptStep   uint32   `json:"adapt_step"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
+		}
+		if a.Slot >= wire.V2MaxPlugins {
+			return nil, errInvalidParams("slot %d out of range [0..%d]", a.Slot, wire.V2MaxPlugins-1)
+		}
+		if a.Module == "" {
+			return nil, errInvalidParams("module is required")
 		}
 		return s.coord.LoadPluginWithAdapt(a.Nodes, a.Slot, a.Module, a.Param0, a.Param1, a.AdaptThresh, a.AdaptStep, a.Param2)
 
 	case "swarm_plugin_unload":
+		if err := s.toolPermitted(name, true); err != nil {
+			return nil, err
+		}
 		var a struct {
 			Nodes []string `json:"nodes"`
 			Slot  uint8    `json:"slot"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
+		}
+		if a.Slot >= wire.V2MaxPlugins {
+			return nil, errInvalidParams("slot %d out of range [0..%d]", a.Slot, wire.V2MaxPlugins-1)
 		}
 		return s.coord.UnloadPlugin(a.Nodes, a.Slot)
 
 	case "swarm_plugin_exec":
+		if err := s.toolPermitted(name, false); err != nil {
+			return nil, err
+		}
 		var a struct {
 			Nodes      []string `json:"nodes"`
 			Slot       uint8    `json:"slot"`
 			Payload    string   `json:"payload"`
 			PayloadHex string   `json:"payload_hex"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
+		}
+		if a.Slot >= wire.V2MaxPlugins {
+			return nil, errInvalidParams("slot %d out of range [0..%d]", a.Slot, wire.V2MaxPlugins-1)
 		}
 		var data []byte
 		if a.PayloadHex != "" {
 			var err error
 			data, err = hex.DecodeString(a.PayloadHex)
 			if err != nil {
-				return nil, fmt.Errorf("decode payload_hex: %w", err)
+				return nil, errInvalidParams("decode payload_hex: %v", err)
 			}
 		} else {
 			data = []byte(a.Payload)
+		}
+		if len(data) > wire.SwarmOperandMax {
+			return nil, errInvalidParams("payload length %d exceeds max %d bytes", len(data), wire.SwarmOperandMax)
 		}
 		return s.coord.ExecPlugin(a.Nodes, a.Slot, data)
 
@@ -544,19 +1029,42 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			TTLMS uint32   `json:"ttl_ms"`
 			Token uint64   `json:"token"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
+		}
+		if a.Lock == "" {
+			return nil, errInvalidParams("lock name is required")
+		}
+		isMutating := a.Op != "status"
+		switch a.Op {
+		case "acquire", "release", "status":
+		default:
+			return nil, errInvalidParams("unsupported lock op %q (use acquire, release, status)", a.Op)
+		}
+		if err := s.toolPermitted(name, isMutating); err != nil {
+			return nil, err
+		}
+		if a.Op == "release" && a.Token == 0 {
+			return nil, errInvalidParams("lock release requires a non-zero fencing token")
 		}
 		return s.coord.LockOp(a.Nodes, a.Op, a.Lock, a.TTLMS, a.Token)
 
 	case "swarm_plugin_telemetry":
+		if err := s.toolPermitted(name, false); err != nil {
+			return nil, err
+		}
 		var a struct {
 			Nodes []string `json:"nodes"`
 		}
-		_ = json.Unmarshal(rawArgs, &a)
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
 		return s.coord.PluginTelemetry(a.Nodes)
 
 	case "swarm_adapt":
+		if err := s.toolPermitted(name, true); err != nil {
+			return nil, err
+		}
 		var a struct {
 			Nodes       []string `json:"nodes"`
 			Mode        string   `json:"mode"`
@@ -567,28 +1075,52 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			BiasDelta   int32    `json:"bias_delta"`
 			ConfStep    uint8    `json:"conf_step"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
 			return nil, err
+		}
+		if a.Slot >= wire.V2MaxPlugins {
+			return nil, errInvalidParams("slot %d out of range [0..%d]", a.Slot, wire.V2MaxPlugins-1)
+		}
+		if a.TargetClass >= wire.V2OutDim {
+			return nil, errInvalidParams("target_class %d out of range [0..%d]", a.TargetClass, wire.V2OutDim-1)
 		}
 		return s.coord.AdaptControl(a.Nodes, a.Mode, a.Slot, a.AdaptThresh, a.AdaptStep, a.TargetClass, a.BiasDelta, a.ConfStep)
 
 	case "swarm_kernel_forward":
+		if err := s.toolPermitted(name, false); err != nil {
+			return nil, err
+		}
 		var a struct {
 			SourceNode  string `json:"source_node"`
 			TargetNode  string `json:"target_node"`
 			PeerSlot    uint8  `json:"peer_slot"`
 			SourceModel uint8  `json:"source_model"`
-			TargetModel uint8  `json:"target_model"`
+			TargetModel *uint8 `json:"target_model"`
 			Action      string `json:"action"`
 			LatentVec   []int  `json:"latent_vec"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
 		}
+		if a.SourceNode == "" || a.TargetNode == "" {
+			return nil, errInvalidParams("source_node and target_node are required")
+		}
+		if a.PeerSlot >= wire.V2MaxPeers {
+			return nil, errInvalidParams("peer_slot %d out of range [0..%d]", a.PeerSlot, wire.V2MaxPeers-1)
+		}
+		targetModel := uint8(1)
+		if a.TargetModel != nil {
+			targetModel = *a.TargetModel
+		}
+		if a.SourceModel >= wire.V2MaxModels || targetModel >= wire.V2MaxModels {
+			return nil, errInvalidParams("model_id out of range [0..%d]", wire.V2MaxModels-1)
+		}
 		var latent [wire.V2InDim]int8
-		if len(a.LatentVec) == wire.V2InDim {
-			for i := 0; i < wire.V2InDim; i++ {
-				latent[i] = int8(a.LatentVec[i])
+		if len(a.LatentVec) > 0 {
+			var err error
+			latent, err = parseLatentVec(a.LatentVec)
+			if err != nil {
+				return nil, err
 			}
 		} else {
 			if a.Action == "" {
@@ -596,25 +1128,37 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			}
 			act, err := nn.ParseSwarmAction(a.Action)
 			if err != nil {
-				return nil, err
+				return nil, errInvalidParams("%v", err)
 			}
 			latent = nn.EncodeLatentIntent(act, 0, 0)
 		}
-		return s.coord.KernelForward(a.SourceNode, a.TargetNode, a.PeerSlot, a.SourceModel, a.TargetModel, latent)
+		return s.coord.KernelForward(a.SourceNode, a.TargetNode, a.PeerSlot, a.SourceModel, targetModel, latent)
 
 	case "swarm_blob_sync":
+		if err := s.toolPermitted(name, true); err != nil {
+			return nil, err
+		}
 		var a struct {
 			SourceNode string `json:"source_node"`
 			Kind       string `json:"kind"`
 			ModelID    uint8  `json:"model_id"`
 			Path       string `json:"path"`
 		}
-		if err := json.Unmarshal(rawArgs, &a); err != nil {
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
 			return nil, err
+		}
+		if a.SourceNode == "" {
+			return nil, errInvalidParams("source_node is required")
+		}
+		if a.ModelID >= wire.V2MaxModels {
+			return nil, errInvalidParams("model_id %d out of range [0..%d]", a.ModelID, wire.V2MaxModels-1)
+		}
+		if a.Kind != "model" && a.Kind != "file" {
+			return nil, errInvalidParams("unsupported kind %q (use model or file)", a.Kind)
 		}
 		return s.coord.BlobSync(a.SourceNode, a.Kind, a.Path, a.ModelID)
 
 	default:
-		return nil, fmt.Errorf("unknown tool %q", name)
+		return nil, errInvalidParams("unknown tool %q", name)
 	}
 }

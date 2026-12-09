@@ -8,6 +8,11 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="${ROOT_DIR}/bin/syn4ps3"
+if [[ ! -x "${BIN}" ]]; then
+    echo "error: ${BIN} not found; run 'make build' first" >&2
+    exit 1
+fi
+
 NS_CLI="syn-c-cli"
 NS_A="syn-c-a"
 NS_B="syn-c-b"
@@ -15,18 +20,15 @@ BPFFS_MNT="/run/syn4ps3-chain-bpffs-$$"
 PIN_A="${BPFFS_MNT}/node_a"
 PIN_B="${BPFFS_MNT}/node_b"
 XDP_MODE="${XDP_MODE:-driver}"
-LOG_A="$(mktemp /tmp/syn4ps3-chain-a.XXXXXX.log)"
-LOG_B="$(mktemp /tmp/syn4ps3-chain-b.XXXXXX.log)"
-LOG_STUB="$(mktemp /tmp/syn4ps3-chain-stub.XXXXXX.log)"
-STUB_READY="/tmp/syn4ps3-chain-stub-ready-$$"
+RUN_DIR="$(mktemp -d /tmp/syn4ps3-chain.XXXXXX)"
+chmod 0700 "${RUN_DIR}"
+LOG_A="${RUN_DIR}/node-a.log"
+LOG_B="${RUN_DIR}/node-b.log"
+LOG_STUB="${RUN_DIR}/stub.log"
+STUB_READY="${RUN_DIR}/stub-ready"
 PID_A=""
 PID_B=""
 PID_STUB=""
-
-if [[ ! -x "${BIN}" ]]; then
-    echo "error: ${BIN} not found; run 'make build' first" >&2
-    exit 1
-fi
 
 cleanup() {
     local rc=$?
@@ -36,7 +38,7 @@ cleanup() {
             wait "${pid}" 2>/dev/null || true
         fi
     done
-    rm -rf "${PIN_A}" "${PIN_B}" "${STUB_READY}" 2>/dev/null || true
+    rm -rf "${PIN_A}" "${PIN_B}" 2>/dev/null || true
     if mountpoint -q "${BPFFS_MNT}" 2>/dev/null; then
         umount "${BPFFS_MNT}" 2>/dev/null || true
     fi
@@ -44,12 +46,14 @@ cleanup() {
     ip netns del "${NS_CLI}" 2>/dev/null || true
     ip netns del "${NS_A}" 2>/dev/null || true
     ip netns del "${NS_B}" 2>/dev/null || true
+    ip link del veth-cli 2>/dev/null || true
+    ip link del veth-a-out 2>/dev/null || true
     if [[ "${rc}" -ne 0 ]]; then
         echo "--- node A log ---" >&2; cat "${LOG_A}" >&2 || true
         echo "--- node B log ---" >&2; cat "${LOG_B}" >&2 || true
         echo "--- stub log ---" >&2; cat "${LOG_STUB}" >&2 || true
     fi
-    rm -f "${LOG_A}" "${LOG_B}" "${LOG_STUB}"
+    rm -rf "${RUN_DIR}"
     exit "${rc}"
 }
 trap cleanup EXIT
@@ -60,6 +64,8 @@ mount -t bpf bpffs "${BPFFS_MNT}"
 ip netns del "${NS_CLI}" 2>/dev/null || true
 ip netns del "${NS_A}" 2>/dev/null || true
 ip netns del "${NS_B}" 2>/dev/null || true
+ip link del veth-cli 2>/dev/null || true
+ip link del veth-a-out 2>/dev/null || true
 
 echo "[1/5] Building 3-namespace chained topology: ${NS_CLI} <-> ${NS_A} (Layer 1) <-> ${NS_B} (Layer 2)..."
 ip netns add "${NS_CLI}"
@@ -99,8 +105,10 @@ if [[ "${XDP_MODE}" == "driver" ]]; then
     PID_STUB=$!
     for _ in $(seq 1 50); do
         [[ -e "${STUB_READY}" ]] && break
+        kill -0 "${PID_STUB}" 2>/dev/null || { echo "error: stub exited prematurely" >&2; exit 1; }
         sleep 0.05
     done
+    [[ -e "${STUB_READY}" ]] || { echo "error: timed out waiting for chain stub" >&2; exit 1; }
 fi
 
 echo "[2/5] Attaching Stage-2 XDP (Layer 2 + XDP_TX) on ${NS_B} and Stage-1 XDP (Layer 1 + bpf_redirect) on ${NS_A} (mode=${XDP_MODE})..."

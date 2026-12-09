@@ -2,9 +2,13 @@ package swarm
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -20,21 +24,37 @@ import (
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
-// Worker executes XDP-decoded binary swarm intents inside a strict filesystem sandbox,
-// participates in the SipHash-authenticated binary KV/lock replication mesh ("SYNK"),
-// runs optional plugin-driven autonomous model micro-updates, and returns SipHash-signed
-// 264-byte binary SwarmResult frames directly over UDP.
+const (
+	// DefaultMaxSandboxFileBytes bounds single-file reads in FSRead/FSStat/BlobSync (64 KiB).
+	DefaultMaxSandboxFileBytes int64 = 64 * 1024
+	// DefaultMaxSandboxDiskBytes bounds total bytes stored inside the sandbox root (64 MiB).
+	DefaultMaxSandboxDiskBytes int64 = 64 * 1024 * 1024
+)
+
+// Worker executes XDP-decoded binary swarm intents inside a kernel-enforced os.Root
+// filesystem sandbox, participates in the SipHash-authenticated binary KV/lock
+// replication mesh ("SYNK"), runs optional plugin-driven autonomous model micro-updates,
+// and returns SipHash-signed 264-byte binary SwarmResult frames directly over UDP.
 type Worker struct {
-	nodeID    string
-	rootDir   string
-	runner    *synbpf.V2Runner
-	k0, k1    uint64
-	mesh      *KVMesh
-	autoAdapt bool
+	nodeID          string
+	rootDir         string
+	root            *os.Root
+	runner          *synbpf.V2Runner
+	k0, k1          uint64
+	mesh            *KVMesh
+	autoAdapt       bool
+	allowHostMetric bool
+	maxFileBytes    int64
+	maxDiskBytes    int64
+
+	resMu   sync.Mutex
+	resSock *net.UDPConn
 
 	adaptMu          sync.Mutex
 	lastAnomalyTotal uint64
 	microUpdates     atomic.Uint32
+
+	closeOnce sync.Once
 }
 
 // NewWorker constructs a local-only Worker (single-node KV/lock mesh, no peer sync socket).
@@ -45,28 +65,59 @@ func NewWorker(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 uint64) (
 // NewWorkerWithMesh constructs a Worker wired into a peer-to-peer binary SYNK replication &
 // distributed locking mesh with optional background plugin-to-model autonomous adaptation.
 func NewWorkerWithMesh(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 uint64, syncListen string, peers []PeerSyncEndpoint, autoAdapt bool) (*Worker, error) {
+	if rootDir == "" {
+		return nil, fmt.Errorf("sandbox root directory must not be empty")
+	}
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve sandbox root: %w", err)
 	}
-	if err := os.MkdirAll(absRoot, 0o755); err != nil {
+	absRoot = filepath.Clean(absRoot)
+	if err := os.MkdirAll(absRoot, 0o700); err != nil {
 		return nil, fmt.Errorf("create sandbox root %s: %w", absRoot, err)
+	}
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("open sandbox root %s: %w", absRoot, err)
 	}
 	mesh, err := NewKVMesh(nodeID, syncListen, peers, k0, k1)
 	if err != nil {
+		_ = root.Close()
 		return nil, fmt.Errorf("init binary KV/lock mesh: %w", err)
 	}
+	resSock, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	w := &Worker{
-		nodeID:    nodeID,
-		rootDir:   filepath.Clean(absRoot),
-		runner:    runner,
-		k0:        k0,
-		k1:        k1,
-		mesh:      mesh,
-		autoAdapt: autoAdapt,
+		nodeID:          nodeID,
+		rootDir:         absRoot,
+		root:            root,
+		runner:          runner,
+		k0:              k0,
+		k1:              k1,
+		mesh:            mesh,
+		autoAdapt:       autoAdapt,
+		allowHostMetric: true,
+		maxFileBytes:    DefaultMaxSandboxFileBytes,
+		maxDiskBytes:    DefaultMaxSandboxDiskBytes,
+		resSock:         resSock,
 	}
 	mesh.SetBlobHandler(w.handleIncomingBlob)
 	return w, nil
+}
+
+// SetHostMetricsEnabled controls whether SwarmActSysMetrics reads host /proc telemetry
+// (loadavg, meminfo, uptime) or returns sandbox-only file counts.
+func (w *Worker) SetHostMetricsEnabled(allow bool) {
+	w.allowHostMetric = allow
+}
+
+// SetSandboxLimits overrides maximum single-file read size and aggregate sandbox disk quota.
+func (w *Worker) SetSandboxLimits(maxFileBytes, maxDiskBytes int64) {
+	if maxFileBytes > 0 {
+		w.maxFileBytes = maxFileBytes
+	}
+	if maxDiskBytes > 0 {
+		w.maxDiskBytes = maxDiskBytes
+	}
 }
 
 func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byte) error {
@@ -80,30 +131,31 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 			return err
 		}
 		sum := sha256.Sum256(data)
-		w.mesh.Put("blob:model:"+w.nodeID, []byte(fmt.Sprintf("model=%d,slot=%d,bytes=%d,sha=%x", modelID, nextSlot, len(data), sum[:4])))
+		w.mesh.Put(shortKVKey("blob:model:"+w.nodeID), []byte(fmt.Sprintf("model=%d,slot=%d,bytes=%d,sha=%x", modelID, nextSlot, len(data), sum[:4])))
 		return nil
 
 	default: // wire.BlobKindFile
-		rel := filepath.Join("blobs", filepath.Base(name))
-		full, err := w.resolveSandboxed(rel)
-		if err != nil {
-			return err
+		base := filepath.Base(name)
+		if base == "." || base == ".." || base == "" || base == string(os.PathSeparator) {
+			return fmt.Errorf("invalid blob file name %q", name)
 		}
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			return err
-		}
-		tmp := full + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o644); err != nil {
-			return err
-		}
-		if err := os.Rename(tmp, full); err != nil {
-			_ = os.Remove(tmp)
+		rel := filepath.Join("blobs", base)
+		if err := w.writeFileAtomic(rel, data); err != nil {
 			return err
 		}
 		sum := sha256.Sum256(data)
-		w.mesh.Put("blob:file:"+w.nodeID+":"+filepath.Base(name), []byte(fmt.Sprintf("bytes=%d,sha=%x", len(data), sum[:4])))
+		w.mesh.Put(shortKVKey("blob:file:"+w.nodeID+":"+base), []byte(fmt.Sprintf("bytes=%d,sha=%x", len(data), sum[:4])))
 		return nil
 	}
+}
+
+func shortKVKey(k string) string {
+	if len(k) <= wire.KVSyncMaxKey {
+		return k
+	}
+	sum := sha256.Sum256([]byte(k))
+	suffix := ":" + hex.EncodeToString(sum[:6])
+	return k[:wire.KVSyncMaxKey-len(suffix)] + suffix
 }
 
 // Mesh exposes the worker's binary KV/lock replication mesh for diagnostics or tests.
@@ -111,33 +163,94 @@ func (w *Worker) Mesh() *KVMesh {
 	return w.mesh
 }
 
-// Close shuts down the worker's peer replication mesh.
+// Close shuts down the worker's peer replication mesh, reply socket, and os.Root handle.
 func (w *Worker) Close() error {
-	if w.mesh != nil {
-		return w.mesh.Close()
-	}
-	return nil
+	var firstErr error
+	w.closeOnce.Do(func() {
+		if w.mesh != nil {
+			if err := w.mesh.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		w.resMu.Lock()
+		if w.resSock != nil {
+			if err := w.resSock.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+			w.resSock = nil
+		}
+		w.resMu.Unlock()
+		if w.root != nil {
+			if err := w.root.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+	})
+	return firstErr
 }
 
 // Run consumes v2_swarm_rb dispatch events, drains zero-drop cold-ARP fallbacks from v2_fwd_rb,
 // and optionally drives background plugin-to-model autonomous micro-updates until ctx is cancelled.
 func (w *Worker) Run(ctx context.Context) error {
-	defer w.Close()
-	if w.runner != nil {
-		go w.runFwdFallbackLoop(ctx)
+	if w.runner == nil {
+		return fmt.Errorf("worker requires a live V2Runner")
 	}
-	if w.autoAdapt && w.runner != nil {
-		go w.runAutoAdaptLoop(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancel()
+		wg.Wait()
+		_ = w.Close()
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		w.runFwdFallbackLoop(runCtx)
+	}()
+	if w.autoAdapt {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.runAutoAdaptLoop(runCtx)
+		}()
 	}
-	return w.runner.WatchSwarmEvents(ctx, func(ev synbpf.SwarmEvent) bool {
-		start := time.Now()
-		res := w.Execute(ev)
-		res.ExecUS = uint32(time.Since(start).Microseconds())
-		if ev.ReplyPort != 0 && ev.SrcIP != nil {
-			w.sendResult(ev.SrcIP, ev.ReplyPort, res)
+
+	// Bounded worker pool prevents slow mesh ops (lock acquire / blob sync) from stalling ringbuf drains.
+	evCh := make(chan synbpf.SwarmEvent, 64)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-runCtx.Done():
+					return
+				case ev, ok := <-evCh:
+					if !ok {
+						return
+					}
+					start := time.Now()
+					res := w.ExecuteContext(runCtx, ev)
+					res.ExecUS = uint32(time.Since(start).Microseconds())
+					if ev.ReplyPort != 0 && ev.SrcIP != nil {
+						w.sendResult(ev.SrcIP, ev.ReplyPort, res)
+					}
+				}
+			}
+		}()
+	}
+
+	err := w.runner.WatchSwarmEvents(runCtx, func(ev synbpf.SwarmEvent) bool {
+		select {
+		case evCh <- ev:
+		case <-runCtx.Done():
+			return false
 		}
 		return true
 	})
+	close(evCh)
+	return err
 }
 
 // runFwdFallbackLoop drains complete 272B frames handed off by XDP on BPF_FIB_LKUP_RET_NO_NEIGH
@@ -145,12 +258,14 @@ func (w *Worker) Run(ctx context.Context) error {
 func (w *Worker) runFwdFallbackLoop(ctx context.Context) {
 	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "syn4ps3 worker: open fwd fallback UDP socket: %v\n", err)
 		return
 	}
 	defer sock.Close()
 
 	_ = w.runner.WatchFwdFallbacks(ctx, func(ev synbpf.FwdFallbackEvent) bool {
 		if ev.DstIP != nil && ev.DstPort != 0 && len(ev.Frame) == wire.V2FrameSize {
+			_ = sock.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 			_, _ = sock.WriteToUDP(ev.Frame, &net.UDPAddr{IP: ev.DstIP, Port: int(ev.DstPort)})
 		}
 		return true
@@ -175,12 +290,15 @@ func (w *Worker) runAutoAdaptLoop(ctx context.Context) {
 			}
 			w.adaptMu.Lock()
 			needsAdapt := totalAnom > w.lastAnomalyTotal
-			if needsAdapt {
-				w.lastAnomalyTotal = totalAnom
-			}
 			w.adaptMu.Unlock()
 			if needsAdapt {
-				_, _, _, _ = w.applyCoordinatedMicroUpdate(ctx, nn.SwarmActNetPolicy, 8, 8)
+				if _, _, _, aerr := w.applyCoordinatedMicroUpdate(ctx, nn.SwarmActNetPolicy, 8, 8); aerr == nil {
+					w.adaptMu.Lock()
+					if totalAnom > w.lastAnomalyTotal {
+						w.lastAnomalyTotal = totalAnom
+					}
+					w.adaptMu.Unlock()
+				}
 			}
 		}
 	}
@@ -230,16 +348,39 @@ func (w *Worker) applyCoordinatedMicroUpdate(ctx context.Context, targetClass ui
 }
 
 func (w *Worker) sendResult(dstIP net.IP, replyPort uint16, res wire.SwarmResult) {
-	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: dstIP, Port: int(replyPort)})
+	payload := res.MarshalSigned(w.k0, w.k1)
+	dst := &net.UDPAddr{IP: dstIP, Port: int(replyPort)}
+	w.resMu.Lock()
+	sock := w.resSock
+	if sock != nil {
+		_ = sock.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+		_, err := sock.WriteToUDP(payload, dst)
+		w.resMu.Unlock()
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "syn4ps3 worker: send SwarmResult to %s: %v\n", dst, err)
+		}
+		return
+	}
+	w.resMu.Unlock()
+	conn, err := net.DialUDP("udp4", nil, dst)
 	if err != nil {
+		fmt.Fprintf(os.Stderr, "syn4ps3 worker: dial SwarmResult %s: %v\n", dst, err)
 		return
 	}
 	defer conn.Close()
-	_, _ = conn.Write(res.MarshalSigned(w.k0, w.k1))
+	_ = conn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+	if _, err := conn.Write(payload); err != nil {
+		fmt.Fprintf(os.Stderr, "syn4ps3 worker: write SwarmResult %s: %v\n", dst, err)
+	}
 }
 
-// Execute runs the binary action class decoded by the XDP neural router.
+// Execute runs the binary action class decoded by the XDP neural router using a background context.
 func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
+	return w.ExecuteContext(context.Background(), ev)
+}
+
+// ExecuteContext runs the binary action class decoded by the XDP neural router honoring ctx cancellation.
+func (w *Worker) ExecuteContext(ctx context.Context, ev synbpf.SwarmEvent) wire.SwarmResult {
 	res := wire.SwarmResult{
 		TaskSeq:    ev.TaskSeq,
 		Action:     ev.PredClass,
@@ -259,21 +400,16 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			res.Status = wire.SwarmStatusInvalid
 			return res
 		}
-		full, err := w.resolveSandboxed(string(rel))
+		cleanRel, err := cleanSandboxRelPath(string(rel), false)
 		if err != nil {
 			res.Status = wire.SwarmStatusSandbox
 			return res
 		}
-		fi, err := os.Stat(full)
+		content, fi, err := w.readFileBounded(cleanRel, w.maxFileBytes)
 		if err != nil {
-			if os.IsNotExist(err) {
-				res.Status = wire.SwarmStatusNotFound
-			} else {
-				res.Status = wire.SwarmStatusIO
-			}
+			res.Status = classifySandboxErr(err)
 			return res
 		}
-		content, _ := os.ReadFile(full)
 		sum := sha256.Sum256(content)
 		var meta [48]byte
 		binary.BigEndian.PutUint64(meta[0:8], uint64(fi.Size()))
@@ -289,23 +425,13 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			res.Status = wire.SwarmStatusInvalid
 			return res
 		}
-		full, err := w.resolveSandboxed(string(rel))
+		cleanRel, err := cleanSandboxRelPath(string(rel), false)
 		if err != nil {
 			res.Status = wire.SwarmStatusSandbox
 			return res
 		}
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			res.Status = wire.SwarmStatusIO
-			return res
-		}
-		tmp := full + ".tmp"
-		if err := os.WriteFile(tmp, data, 0o644); err != nil {
-			res.Status = wire.SwarmStatusIO
-			return res
-		}
-		if err := os.Rename(tmp, full); err != nil {
-			_ = os.Remove(tmp)
-			res.Status = wire.SwarmStatusIO
+		if err := w.writeFileAtomic(cleanRel, data); err != nil {
+			res.Status = classifySandboxErr(err)
 			return res
 		}
 		sum := sha256.Sum256(data)
@@ -321,18 +447,14 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			res.Status = wire.SwarmStatusInvalid
 			return res
 		}
-		full, err := w.resolveSandboxed(string(rel))
+		cleanRel, err := cleanSandboxRelPath(string(rel), false)
 		if err != nil {
 			res.Status = wire.SwarmStatusSandbox
 			return res
 		}
-		data, err := os.ReadFile(full)
+		data, _, err := w.readFileBounded(cleanRel, w.maxFileBytes)
 		if err != nil {
-			if os.IsNotExist(err) {
-				res.Status = wire.SwarmStatusNotFound
-			} else {
-				res.Status = wire.SwarmStatusIO
-			}
+			res.Status = classifySandboxErr(err)
 			return res
 		}
 		copyData(&res, data)
@@ -349,12 +471,18 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 		if len(rel) > 0 {
 			sub = string(rel)
 		}
-		full, err := w.resolveSandboxed(sub)
+		cleanRel, err := cleanSandboxRelPath(sub, true)
 		if err != nil {
 			res.Status = wire.SwarmStatusSandbox
 			return res
 		}
-		entries, err := os.ReadDir(full)
+		f, err := w.root.Open(cleanRel)
+		if err != nil {
+			res.Status = classifySandboxErr(err)
+			return res
+		}
+		entries, err := f.ReadDir(256)
+		_ = f.Close()
 		if err != nil {
 			res.Status = wire.SwarmStatusIO
 			return res
@@ -370,7 +498,7 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 		res.StateVec = bytesToLatent(sum[:], int64(len(names)), 3)
 
 	case nn.SwarmActSysMetrics:
-		vec, summary := collectKernelMetricsVector(w.rootDir)
+		vec, summary := collectKernelMetricsVector(w.root, w.allowHostMetric)
 		res.StateVec = vec
 		copyData(&res, summary)
 
@@ -470,6 +598,9 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 			binary.BigEndian.PutUint32(buf[4:8], st.UpdateSeq)
 			binary.BigEndian.PutUint32(buf[8:12], w.microUpdates.Load())
 			for i, s := range slots {
+				if i >= wire.V2MaxPlugins {
+					break
+				}
 				off := 12 + i*20
 				buf[off+0] = s.Slot
 				if s.Active {
@@ -520,9 +651,13 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 				confStep = val[1]
 				biasDelta = int32(binary.BigEndian.Uint32(val[2:6]))
 			}
-			nextSlot, newConf, token, err := w.applyCoordinatedMicroUpdate(context.Background(), targetClass, biasDelta, confStep)
+			nextSlot, newConf, token, err := w.applyCoordinatedMicroUpdate(ctx, targetClass, biasDelta, confStep)
 			if err != nil {
-				res.Status = wire.SwarmStatusBusy
+				if strings.Contains(err.Error(), "busy") {
+					res.Status = wire.SwarmStatusBusy
+				} else {
+					res.Status = wire.SwarmStatusIO
+				}
 				copyData(&res, []byte(err.Error()))
 				return res
 			}
@@ -562,24 +697,24 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 				}
 			} else if strings.HasPrefix(kStr, "file:") {
 				rel := strings.TrimPrefix(kStr, "file:")
-				full, rerr := w.resolveSandboxed(rel)
+				cleanRel, rerr := cleanSandboxRelPath(rel, false)
 				if rerr != nil {
 					res.Status = wire.SwarmStatusSandbox
 					return res
 				}
-				payload, err = os.ReadFile(full)
+				payload, _, err = w.readFileBounded(cleanRel, w.maxFileBytes)
 				if err != nil {
-					res.Status = wire.SwarmStatusNotFound
+					res.Status = classifySandboxErr(err)
 					return res
 				}
 				blobKind = wire.BlobKindFile
-				blobName = filepath.Base(rel)
+				blobName = filepath.Base(cleanRel)
 			} else {
 				res.Status = wire.SwarmStatusInvalid
 				return res
 			}
 
-			acked, hashHex, chunks, serr := w.mesh.SendBlob(context.Background(), blobName, blobKind, modelID, payload)
+			acked, hashHex, chunks, serr := w.mesh.SendBlob(ctx, blobName, blobKind, modelID, payload)
 			if serr != nil {
 				res.Status = wire.SwarmStatusIO
 				copyData(&res, []byte(serr.Error()))
@@ -615,11 +750,15 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 
 		switch ev.Subop {
 		case wire.SwarmSubopKVPut:
-			if len(key) == 0 {
+			if len(key) == 0 || len(key) > wire.KVSyncMaxKey || len(val) > wire.KVSyncMaxVal {
 				res.Status = wire.SwarmStatusInvalid
 				return res
 			}
 			ts := w.mesh.Put(kStr, val)
+			if ts == 0 {
+				res.Status = wire.SwarmStatusInvalid
+				return res
+			}
 			sum := sha256.Sum256(val)
 			var ack [40]byte
 			binary.BigEndian.PutUint64(ack[0:8], ts)
@@ -649,7 +788,10 @@ func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
 					ttlMS = v
 				}
 			}
-			dec := w.mesh.AcquireLock(context.Background(), kStr, time.Duration(ttlMS)*time.Millisecond)
+			if ttlMS > uint32(maxLockTTL.Milliseconds()) {
+				ttlMS = uint32(maxLockTTL.Milliseconds())
+			}
+			dec := w.mesh.AcquireLock(ctx, kStr, time.Duration(ttlMS)*time.Millisecond)
 			if !dec.Acquired {
 				res.Status = wire.SwarmStatusBusy
 			}
@@ -760,15 +902,125 @@ func decodeLockDecision(lockName string, raw []byte) LockDecision {
 	return d
 }
 
-func (w *Worker) resolveSandboxed(relPath string) (string, error) {
-	if filepath.IsAbs(relPath) {
-		return "", fmt.Errorf("absolute path forbidden in sandbox: %q", relPath)
+var errSandboxEscape = errors.New("path escapes sandbox")
+
+func cleanSandboxRelPath(relPath string, allowDot bool) (string, error) {
+	if relPath == "" || strings.ContainsRune(relPath, '\x00') {
+		return "", fmt.Errorf("%w: empty or NUL path", errSandboxEscape)
 	}
-	joined := filepath.Clean(filepath.Join(w.rootDir, relPath))
-	if joined != w.rootDir && !strings.HasPrefix(joined, w.rootDir+string(os.PathSeparator)) {
-		return "", fmt.Errorf("path escapes sandbox: %q", relPath)
+	if filepath.IsAbs(relPath) || strings.HasPrefix(relPath, "/") || strings.HasPrefix(relPath, "\\") {
+		return "", fmt.Errorf("%w: absolute path %q", errSandboxEscape, relPath)
 	}
-	return joined, nil
+	cleaned := filepath.Clean(relPath)
+	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(os.PathSeparator)) {
+		return "", fmt.Errorf("%w: traversal %q", errSandboxEscape, relPath)
+	}
+	if !allowDot && cleaned == "." {
+		return "", fmt.Errorf("%w: root directory target forbidden", errSandboxEscape)
+	}
+	return cleaned, nil
+}
+
+func classifySandboxErr(err error) uint8 {
+	if errors.Is(err, errSandboxEscape) {
+		return wire.SwarmStatusSandbox
+	}
+	if os.IsNotExist(err) {
+		return wire.SwarmStatusNotFound
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "escapes from parent") || strings.Contains(msg, "path escapes") {
+		return wire.SwarmStatusSandbox
+	}
+	return wire.SwarmStatusIO
+}
+
+func (w *Worker) readFileBounded(cleanRel string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	f, err := w.root.Open(cleanRel)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fi, fmt.Errorf("non-regular file %q rejected in sandbox", cleanRel)
+	}
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxSandboxFileBytes
+	}
+	if fi.Size() > maxBytes {
+		return nil, fi, fmt.Errorf("file %q exceeds sandbox read cap (%d > %d)", cleanRel, fi.Size(), maxBytes)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fi, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fi, fmt.Errorf("file %q exceeded sandbox read cap %d", cleanRel, maxBytes)
+	}
+	return data, fi, nil
+}
+
+func (w *Worker) sandboxDiskUsage() int64 {
+	var total int64
+	_ = filepath.WalkDir(w.rootDir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if fi, serr := d.Info(); serr == nil {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func (w *Worker) writeFileAtomic(cleanRel string, data []byte) error {
+	if int64(len(data)) > w.maxFileBytes {
+		return fmt.Errorf("write exceeds sandbox max file size (%d > %d)", len(data), w.maxFileBytes)
+	}
+	if w.maxDiskBytes > 0 && w.sandboxDiskUsage()+int64(len(data)) > w.maxDiskBytes {
+		return fmt.Errorf("sandbox disk quota exceeded (%d bytes)", w.maxDiskBytes)
+	}
+	dir := filepath.Dir(cleanRel)
+	if dir != "." && dir != "" {
+		if err := w.root.MkdirAll(dir, 0o750); err != nil {
+			return err
+		}
+	}
+	var rnd [8]byte
+	_, _ = rand.Read(rnd[:])
+	tmpName := ".syn4ps3-tmp-" + hex.EncodeToString(rnd[:])
+	tmpRel := tmpName
+	if dir != "." && dir != "" {
+		tmpRel = filepath.Join(dir, tmpName)
+	}
+	f, err := w.root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = w.root.Remove(tmpRel)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = w.root.Remove(tmpRel)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = w.root.Remove(tmpRel)
+		return err
+	}
+	if err := w.root.Rename(tmpRel, cleanRel); err != nil {
+		_ = w.root.Remove(tmpRel)
+		return err
+	}
+	return nil
 }
 
 func copyData(res *wire.SwarmResult, src []byte) {
@@ -812,39 +1064,49 @@ func bytesToLatent(hash []byte, metricA, metricB int64) [wire.V2InDim]int8 {
 	return out
 }
 
-func collectKernelMetricsVector(sandboxDir string) ([wire.V2InDim]int8, []byte) {
+func collectKernelMetricsVector(root *os.Root, allowHostMetrics bool) ([wire.V2InDim]int8, []byte) {
 	var load1, memAvailPct, uptimeSec float64
-	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
-		fields := strings.Fields(string(raw))
-		if len(fields) >= 1 {
-			load1, _ = strconv.ParseFloat(fields[0], 64)
-		}
-	}
-	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
-		var memTotal, memAvail float64
-		for _, line := range strings.Split(string(raw), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) < 2 {
-				continue
-			}
-			switch fields[0] {
-			case "MemTotal:":
-				memTotal, _ = strconv.ParseFloat(fields[1], 64)
-			case "MemAvailable:":
-				memAvail, _ = strconv.ParseFloat(fields[1], 64)
+	if allowHostMetrics {
+		if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
+			fields := strings.Fields(string(raw))
+			if len(fields) >= 1 {
+				load1, _ = strconv.ParseFloat(fields[0], 64)
 			}
 		}
-		if memTotal > 0 {
-			memAvailPct = (memAvail / memTotal) * 100.0
+		if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
+			var memTotal, memAvail float64
+			for _, line := range strings.Split(string(raw), "\n") {
+				fields := strings.Fields(line)
+				if len(fields) < 2 {
+					continue
+				}
+				switch fields[0] {
+				case "MemTotal:":
+					memTotal, _ = strconv.ParseFloat(fields[1], 64)
+				case "MemAvailable:":
+					memAvail, _ = strconv.ParseFloat(fields[1], 64)
+				}
+			}
+			if memTotal > 0 {
+				memAvailPct = (memAvail / memTotal) * 100.0
+			}
+		}
+		if raw, err := os.ReadFile("/proc/uptime"); err == nil {
+			fields := strings.Fields(string(raw))
+			if len(fields) >= 1 {
+				uptimeSec, _ = strconv.ParseFloat(fields[0], 64)
+			}
 		}
 	}
-	if raw, err := os.ReadFile("/proc/uptime"); err == nil {
-		fields := strings.Fields(string(raw))
-		if len(fields) >= 1 {
-			uptimeSec, _ = strconv.ParseFloat(fields[0], 64)
+	var fileCount int
+	if root != nil {
+		if f, err := root.Open("."); err == nil {
+			if entries, rerr := f.ReadDir(256); rerr == nil {
+				fileCount = len(entries)
+			}
+			_ = f.Close()
 		}
 	}
-	entries, _ := os.ReadDir(sandboxDir)
 
 	clamp := func(v float64) int8 {
 		if v < -120 {
@@ -860,7 +1122,7 @@ func collectKernelMetricsVector(sandboxDir string) ([wire.V2InDim]int8, []byte) 
 	loadFeat := clamp(load1*25.0 - 50.0)
 	memFeat := clamp(memAvailPct*2.0 - 100.0)
 	upFeat := clamp(uptimeSec/1000.0 - 60.0)
-	fileFeat := clamp(float64(len(entries))*10.0 - 40.0)
+	fileFeat := clamp(float64(fileCount)*10.0 - 40.0)
 
 	for i := 0; i < wire.V2InDim; i++ {
 		switch i % 4 {
@@ -880,6 +1142,6 @@ func collectKernelMetricsVector(sandboxDir string) ([wire.V2InDim]int8, []byte) 
 	binary.BigEndian.PutUint32(summary[0:4], uint32(load1*1000))
 	binary.BigEndian.PutUint32(summary[4:8], uint32(memAvailPct*100))
 	binary.BigEndian.PutUint64(summary[8:16], uint64(uptimeSec))
-	binary.BigEndian.PutUint32(summary[16:20], uint32(len(entries)))
+	binary.BigEndian.PutUint32(summary[16:20], uint32(fileCount))
 	return vec, summary[:]
 }
