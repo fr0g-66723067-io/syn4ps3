@@ -12,6 +12,27 @@ import (
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
+func allocDistinctUDPAddrs(t *testing.T, n int) []string {
+	t.Helper()
+	conns := make([]*net.UDPConn, 0, n)
+	addrs := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		if err != nil {
+			for _, prev := range conns {
+				_ = prev.Close()
+			}
+			t.Fatal(err)
+		}
+		conns = append(conns, c)
+		addrs = append(addrs, c.LocalAddr().String())
+	}
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return addrs
+}
+
 func TestKVMeshReplicationLockingAndAuthRejection(t *testing.T) {
 	k0, k1, err := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
 	if err != nil {
@@ -19,26 +40,8 @@ func TestKVMeshReplicationLockingAndAuthRejection(t *testing.T) {
 	}
 
 	// Spin up 3 real UDP peers on loopback to prove quorum locking + LWW convergence + forgery drop
-	c1, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a1 := c1.LocalAddr().String()
-	c1.Close()
-
-	c2, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a2 := c2.LocalAddr().String()
-	c2.Close()
-
-	c3, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	a3 := c3.LocalAddr().String()
-	c3.Close()
+	addrs := allocDistinctUDPAddrs(t, 3)
+	a1, a2, a3 := addrs[0], addrs[1], addrs[2]
 
 	allPeers := []PeerSyncEndpoint{
 		{ID: "n1", Addr: a1},
@@ -164,16 +167,8 @@ func TestKVMeshAntiEntropyColdRejoinAndBlobSync(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	allocAddr := func() string {
-		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := c.LocalAddr().String()
-		c.Close()
-		return a
-	}
-	a1, a2 := allocAddr(), allocAddr()
+	addrs := allocDistinctUDPAddrs(t, 2)
+	a1, a2 := addrs[0], addrs[1]
 	peers := []PeerSyncEndpoint{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
 
 	// Start ONLY n1 and write several keys while n2 is completely offline (partition / cold node)
@@ -245,16 +240,8 @@ func TestKVMeshBucketedAntiEntropyAndBoundedGC(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	allocAddr := func() string {
-		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := c.LocalAddr().String()
-		c.Close()
-		return a
-	}
-	a1, a2 := allocAddr(), allocAddr()
+	addrs := allocDistinctUDPAddrs(t, 2)
+	a1, a2 := addrs[0], addrs[1]
 	peers := []PeerSyncEndpoint{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
 
 	m1, err := NewKVMesh("n1", a1, peers, k0, k1)
@@ -340,16 +327,8 @@ func TestKVMeshGCWatermarkPreventsTombstoneResurrection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	allocAddr := func() string {
-		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := c.LocalAddr().String()
-		c.Close()
-		return a
-	}
-	a1, a2 := allocAddr(), allocAddr()
+	addrs := allocDistinctUDPAddrs(t, 2)
+	a1, a2 := addrs[0], addrs[1]
 	peers := []PeerSyncEndpoint{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
 
 	// 1. m1 stays online; both keys originally existed at L=5 and L=10 before partition
@@ -426,16 +405,8 @@ func TestKVMeshSecurityInvariants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	allocAddr := func() string {
-		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
-		if err != nil {
-			t.Fatal(err)
-		}
-		a := c.LocalAddr().String()
-		c.Close()
-		return a
-	}
-	a1, a2 := allocAddr(), allocAddr()
+	addrs := allocDistinctUDPAddrs(t, 2)
+	a1, a2 := addrs[0], addrs[1]
 	peers := []PeerSyncEndpoint{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
 	m1, err := NewKVMesh("n1", a1, peers, k0, k1)
 	if err != nil {
