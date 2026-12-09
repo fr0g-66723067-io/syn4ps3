@@ -24,8 +24,11 @@ func cmdV2Train(args []string) error {
 	epochs := fs.Int("epochs", 200, "training epochs")
 	outWeights := fs.String("out-weights", "testdata/v2_weights_0.json", "output quantized v2 model JSON")
 	outSamples := fs.String("out-samples", "testdata/v2_samples.json", "output 8-class labeled samples JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *epochs < 0 {
+		return errUsage("--epochs must be >= 0")
 	}
 
 	rep, err := nn.TrainV2AndQuantize(*seed, *epochs)
@@ -54,8 +57,11 @@ func cmdV2TrainFlow(args []string) error {
 	seed := fs.Int64("seed", 4242, "deterministic RNG seed")
 	epochs := fs.Int("epochs", 220, "training epochs")
 	outWeights := fs.String("out-weights", "testdata/v2_flow_model.json", "output flow-calibrated v2 model JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *epochs < 0 {
+		return errUsage("--epochs must be >= 0")
 	}
 
 	rep, err := nn.TrainV2FlowCalibrated(*seed, *epochs)
@@ -86,16 +92,25 @@ func cmdV2Serve(args []string) error {
 	evalStride := fs.Uint("eval-stride", 8, "re-classify live flows every N packets when inline-enforce is active")
 	confThreshold := fs.Uint("conf-threshold", 80, "minimum Softmax confidence (0..255) for autonomous inline XDP_DROP")
 	inlineModelID := fs.Uint("inline-model-id", 0, "model_id (0..7) used for autonomous inline flow defense")
-	authKeyHex := fs.String("auth-key", wire.DefaultSipHashKeyHex, "32-hex-char 128-bit SipHash-2-4 secret key for authenticated control opcodes")
+	authFlags := bindAuthKeyFlags(fs)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *iface == "" || *model0 == "" {
-		return fmt.Errorf("v2-serve requires --iface and --model0")
+		return errUsage("v2-serve requires --iface and --model0")
+	}
+	if *evalStride == 0 || *evalStride > 255 {
+		return errUsage("--eval-stride %d out of range [1..255]", *evalStride)
+	}
+	if *confThreshold > 255 {
+		return errUsage("--conf-threshold %d out of range [0..255]", *confThreshold)
+	}
+	if *inlineModelID >= wire.V2MaxModels {
+		return errUsage("--inline-model-id %d out of range [0..%d]", *inlineModelID, wire.V2MaxModels-1)
 	}
 
-	k0, k1, err := wire.ParseHexKey128(*authKeyHex)
+	k0, k1, err := authFlags.resolve()
 	if err != nil {
 		return err
 	}
@@ -144,7 +159,9 @@ func cmdV2Serve(args []string) error {
 			fmt.Printf("final v2 stats: rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d tail_calls=%d weight_upd=%d auth_fail=%d flow_pkts=%d ring_emit=%d err=%d\n",
 				st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.TailCalls, st.WeightUpdate, st.AuthFail, st.FlowPackets, st.RingEmit, st.Err)
 		}
-		_ = runner.Close()
+		if err := runner.Close(); err != nil {
+			fmt.Fprintf(os.Stderr, "cleanup warning: %v\n", err)
+		}
 	}()
 
 	fmt.Printf("syn4ps3 v2 XDP attached iface=%s mode=%s port=%d models=%d policy_mask=0x%x inline=%v stride=%d conf_th=%d pin_dir=%s\n",
@@ -165,7 +182,7 @@ func cmdV2Send(args []string) error {
 	batchLen := fs.Int("batch-len", 4, "batch size (1..4) for --op batch")
 	weightsPath := fs.String("weights", "", "optional v2 model JSON to assert bit-exact parity")
 	targetIP := fs.String("target-ip", "", "target flow IPv4 for --op flow / --op flow-reset (empty = sender IP)")
-	authKeyHex := fs.String("auth-key", wire.DefaultSipHashKeyHex, "32-hex-char 128-bit SipHash-2-4 key")
+	authFlags := bindAuthKeyFlags(fs)
 	updateSeq := fs.Uint("update-seq", 1, "monotonic update sequence for authenticated opcodes")
 	neuron := fs.Uint("neuron", 0, "Layer-3 output neuron (0..7) for --op delta")
 	biasDelta := fs.Int("bias-delta", 0, "signed int32 bias delta for --op delta")
@@ -177,8 +194,17 @@ func cmdV2Send(args []string) error {
 	inlineModelID := fs.Uint("inline-model-id", 0, "inline_model_id (0..7) for --op policy-set")
 	timeout := fs.Duration("timeout", 200*time.Millisecond, "per-attempt receive timeout")
 	retries := fs.Int("retries", 3, "maximum retransmission count")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *modelID >= wire.V2MaxModels {
+		return errUsage("--model-id %d out of range [0..%d]", *modelID, wire.V2MaxModels-1)
+	}
+	if *timeout <= 0 {
+		return errUsage("--timeout must be > 0")
+	}
+	if *retries < 0 {
+		return errUsage("--retries must be >= 0")
 	}
 
 	var refModel *nn.V2Model
@@ -191,6 +217,9 @@ func cmdV2Send(args []string) error {
 		refModel = &m
 	}
 
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+
 	cl, err := client.DialV2(*addr, *timeout, *retries, 1)
 	if err != nil {
 		return err
@@ -201,7 +230,7 @@ func cmdV2Send(args []string) error {
 
 	switch *op {
 	case "ping":
-		rep, err := cl.Exchange(wire.NewV2Ping(cl.NextSeq(), mid))
+		rep, err := cl.ExchangeContext(ctx, wire.NewV2Ping(cl.NextSeq(), mid))
 		if err != nil {
 			return err
 		}
@@ -211,7 +240,7 @@ func cmdV2Send(args []string) error {
 		return nil
 
 	case "stats":
-		rep, err := cl.Exchange(wire.NewV2Stats(cl.NextSeq(), mid))
+		rep, err := cl.ExchangeContext(ctx, wire.NewV2Stats(cl.NextSeq(), mid))
 		if err != nil {
 			return err
 		}
@@ -221,7 +250,16 @@ func cmdV2Send(args []string) error {
 		return nil
 
 	case "delta":
-		k0, k1, err := wire.ParseHexKey128(*authKeyHex)
+		if *neuron >= wire.V2OutDim {
+			return errUsage("--neuron %d out of range [0..%d]", *neuron, wire.V2OutDim-1)
+		}
+		if *weightDelta < -127 || *weightDelta > 127 {
+			return errUsage("--weight-delta %d out of range [-127..127]", *weightDelta)
+		}
+		if *updateSeq == 0 {
+			return errUsage("--update-seq must be > 0")
+		}
+		k0, k1, err := authFlags.resolve()
 		if err != nil {
 			return err
 		}
@@ -229,7 +267,7 @@ func cmdV2Send(args []string) error {
 		for j := range dw3 {
 			dw3[j] = int8(*weightDelta)
 		}
-		rep, err := cl.Exchange(wire.NewV2WeightDelta(
+		rep, err := cl.ExchangeContext(ctx, wire.NewV2WeightDelta(
 			cl.NextSeq(), mid, k0, k1, uint32(*updateSeq), uint8(*neuron), dw3, int32(*biasDelta),
 		))
 		if err != nil {
@@ -240,11 +278,23 @@ func cmdV2Send(args []string) error {
 		return nil
 
 	case "policy-set":
-		k0, k1, err := wire.ParseHexKey128(*authKeyHex)
+		if *updateSeq == 0 {
+			return errUsage("--update-seq must be > 0")
+		}
+		if *evalStride == 0 || *evalStride > 255 {
+			return errUsage("--eval-stride %d out of range [1..255]", *evalStride)
+		}
+		if *confThreshold > 255 {
+			return errUsage("--conf-threshold %d out of range [0..255]", *confThreshold)
+		}
+		if *inlineModelID >= wire.V2MaxModels {
+			return errUsage("--inline-model-id %d out of range [0..%d]", *inlineModelID, wire.V2MaxModels-1)
+		}
+		k0, k1, err := authFlags.resolve()
 		if err != nil {
 			return err
 		}
-		rep, err := cl.Exchange(wire.NewV2PolicySet(
+		rep, err := cl.ExchangeContext(ctx, wire.NewV2PolicySet(
 			cl.NextSeq(), mid, k0, k1, uint32(*updateSeq), uint32(*policyMask),
 			*inlineEnforce, uint8(*evalStride), uint8(*confThreshold), uint8(*inlineModelID),
 		))
@@ -256,15 +306,21 @@ func cmdV2Send(args []string) error {
 		return nil
 
 	case "flow-reset":
-		k0, k1, err := wire.ParseHexKey128(*authKeyHex)
+		if *updateSeq == 0 {
+			return errUsage("--update-seq must be > 0")
+		}
+		k0, k1, err := authFlags.resolve()
 		if err != nil {
 			return err
 		}
 		var ip net.IP
 		if *targetIP != "" {
-			ip = net.ParseIP(*targetIP)
+			ip, err = parseIPv4Flag("--target-ip", *targetIP)
+			if err != nil {
+				return err
+			}
 		}
-		rep, err := cl.Exchange(wire.NewV2FlowReset(cl.NextSeq(), mid, k0, k1, uint32(*updateSeq), ip))
+		rep, err := cl.ExchangeContext(ctx, wire.NewV2FlowReset(cl.NextSeq(), mid, k0, k1, uint32(*updateSeq), ip))
 		if err != nil {
 			return err
 		}
@@ -275,9 +331,12 @@ func cmdV2Send(args []string) error {
 	case "flow":
 		var ip net.IP
 		if *targetIP != "" {
-			ip = net.ParseIP(*targetIP)
+			ip, err = parseIPv4Flag("--target-ip", *targetIP)
+			if err != nil {
+				return err
+			}
 		}
-		rep, err := cl.Exchange(wire.NewV2FlowInfer(cl.NextSeq(), mid, ip))
+		rep, err := cl.ExchangeContext(ctx, wire.NewV2FlowInfer(cl.NextSeq(), mid, ip))
 		if err != nil {
 			return err
 		}
@@ -291,18 +350,21 @@ func cmdV2Send(args []string) error {
 
 	case "infer", "policy":
 		if *samplesPath == "" {
-			return fmt.Errorf("--op %s requires --samples", *op)
+			return errUsage("--op %s requires --samples", *op)
 		}
 		samples, err := nn.LoadV2SamplesJSON(*samplesPath)
 		if err != nil {
 			return err
 		}
+		if len(samples) == 0 {
+			return fmt.Errorf("samples file %q contains 0 samples", *samplesPath)
+		}
 		if *op == "policy" {
 			if *sampleIdx < 0 || *sampleIdx >= len(samples) {
-				return fmt.Errorf("sample-idx %d out of range", *sampleIdx)
+				return errUsage("--sample-idx %d out of range [0..%d]", *sampleIdx, len(samples)-1)
 			}
 			s := samples[*sampleIdx]
-			rep, err := cl.Exchange(wire.NewV2PolicyEnforce(cl.NextSeq(), mid, s.Features))
+			rep, err := cl.ExchangeContext(ctx, wire.NewV2PolicyEnforce(cl.NextSeq(), mid, s.Features))
 			if err != nil {
 				return err
 			}
@@ -314,10 +376,10 @@ func cmdV2Send(args []string) error {
 
 		if flagPassed(fs, "sample-idx") {
 			if *sampleIdx < 0 || *sampleIdx >= len(samples) {
-				return fmt.Errorf("sample-idx %d out of range", *sampleIdx)
+				return errUsage("--sample-idx %d out of range [0..%d]", *sampleIdx, len(samples)-1)
 			}
 			s := samples[*sampleIdx]
-			rep, err := cl.Exchange(wire.NewV2Infer(cl.NextSeq(), mid, s.Features))
+			rep, err := cl.ExchangeContext(ctx, wire.NewV2Infer(cl.NextSeq(), mid, s.Features))
 			if err != nil {
 				return err
 			}
@@ -336,7 +398,7 @@ func cmdV2Send(args []string) error {
 
 		correct := 0
 		for i, s := range samples {
-			rep, err := cl.Exchange(wire.NewV2Infer(cl.NextSeq(), mid, s.Features))
+			rep, err := cl.ExchangeContext(ctx, wire.NewV2Infer(cl.NextSeq(), mid, s.Features))
 			if err != nil {
 				return fmt.Errorf("sample %d: %w", i, err)
 			}
@@ -358,7 +420,7 @@ func cmdV2Send(args []string) error {
 
 	case "batch":
 		if *samplesPath == "" {
-			return fmt.Errorf("--op batch requires --samples")
+			return errUsage("--op batch requires --samples")
 		}
 		samples, err := nn.LoadV2SamplesJSON(*samplesPath)
 		if err != nil {
@@ -366,7 +428,7 @@ func cmdV2Send(args []string) error {
 		}
 		n := *batchLen
 		if n < 1 || n > wire.V2MaxBatch {
-			return fmt.Errorf("batch-len must be 1..%d", wire.V2MaxBatch)
+			return errUsage("--batch-len must be 1..%d", wire.V2MaxBatch)
 		}
 		if len(samples) < n {
 			return fmt.Errorf("not enough samples (%d) for batch-len %d", len(samples), n)
@@ -375,7 +437,7 @@ func cmdV2Send(args []string) error {
 		for i := 0; i < n; i++ {
 			inputs[i] = samples[i].Features
 		}
-		rep, err := cl.Exchange(wire.NewV2BatchInfer(cl.NextSeq(), mid, inputs))
+		rep, err := cl.ExchangeContext(ctx, wire.NewV2BatchInfer(cl.NextSeq(), mid, inputs))
 		if err != nil {
 			return err
 		}
@@ -397,7 +459,7 @@ func cmdV2Send(args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown --op %q", *op)
+		return errUsage("unknown --op %q", *op)
 	}
 }
 
@@ -406,11 +468,14 @@ func cmdV2Swap(args []string) error {
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory")
 	modelID := fs.Uint("model-id", 0, "target model_id (0..7)")
 	weightsPath := fs.String("weights", "", "path to new v2 model JSON (required)")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *weightsPath == "" {
-		return fmt.Errorf("v2-swap requires --weights")
+		return errUsage("v2-swap requires --weights")
+	}
+	if *modelID >= wire.V2MaxModels {
+		return errUsage("--model-id %d out of range [0..%d]", *modelID, wire.V2MaxModels-1)
 	}
 	m, err := nn.LoadV2JSON(*weightsPath)
 	if err != nil {
@@ -427,15 +492,21 @@ func cmdV2Swap(args []string) error {
 func cmdV2Stats(args []string) error {
 	fs := flag.NewFlagSet("v2-stats", flag.ContinueOnError)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory")
-	if err := fs.Parse(args); err != nil {
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	st, err := synbpf.ReadV2StatsPinned(*pinDir)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d tail_calls=%d weight_upd=%d policy_set=%d flow_reset=%d auth_fail=%d flow_pkts=%d ring_emit=%d ring_drop=%d xdp_fwd=%d fib_hit=%d fib_fb=%d err=%d\n",
-		st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.TailCalls, st.WeightUpdate, st.PolicySet, st.FlowReset, st.AuthFail, st.FlowPackets, st.RingEmit, st.RingDrop, st.XDPForward, st.FIBHits, st.FIBFallback, st.Err)
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(st)
+	}
+	fmt.Printf("rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d tail_calls=%d weight_upd=%d policy_set=%d flow_reset=%d auth_fail=%d flow_pkts=%d ring_emit=%d ring_drop=%d ring_drop_swarm=%d ring_drop_fwd=%d flow_err=%d xdp_fwd=%d fib_hit=%d fib_fb=%d err=%d\n",
+		st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.TailCalls, st.WeightUpdate, st.PolicySet, st.FlowReset, st.AuthFail, st.FlowPackets, st.RingEmit, st.RingDrop, st.RingDropSwarm, st.RingDropFwd, st.FlowErr, st.XDPForward, st.FIBHits, st.FIBFallback, st.Err)
 	return nil
 }
 
@@ -443,7 +514,7 @@ func cmdV2Flows(args []string) error {
 	fs := flag.NewFlagSet("v2-flows", flag.ContinueOnError)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory")
 	asJSON := fs.Bool("json", false, "output JSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	flows, err := synbpf.ReadV2FlowsPinned(*pinDir)
@@ -472,8 +543,11 @@ func cmdV2Watch(args []string) error {
 	count := fs.Int("count", 0, "stop after N events")
 	timeout := fs.Duration("timeout", 0, "optional timeout")
 	asJSON := fs.Bool("json", false, "output NDJSON")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *count < 0 {
+		return errUsage("--count must be >= 0")
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -486,10 +560,14 @@ func cmdV2Watch(args []string) error {
 
 	enc := json.NewEncoder(os.Stdout)
 	seen := 0
+	var writeErr error
 	err := synbpf.WatchV2Events(ctx, *pinDir, func(ev synbpf.V2Event) bool {
 		seen++
 		if *asJSON {
-			_ = enc.Encode(ev)
+			if err := enc.Encode(ev); err != nil {
+				writeErr = err
+				return false
+			}
 		} else {
 			fmt.Printf("ts=%d src=%s:%d seq=%d action=%s model=%d slot=%d pred=%d(%s) conf=%d/255\n",
 				ev.TimestampNS, ev.SrcIP, ev.SrcPort, ev.Seq, ev.ActionName, ev.ModelID, ev.ActiveSlot, ev.PredClass, ev.PredName, ev.Confidence)
@@ -498,6 +576,9 @@ func cmdV2Watch(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+	if writeErr != nil {
+		return fmt.Errorf("encode v2-watch event: %w", writeErr)
 	}
 	if *count > 0 && seen < *count {
 		return fmt.Errorf("v2-watch received %d/%d events", seen, *count)
@@ -510,7 +591,7 @@ func cmdV2Adapt(args []string) error {
 	fs := flag.NewFlagSet("v2-adapt", flag.ContinueOnError)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory for v2_events_rb")
 	addr := fs.String("addr", fmt.Sprintf("10.99.4.2:%d", wire.V2DefaultPort), "target v2 XDP UDP address for authenticated control frames")
-	authKeyHex := fs.String("auth-key", wire.DefaultSipHashKeyHex, "32-hex-char 128-bit SipHash-2-4 key")
+	authFlags := bindAuthKeyFlags(fs)
 	modelID := fs.Uint("model-id", 0, "model_id to adapt")
 	triggerAction := fs.String("trigger-action", "inline_drop", "ringbuf action name that triggers adaptation")
 	targetNeuron := fs.Uint("target-neuron", 0, "Layer-3 neuron to reinforce when triggered")
@@ -518,11 +599,20 @@ func cmdV2Adapt(args []string) error {
 	startUpdateSeq := fs.Uint("start-update-seq", 100, "starting monotonic update_seq")
 	maxUpdates := fs.Int("max-updates", 1, "exit cleanly after pushing N adaptations (0 = run until signal)")
 	timeout := fs.Duration("timeout", 10*time.Second, "max wait duration")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	if *modelID >= wire.V2MaxModels {
+		return errUsage("--model-id %d out of range [0..%d]", *modelID, wire.V2MaxModels-1)
+	}
+	if *targetNeuron >= wire.V2OutDim {
+		return errUsage("--target-neuron %d out of range [0..%d]", *targetNeuron, wire.V2OutDim-1)
+	}
+	if *startUpdateSeq == 0 {
+		return errUsage("--start-update-seq must be > 0")
+	}
 
-	k0, k1, err := wire.ParseHexKey128(*authKeyHex)
+	k0, k1, err := authFlags.resolve()
 	if err != nil {
 		return err
 	}
@@ -550,7 +640,7 @@ func cmdV2Adapt(args []string) error {
 			return true
 		}
 		frame := wire.NewV2WeightDelta(cl.NextSeq(), uint8(*modelID), k0, k1, updSeq, uint8(*targetNeuron), dw3, int32(*biasDelta))
-		rep, exErr := cl.Exchange(frame)
+		rep, exErr := cl.ExchangeContext(ctx, frame)
 		if exErr != nil {
 			adaptErr = fmt.Errorf("closed-loop OP_WEIGHT_DELTA failed: %w", exErr)
 			return false
@@ -581,21 +671,33 @@ func cmdV2Bench(args []string) error {
 	batchLen := fs.Int("batch-len", 1, "inferences per UDP packet (1..4)")
 	samplesPath := fs.String("samples", "testdata/v2_samples.json", "v2 samples JSON")
 	label := fs.String("label", "v2-bench", "display label")
-	if err := fs.Parse(args); err != nil {
+	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *count <= 0 {
+		return errUsage("--count must be > 0")
+	}
+	if *warmup < 0 {
+		return errUsage("--warmup must be >= 0")
 	}
 	samples, err := nn.LoadV2SamplesJSON(*samplesPath)
 	if err != nil {
 		return err
 	}
+	if len(samples) == 0 {
+		return fmt.Errorf("samples file %q contains 0 samples", *samplesPath)
+	}
 	n := *batchLen
 	if n < 1 || n > wire.V2MaxBatch {
-		return fmt.Errorf("batch-len must be 1..%d", wire.V2MaxBatch)
+		return errUsage("--batch-len must be 1..%d", wire.V2MaxBatch)
 	}
 	inputs := make([][wire.V2InDim]int8, n)
 	for i := 0; i < n; i++ {
 		inputs[i] = samples[i%len(samples)].Features
 	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
 
 	cl, err := client.DialV2(*addr, 200*time.Millisecond, 3, 1)
 	if err != nil {
@@ -611,7 +713,7 @@ func cmdV2Bench(args []string) error {
 	}
 
 	for i := 0; i < *warmup; i++ {
-		if _, err := cl.Exchange(makeReq(cl.NextSeq())); err != nil {
+		if _, err := cl.ExchangeContext(ctx, makeReq(cl.NextSeq())); err != nil {
 			return fmt.Errorf("warmup: %w", err)
 		}
 	}
@@ -619,13 +721,16 @@ func cmdV2Bench(args []string) error {
 	rtts := make([]time.Duration, 0, *count)
 	start := time.Now()
 	for i := 0; i < *count; i++ {
-		rep, err := cl.Exchange(makeReq(cl.NextSeq()))
+		rep, err := cl.ExchangeContext(ctx, makeReq(cl.NextSeq()))
 		if err != nil {
 			return fmt.Errorf("req %d: %w", i, err)
 		}
 		rtts = append(rtts, rep.RTT)
 	}
 	elapsed := time.Since(start)
+	if elapsed <= 0 {
+		elapsed = time.Nanosecond
+	}
 	slices.Sort(rtts)
 	pct := func(p float64) time.Duration {
 		return rtts[int(float64(len(rtts)-1)*p)]

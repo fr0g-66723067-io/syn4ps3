@@ -1,3 +1,5 @@
+//go:build linux
+
 package bpf
 
 import (
@@ -57,29 +59,6 @@ func DiagnoseBPFError(action string, err error) error {
 		return fmt.Errorf("%s: %w (hint: v1 requires Linux >= 5.8, v2/plugins require Linux >= 5.17 with CONFIG_DEBUG_INFO_BTF=y)", action, err)
 	}
 	return fmt.Errorf("%s: %w", action, err)
-}
-
-// ProgVerifyReport holds static ELF + kernel eBPF verifier proof metrics for one program.
-type ProgVerifyReport struct {
-	Name              string `json:"name"`
-	BytecodeInsns     int    `json:"bytecode_insns"`
-	FloatOps          int    `json:"float_ops"`
-	VerifiedInKernel  bool   `json:"verified_in_kernel"`
-	ProcessedInsns    int    `json:"processed_insns"`
-	StackDepthBytes   int    `json:"stack_depth_bytes"`
-	MaxStatesPerInsn  int    `json:"max_states_per_insn"`
-	TotalStates       int    `json:"total_states"`
-	PeakStates        int    `json:"peak_states"`
-	VerifierStatsLine string `json:"verifier_stats_line,omitempty"`
-}
-
-// VerifyReport aggregates CO-RE BTF metadata checks and per-program proof reports.
-type VerifyReport struct {
-	HasBTF      bool               `json:"has_btf"`
-	HasBTFExt   bool               `json:"has_btf_ext"`
-	BTFBytes    uint64             `json:"btf_bytes"`
-	BTFExtBytes uint64             `json:"btf_ext_bytes"`
-	Programs    []ProgVerifyReport `json:"programs"`
 }
 
 var (

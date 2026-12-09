@@ -1,3 +1,5 @@
+//go:build linux
+
 package bpf
 
 import (
@@ -26,38 +28,6 @@ const (
 	statRingEmit  uint32 = 7
 	statRingDrop  uint32 = 8
 )
-
-// Stats holds aggregated per-CPU counters from stats_map plus active slot and telemetry flag.
-type Stats struct {
-	RxValid          uint64 `json:"rx_valid"`
-	TxOK             uint64 `json:"tx_ok"`
-	DropDup          uint64 `json:"drop_dup"`
-	ReplayDup        uint64 `json:"replay_dup"`
-	PassOther        uint64 `json:"pass_other"`
-	ErrMap           uint64 `json:"err_map"`
-	ChainFwd         uint64 `json:"chain_fwd"`
-	RingEmit         uint64 `json:"ring_emit"`
-	RingDrop         uint64 `json:"ring_drop"`
-	ActiveSlot       uint32 `json:"active_slot"`
-	TelemetryEnabled bool   `json:"telemetry_enabled"`
-}
-
-// PeerState mirrors struct peer_state in dedup_map.
-type PeerState struct {
-	LastSeq uint32  `json:"last_seq"`
-	LastOut [4]int8 `json:"last_out"`
-}
-
-// ChainConfig holds L2/L3 routing parameters for Node A in chained two-node inference.
-type ChainConfig struct {
-	InIface    string
-	OutIface   string
-	LocalInIP  net.IP
-	LocalOutIP net.IP
-	NextIP     net.IP
-	NextMAC    net.HardwareAddr
-	ClientMAC  net.HardwareAddr
-}
 
 // Runner manages loaded XDP program(s), BPF maps, and interface attachment(s).
 type Runner struct {

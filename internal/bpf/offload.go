@@ -1,3 +1,5 @@
+//go:build linux
+
 package bpf
 
 import (
@@ -24,19 +26,6 @@ type OffloadRunner struct {
 	pinDir    string
 	closeOnce sync.Once
 	closeErr  error
-}
-
-// NICProbe summarizes a network interface's driver and XDP hardware-offload capability.
-type NICProbe struct {
-	Name              string `json:"name"`
-	Index             int    `json:"index"`
-	Driver            string `json:"driver"`
-	Flags             string `json:"flags"`
-	MAC               string `json:"mac"`
-	OffloadLoadOK     bool   `json:"offload_load_ok"`
-	OffloadDetail     string `json:"offload_detail"`
-	HostProgOffloadOK bool   `json:"host_prog_offload_ok"`
-	HostProgDetail    string `json:"host_prog_detail"`
 }
 
 // bpfMapCreateOffloadAttr matches struct bpf_attr's map-create fields up to map_ifindex.

@@ -1,3 +1,5 @@
+//go:build linux
+
 package bpf
 
 import (
@@ -51,102 +53,7 @@ const (
 	v2StatRingDropSwarm uint32 = 21
 	v2StatRingDropFwd   uint32 = 22
 	v2StatFlowErr       uint32 = 23
-
-	v2EventSize       = 32
-	v2SwarmEventSize  = 216
-	v2FwdFallbackSize = 280
 )
-
-// V2ModelCtrl configures per-model policy enforcement, autonomous inline defense,
-// and the 128-bit SipHash-2-4 secret key.
-type V2ModelCtrl struct {
-	PolicyMask    uint32
-	InlineEnforce bool
-	EvalStride    uint8
-	ConfThreshold uint8
-	InlineModelID uint8
-	AuthK0        uint64
-	AuthK1        uint64
-}
-
-// V2FlowEntry summarizes one live tracked flow and its autonomous ML verdict.
-type V2FlowEntry struct {
-	SrcIP       string `json:"src_ip"`
-	Packets     uint64 `json:"packets"`
-	Bytes       uint64 `json:"bytes"`
-	EwmaIATUs   uint32 `json:"ewma_iat_us"`
-	EwmaLen     uint32 `json:"ewma_len"`
-	PortChanges uint16 `json:"port_changes"`
-	Verdict     string `json:"verdict"`
-	LastPred    uint8  `json:"last_pred"`
-	PredName    string `json:"pred_name"`
-	LastConf    uint8  `json:"last_conf"`
-}
-
-// V2Stats holds aggregated per-CPU counters for the v2 tail-call MLP engine.
-type V2Stats struct {
-	RxValid       uint64 `json:"rx_valid"`
-	TxOK          uint64 `json:"tx_ok"`
-	PolicyDrop    uint64 `json:"policy_drop"`
-	TailCalls     uint64 `json:"tail_calls"`
-	WeightUpdate  uint64 `json:"weight_update"`
-	AuthFail      uint64 `json:"auth_fail"`
-	FlowPackets   uint64 `json:"flow_packets"`
-	RingEmit      uint64 `json:"ring_emit"`
-	RingDrop      uint64 `json:"ring_drop"`
-	Err           uint64 `json:"err"`
-	InlineAllow   uint64 `json:"inline_allow"`
-	InlineDrop    uint64 `json:"inline_drop"`
-	PolicySet     uint64 `json:"policy_set"`
-	FlowReset     uint64 `json:"flow_reset"`
-	SwarmDispatch uint64 `json:"swarm_dispatch"`
-	SwarmReject   uint64 `json:"swarm_reject"`
-	PluginCalls   uint64 `json:"plugin_calls"`
-	PluginMisses  uint64 `json:"plugin_misses"`
-	XDPForward    uint64 `json:"xdp_forward"`
-	FIBHits       uint64 `json:"fib_hits"`
-	FIBFallback   uint64 `json:"fib_fallback"`
-	RingDropSwarm uint64 `json:"ring_drop_swarm"`
-	RingDropFwd   uint64 `json:"ring_drop_fwd"`
-	FlowErr       uint64 `json:"flow_err"`
-}
-
-// SwarmEvent is a decoded 216-byte binary dispatch record streamed from XDP v2_swarm_rb
-// directly to the local sandboxed node actuator.
-type SwarmEvent struct {
-	TimestampNS uint64
-	SrcIP       net.IP
-	Seq         uint32
-	TaskSeq     uint32
-	SrcPort     uint16
-	ReplyPort   uint16
-	ModelID     uint8
-	ActiveSlot  uint8
-	PredClass   uint8
-	Confidence  uint8
-	OperandLen  uint16
-	Subop       uint8
-	Flags       uint8
-	Logits      [8]int8
-	Operand     []byte
-}
-
-// V2Event is a decoded 32-byte ringbuf telemetry record emitted by bpf/xdp_v2.c.
-type V2Event struct {
-	TimestampNS uint64  `json:"ts_ns"`
-	SrcIP       string  `json:"src_ip"`
-	SrcPort     uint16  `json:"src_port"`
-	Seq         uint32  `json:"seq"`
-	Action      uint8   `json:"action"`
-	ActionName  string  `json:"action_name"`
-	Opcode      uint8   `json:"opcode"`
-	ModelID     uint8   `json:"model_id"`
-	ActiveSlot  uint8   `json:"active_slot"`
-	PredClass   uint8   `json:"pred_class"`
-	PredName    string  `json:"pred_name"`
-	Confidence  uint8   `json:"confidence"`
-	Logits      [8]int8 `json:"logits"`
-}
 
 // V2Runner manages the 4-stage tail-called v2 XDP ML engine and hot-plugged kernel modules.
 type V2Runner struct {
@@ -521,67 +428,6 @@ func ReadV2FlowsPinned(pinDir string) ([]V2FlowEntry, error) {
 	return out, nil
 }
 
-func v2ActionName(a uint8) string {
-	switch a {
-	case 1:
-		return "infer"
-	case 2:
-		return "policy_drop"
-	case 3:
-		return "weight_update"
-	case 4:
-		return "auth_fail"
-	case 5:
-		return "flow_infer"
-	case 6:
-		return "inline_allow"
-	case 7:
-		return "inline_drop"
-	case 8:
-		return "policy_set"
-	case 9:
-		return "flow_reset"
-	case 10:
-		return "swarm_dispatch"
-	case 11:
-		return "swarm_reject"
-	case 12:
-		return "xdp_forward"
-	default:
-		return fmt.Sprintf("unknown(%d)", a)
-	}
-}
-
-func DecodeV2Event(raw []byte) (V2Event, error) {
-	if len(raw) < v2EventSize {
-		return V2Event{}, fmt.Errorf("v2 ringbuf event too short: %d", len(raw))
-	}
-	var logits [8]int8
-	for o := 0; o < 8; o++ {
-		logits[o] = int8(raw[24+o])
-	}
-	pred := raw[22]
-	predName := "unknown"
-	if int(pred) < len(nn.V2ClassNames) {
-		predName = nn.V2ClassNames[pred]
-	}
-	return V2Event{
-		TimestampNS: binary.NativeEndian.Uint64(raw[0:8]),
-		SrcIP:       net.IPv4(raw[8], raw[9], raw[10], raw[11]).String(),
-		Seq:         binary.NativeEndian.Uint32(raw[12:16]),
-		SrcPort:     binary.BigEndian.Uint16(raw[16:18]),
-		Action:      raw[18],
-		ActionName:  v2ActionName(raw[18]),
-		Opcode:      raw[19],
-		ModelID:     raw[20],
-		ActiveSlot:  raw[21],
-		PredClass:   pred,
-		PredName:    predName,
-		Confidence:  raw[23],
-		Logits:      logits,
-	}, nil
-}
-
 func WatchV2Events(ctx context.Context, pinDir string, handler func(V2Event) bool) error {
 	rbMap, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2EventsRb), nil)
 	if err != nil {
@@ -623,62 +469,9 @@ func WatchV2Events(ctx context.Context, pinDir string, handler func(V2Event) boo
 	}
 }
 
-func DecodeSwarmEvent(raw []byte) (SwarmEvent, error) {
-	if len(raw) < v2SwarmEventSize {
-		return SwarmEvent{}, fmt.Errorf("v2 swarm event too short: %d < %d", len(raw), v2SwarmEventSize)
-	}
-	opLen := binary.NativeEndian.Uint16(raw[28:30])
-	if int(opLen) > wire.SwarmOperandMax {
-		opLen = wire.SwarmOperandMax
-	}
-	var logits [8]int8
-	for o := 0; o < 8; o++ {
-		logits[o] = int8(raw[32+o])
-	}
-	return SwarmEvent{
-		TimestampNS: binary.NativeEndian.Uint64(raw[0:8]),
-		SrcIP:       net.IPv4(raw[8], raw[9], raw[10], raw[11]),
-		Seq:         binary.NativeEndian.Uint32(raw[12:16]),
-		TaskSeq:     binary.NativeEndian.Uint32(raw[16:20]),
-		SrcPort:     binary.BigEndian.Uint16(raw[20:22]),
-		ReplyPort:   binary.NativeEndian.Uint16(raw[22:24]),
-		ModelID:     raw[24],
-		ActiveSlot:  raw[25],
-		PredClass:   raw[26],
-		Confidence:  raw[27],
-		OperandLen:  opLen,
-		Subop:       raw[30],
-		Flags:       raw[31],
-		Logits:      logits,
-		Operand:     append([]byte(nil), raw[40:40+opLen]...),
-	}, nil
-}
-
 // WatchSwarmEvents consumes binary swarm dispatch records from the live v2_swarm_rb ring buffer.
 func (r *V2Runner) WatchSwarmEvents(ctx context.Context, handler func(SwarmEvent) bool) error {
 	return watchSwarmMap(ctx, r.objs.V2SwarmRb, handler)
-}
-
-// FwdFallbackEvent carries a complete 272-byte v2_msg handed off by XDP on cold-ARP NO_NEIGH.
-type FwdFallbackEvent struct {
-	DstIP   net.IP
-	DstPort uint16
-	Hop     uint8
-	FibRC   uint8
-	Frame   []byte
-}
-
-func DecodeFwdFallback(raw []byte) (FwdFallbackEvent, error) {
-	if len(raw) < v2FwdFallbackSize {
-		return FwdFallbackEvent{}, fmt.Errorf("v2 fwd fallback too short: %d < %d", len(raw), v2FwdFallbackSize)
-	}
-	return FwdFallbackEvent{
-		DstIP:   net.IPv4(raw[0], raw[1], raw[2], raw[3]),
-		DstPort: binary.BigEndian.Uint16(raw[4:6]),
-		Hop:     raw[6],
-		FibRC:   raw[7],
-		Frame:   append([]byte(nil), raw[8:8+wire.V2FrameSize]...),
-	}, nil
 }
 
 // WatchFwdFallbacks consumes cold-neighbor fallback packets from v2_fwd_rb so swarm-node

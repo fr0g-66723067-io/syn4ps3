@@ -1,3 +1,5 @@
+//go:build linux
+
 package bpf
 
 import (
@@ -15,40 +17,6 @@ import (
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
-
-// AvailablePlugins lists the dynamically loadable eBPF XDP kernel modules embedded in xdpplug_bpfel.o.
-var AvailablePlugins = []string{
-	xdpplugProgModEntropyProbe,
-	xdpplugProgModXorCipher,
-	xdpplugProgModPatternGuard,
-	xdpplugProgModLatencyBeacon,
-}
-
-// PluginSlotTelemetry captures live in-kernel execution & adaptation counters for one plugin slot.
-type PluginSlotTelemetry struct {
-	Slot        uint8  `json:"slot"`
-	Active      bool   `json:"active"`
-	Param0      uint32 `json:"param0"`
-	Param1      uint32 `json:"param1"`
-	Param2      uint32 `json:"param2,omitempty"`
-	Hits        uint32 `json:"hits"`
-	AnomalyHits uint32 `json:"anomaly_hits"`
-	EWMAScore   uint32 `json:"ewma_score"`
-	LastScore   uint32 `json:"last_score"`
-	AdaptThresh uint32 `json:"adapt_thresh"`
-	AdaptStep   uint32 `json:"adapt_step"`
-	AdaptEvents uint32 `json:"adapt_events"`
-}
-
-// ModelRuntimeState captures the live kernel control state for model_id=0.
-type ModelRuntimeState struct {
-	ModelID       uint8  `json:"model_id"`
-	ActiveSlot    uint32 `json:"active_slot"`
-	ConfThreshold uint8  `json:"conf_threshold"`
-	UpdateSeq     uint32 `json:"update_seq"`
-	InlineEnforce bool   `json:"inline_enforce"`
-	PolicyMask    uint32 `json:"policy_mask"`
-}
 
 // LoadPlugin dynamically verifies and hot-plugs a named eBPF XDP kernel module into
 // v2_plugins[slot] (0..7) on a live running V2Runner — sharing v2_plugin_cfg_map and
@@ -268,9 +236,6 @@ func (r *V2Runner) ApplyMicroUpdate(modelID, neuron uint8, w3Delta [nn.V2H2Dim]i
 	}
 	return nextSlot, ctrl.ConfThreshold, nil
 }
-
-// V2ModelRawSize is the exact binary size of struct v2_model (2,928 bytes).
-const V2ModelRawSize = 2928
 
 // SetForwardPeer installs an L2/L3 peer forwarding entry in v2_peer_map[slot] for zero-copy
 // XDP-to-XDP neural forwarding (OP_SWARM_FORWARD). When useFIB is true, XDP calls Linux 7.0
