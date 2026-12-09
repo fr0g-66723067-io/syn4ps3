@@ -17,14 +17,14 @@ const (
 	KVSyncMaxKey    = 64
 	KVSyncMaxVal    = 176
 
-	KVSyncOpPut         uint8 = 1 // Replicated LWW KV set
-	KVSyncOpDel         uint8 = 2 // Replicated LWW KV tombstone delete
-	KVSyncOpLockReq     uint8 = 3 // Quorum distributed lock proposal
-	KVSyncOpLockGrant   uint8 = 4 // Peer vote: GRANT lock
-	KVSyncOpLockDeny    uint8 = 5  // Peer vote: DENY lock (carries current holder + fencing token)
-	KVSyncOpLockRelease uint8 = 6  // Replicated lock release
-	KVSyncOpDigest      uint8 = 7  // 64-bit state digest gossip
-	KVSyncOpSyncReq     uint8 = 8  // Anti-entropy snapshot pull on digest mismatch
+	KVSyncOpPut          uint8 = 1  // Replicated LWW KV set
+	KVSyncOpDel          uint8 = 2  // Replicated LWW KV tombstone delete
+	KVSyncOpLockReq      uint8 = 3  // Quorum distributed lock proposal
+	KVSyncOpLockGrant    uint8 = 4  // Peer vote: GRANT lock
+	KVSyncOpLockDeny     uint8 = 5  // Peer vote: DENY lock (carries current holder + fencing token)
+	KVSyncOpLockRelease  uint8 = 6  // Replicated lock release
+	KVSyncOpDigest       uint8 = 7  // 64-bit state digest gossip
+	KVSyncOpSyncReq      uint8 = 8  // Anti-entropy snapshot pull on digest mismatch
 	KVSyncOpBlobChunk    uint8 = 9  // Chunked multi-KB binary blob / live model transfer
 	KVSyncOpBlobAck      uint8 = 10 // Verified blob completion ACK
 	KVSyncOpFullSnapshot uint8 = 11 // Live entry sent during GC-watermark snapshot replacement
@@ -51,18 +51,19 @@ var (
 // wire frame exchanged directly between swarm nodes over UDP (zero JSON / zero human language).
 //
 // Layout:
-//   [0..3]   Magic ("SYNK")
-//   [4]      Version (1)
-//   [5]      Op (1..11)
-//   [6]      KeyLen (<=64)
-//   [7]      ValLen (<=176)
-//   [8..11]  MsgID (u32 BE)
-//   [12..15] TTLMS (u32 BE)
-//   [16..23] LamportTS (u64 BE)
-//   [24..31] Token (u64 BE: monotonic fencing token or state digest)
-//   [32..47] OriginID (16B NUL-padded ASCII node identifier)
-//   [48..]   Key (KeyLen bytes) + Val (ValLen bytes)
-//   [end-8:] SipHash-2-4 MAC (8B BE) over all preceding bytes
+//
+//	[0..3]   Magic ("SYNK")
+//	[4]      Version (1)
+//	[5]      Op (1..11)
+//	[6]      KeyLen (<=64)
+//	[7]      ValLen (<=176)
+//	[8..11]  MsgID (u32 BE)
+//	[12..15] TTLMS (u32 BE)
+//	[16..23] LamportTS (u64 BE)
+//	[24..31] Token (u64 BE: monotonic fencing token or state digest)
+//	[32..47] OriginID (16B NUL-padded ASCII node identifier)
+//	[48..]   Key (KeyLen bytes) + Val (ValLen bytes)
+//	[end-8:] SipHash-2-4 MAC (8B BE) over all preceding bytes
 type KVSyncMsg struct {
 	Op        uint8
 	MsgID     uint32
