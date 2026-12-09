@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: (Dual BSD-2-Clause OR GPL-2.0) */
 /*
  * Host-compiled static/formal & sanitizer verification harness for bpf/nn_core.h.
  *
@@ -70,13 +71,13 @@ static void verify_mlp_bounds_and_invariants(void) {
         m.shift1 = s;
         m.shift2 = s;
         for (int h = 0; h < SYN_HID_DIM; h++) {
-            m.b1[h] = (h % 2 == 0) ? 1000000 : -1000000;
+            m.b1[h] = (h % 2 == 0) ? INT32_MAX : INT32_MIN;
             for (int i = 0; i < SYN_IN_DIM; i++) {
                 m.w1[h][i] = (i % 2 == 0) ? -128 : 127;
             }
         }
         for (int o = 0; o < SYN_OUT_DIM; o++) {
-            m.b2[o] = (o % 2 == 0) ? 1000000 : -1000000;
+            m.b2[o] = (o % 2 == 0) ? INT32_MAX : INT32_MIN;
             for (int h = 0; h < SYN_HID_DIM; h++) {
                 m.w2[o][h] = (h % 2 == 0) ? -128 : 127;
             }

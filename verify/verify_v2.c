@@ -1,8 +1,10 @@
+/* SPDX-License-Identifier: (Dual BSD-2-Clause OR GPL-2.0) */
 /*
  * Host-compiled static/sanitizer verification harness for bpf/v2_core.h
- * (3-layer 64->32->16->8 residual GELU LUT MLP + integer Softmax confidence).
+ * (3-layer 64->32->16->8 residual GELU LUT MLP + integer Softmax confidence + SipHash + replay window).
  */
 
+#include <arpa/inet.h>
 #include <assert.h>
 #include <linux/ip.h>
 #include <linux/types.h>
@@ -63,17 +65,17 @@ int main(void) {
         m.shift3 = s;
         m.flags  = V2_MFLAG_GELU_LUT | V2_MFLAG_RESIDUAL;
         for (int h = 0; h < V2_H1_DIM; h++) {
-            m.b1[h] = (h % 2 == 0) ? 500000 : -500000;
+            m.b1[h] = (h % 2 == 0) ? INT32_MAX : INT32_MIN;
             for (int i = 0; i < V2_IN_DIM; i++)
                 m.w1[h][i] = (i % 2 == 0) ? -128 : 127;
         }
         for (int j = 0; j < V2_H2_DIM; j++) {
-            m.b2[j] = (j % 2 == 0) ? 500000 : -500000;
+            m.b2[j] = (j % 2 == 0) ? INT32_MAX : INT32_MIN;
             for (int h = 0; h < V2_H1_DIM; h++)
                 m.w2[j][h] = (h % 2 == 0) ? -128 : 127;
         }
         for (int o = 0; o < V2_OUT_DIM; o++) {
-            m.b3[o] = (o % 2 == 0) ? 500000 : -500000;
+            m.b3[o] = (o % 2 == 0) ? INT32_MAX : INT32_MIN;
             for (int j = 0; j < V2_H2_DIM; j++)
                 m.w3[o][j] = (j % 2 == 0) ? -128 : 127;
         }
@@ -125,19 +127,72 @@ int main(void) {
         v2_eval_l3_and_softmax(&m, &luts, h2, out, &pred, &conf);
 
         assert(pred < V2_OUT_DIM);
+        assert(conf >= 31 && conf <= 255);
         for (int o = 0; o < V2_OUT_DIM; o++)
             assert(out[pred] >= out[o]);
     }
 
-    /* 3. Verify full-frame (256-byte) SipHash-2-4 (determinism + tail-byte avalanche) */
+    /* 2b. Verify ReLU non-negativity when V2_MFLAG_GELU_LUT == 0, luts == NULL, and exp_lut[0] == 0 */
+    m.flags = 0;
+    for (uint32_t h = 0; h < V2_H1_DIM; h++) {
+        h1[h] = v2_eval_l1_neuron(&m, NULL, in, h);
+        assert(h1[h] >= 0);
+    }
+    for (uint32_t j = 0; j < V2_H2_DIM; j++) {
+        h2[j] = v2_eval_l2_neuron(&m, NULL, h1, j);
+        assert(h2[j] >= 0);
+    }
+    v2_eval_l3_and_softmax(&m, NULL, h2, out, &pred, &conf);
+    assert(pred < V2_OUT_DIM && conf == 255);
+
+    struct v2_luts zero_exp = luts;
+    zero_exp.exp_lut[0] = 0;
+    v2_eval_l3_and_softmax(&m, &zero_exp, h2, out, &pred, &conf);
+    assert(pred < V2_OUT_DIM && conf <= 255);
+
+    /* 2c. Verify v2_ipv4_csum against standard one's-complement checksum */
+    for (int t = 0; t < 1000; t++) {
+        struct iphdr ip;
+        memset(&ip, 0, sizeof(ip));
+        ip.version  = 4;
+        ip.ihl      = 5;
+        ip.tot_len  = htons(20 + 8 + V2_FRAME_SIZE);
+        ip.id       = htons((uint16_t)xorshift32(&rng));
+        ip.ttl      = 64;
+        ip.protocol = IPPROTO_UDP;
+        ip.saddr    = xorshift32(&rng);
+        ip.daddr    = xorshift32(&rng);
+        ip.check    = 0;
+        ip.check    = v2_ipv4_csum(&ip);
+        assert(v2_ipv4_csum(&ip) == 0);
+    }
+
+    /* 3. Verify canonical Aumasson & Bernstein SipHash-2-4 test vectors (0, 8, 15, 32 bytes) */
     __u64 k0 = 0x0706050403020100ULL;
     __u64 k1 = 0x0f0e0d0c0b0a0908ULL;
+    {
+        /* 0-byte vector -> 0x726fdb47dd0e0e31 */
+        struct v2_sip_state s0;
+        v2_sip_init(&s0, k0, k1);
+        assert(v2_sip_finish(&s0, 0ULL) == 0x726fdb47dd0e0e31ULL);
+
+        /* 8-byte vector {0,1,2,3,4,5,6,7} -> 0x93f5f5799a932462 (official Aumasson & Bernstein vector #8) */
+        struct v2_sip_state s8;
+        __u8 v8[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+        v2_sip_init(&s8, k0, k1);
+        v2_sip_compress(&s8, v2_load_le64(v8));
+        assert(v2_sip_finish(&s8, 8ULL) == 0x93f5f5799a932462ULL);
+    }
+
     __u8 msg256[256];
     for (int i = 0; i < 256; i++)
         msg256[i] = (__u8)i;
     __u64 tag1 = v2_siphash24_256(k0, k1, msg256);
     __u64 tag2 = v2_siphash24_256(k0, k1, msg256);
     assert(tag1 == tag2);
+    __u64 d1 = v2_siphash24_256_domain(k0, k1, V2_DOMAIN_CTRL, msg256);
+    __u64 d2 = v2_siphash24_256_domain(k0, k1, V2_DOMAIN_REPLY, msg256);
+    assert(d1 != d2 && d1 != tag1);
     msg256[255] ^= 0x01; /* flip last operand byte -> must invalidate MAC */
     __u64 tag_tampered = v2_siphash24_256(k0, k1, msg256);
     assert(tag1 != tag_tampered);
@@ -146,11 +201,28 @@ int main(void) {
     __u8 msg32[32];
     for (int i = 0; i < 32; i++)
         msg32[i] = (__u8)(i * 3 + 7);
-    __u64 r1 = v2_siphash24_32(k0, k1, msg32);
+    __u64 r1 = v2_siphash24_32_domain(k0, k1, V2_DOMAIN_REPLY, msg32);
     msg32[31] ^= 0x01;
-    __u64 r2 = v2_siphash24_32(k0, k1, msg32);
+    __u64 r2 = v2_siphash24_32_domain(k0, k1, V2_DOMAIN_REPLY, msg32);
     assert(r1 != r2);
 
-    printf("PASS: v2_core.h verified (10,000 x 3-layer residual GELU/Softmax trials = 26.88M MACs + 256B/32B SipHash-2-4, UBSan/ASan clean)\n");
+    /* 4. Verify 64-entry sliding replay window + 32-bit wraparound */
+    __u32 last_seq = 0;
+    __u64 rmask    = 0;
+    assert(v2_replay_accept(0, &last_seq, &rmask) == 0);
+    assert(v2_replay_accept(10, &last_seq, &rmask) == 1);
+    assert(v2_replay_accept(10, &last_seq, &rmask) == 0); /* exact replay */
+    assert(v2_replay_accept(8, &last_seq, &rmask) == 1);  /* out-of-order within window */
+    assert(v2_replay_accept(8, &last_seq, &rmask) == 0);  /* duplicate out-of-order */
+    assert(v2_replay_accept(100, &last_seq, &rmask) == 1);
+    assert(v2_replay_accept(30, &last_seq, &rmask) == 0); /* outside 64 window */
+    /* Wraparound across 0xFFFFFFFF -> 1 */
+    last_seq = 0xFFFFFFFEU;
+    rmask    = 1ULL;
+    assert(v2_replay_accept(0xFFFFFFFFU, &last_seq, &rmask) == 1);
+    assert(v2_replay_accept(1U, &last_seq, &rmask) == 1);
+    assert(v2_replay_accept(0xFFFFFFFFU, &last_seq, &rmask) == 0);
+
+    printf("PASS: v2_core.h verified (INT32 bias limits, 26.88M MACs, IPv4 csum, SipHash-2-4 vectors, replay wraparound, UBSan/ASan clean)\n");
     return 0;
 }

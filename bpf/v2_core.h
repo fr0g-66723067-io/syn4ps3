@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: (Dual BSD-2-Clause OR GPL-2.0) */
 #ifndef SYN4PS3_V2_CORE_H
 #define SYN4PS3_V2_CORE_H
 
@@ -50,6 +51,15 @@
 #define V2_FWD_MAC_MARKER    0xAA
 #define V2_FWD_COORD_MARKER  0x55
 #define V2_FWD_FALLBACK_SIZE 280
+#define V2_FWD_AUTH_OFF      84 /* 8-byte Hop-1 SipHash-2-4 MAC in body[84..91] */
+
+/* Domain separation tags for SipHash-2-4 (prepended as an 8-byte domain block). */
+#define V2_DOMAIN_CTRL  0x01ULL
+#define V2_DOMAIN_REPLY 0x02ULL
+#define V2_DOMAIN_FWD   0x03ULL
+#define V2_DOMAIN_SWR1  0x04ULL
+#define V2_DOMAIN_SYNK  0x05ULL
+#define V2_DOMAIN_MAGIC 0x53594E3500000000ULL
 
 /* Model behavior flags */
 #define V2_MFLAG_GELU_LUT    0x01
@@ -119,6 +129,18 @@ struct v2_model_ctrl {
     __u64 auth_k1;
 };
 
+#ifdef SYN4PS3_BPF_COMPAT_H
+/* Kernel-owned per-model runtime state (serialized via bpf_spin_lock; never clobbered by userspace). */
+struct v2_runtime_state {
+    struct bpf_spin_lock lock;
+    __u32 last_seq;
+    __u64 replay_mask;
+    __u64 last_auth_fail_ns;
+    __u8  dyn_conf_thresh;
+    __u8  pad[7];
+};
+#endif
+
 /* Per-slot dynamic plugin config + live kernel telemetry & autonomous adaptation triggers (shared map). */
 struct v2_plugin_cfg {
     __u32 active;
@@ -145,10 +167,26 @@ struct v2_peer_route {
     __u8  pad;
 };
 
+static __always_inline __s32 v2_clamp_s32(__s64 v) {
+    if (v < -2147483648LL)
+        return (-2147483647 - 1);
+    if (v > 2147483647LL)
+        return 2147483647;
+    return (__s32)v;
+}
+
 static __always_inline __s8 v2_clamp_s8(__s32 v) {
     if (v < -128)
         return -128;
     if (v > 127)
+        return 127;
+    return (__s8)v;
+}
+
+static __always_inline __s8 v2_clamp_s8_s64(__s64 v) {
+    if (v < -128LL)
+        return -128;
+    if (v > 127LL)
         return 127;
     return (__s8)v;
 }
@@ -174,11 +212,11 @@ static __always_inline __s8 v2_eval_l1_neuron(const struct v2_model *m,
     if (sh > V2_MAX_SHIFT)
         sh = V2_MAX_SHIFT;
 
-    __s32 acc = m->b1[h];
+    __s64 acc64 = (__s64)m->b1[h];
     for (int i = 0; i < V2_IN_DIM; i++) {
-        acc += (__s32)input[i] * (__s32)m->w1[h][i];
+        acc64 += (__s64)input[i] * (__s64)m->w1[h][i];
     }
-    acc >>= sh;
+    __s32 acc = v2_clamp_s32(acc64) >> sh;
     return v2_activate(acc, m->flags, luts);
 }
 
@@ -190,11 +228,11 @@ static __always_inline __s8 v2_eval_l2_neuron(const struct v2_model *m,
     if (sh > V2_MAX_SHIFT)
         sh = V2_MAX_SHIFT;
 
-    __s32 acc = m->b2[j];
+    __s64 acc64 = (__s64)m->b2[j];
     for (int i = 0; i < V2_H1_DIM; i++) {
-        acc += (__s32)h1[i] * (__s32)m->w2[j][i];
+        acc64 += (__s64)h1[i] * (__s64)m->w2[j][i];
     }
-    acc >>= sh;
+    __s32 acc = v2_clamp_s32(acc64) >> sh;
     __s32 act = (__s32)v2_activate(acc, m->flags, luts);
 
     /* Pooled residual skip connection: h2[j] += (h1[2*j] + h1[2*j+1]) >> 1 */
@@ -221,11 +259,11 @@ static __always_inline void v2_eval_l3_and_softmax(const struct v2_model *m,
     __s8 best_val = -128;
 
     for (int o = 0; o < V2_OUT_DIM; o++) {
-        __s32 acc = m->b3[o];
+        __s64 acc64 = (__s64)m->b3[o];
         for (int j = 0; j < V2_H2_DIM; j++) {
-            acc += (__s32)h2[j] * (__s32)m->w3[o][j];
+            acc64 += (__s64)h2[j] * (__s64)m->w3[o][j];
         }
-        acc >>= sh;
+        __s32 acc = v2_clamp_s32(acc64) >> sh;
         __s8 v = v2_clamp_s8(acc);
         out[o] = v;
         if (o == 0 || v > best_val) {
@@ -331,14 +369,21 @@ static __always_inline void v2_sip_init(struct v2_sip_state *s, __u64 k0, __u64 
     s->v3 = 0x7465646279746573ULL ^ k1;
 }
 
-static __always_inline void v2_sip_compress(struct v2_sip_state *s, __u64 m) {
+/* Make SipHash round compression a static subprogram when compiling BPF to keep compile time & bytecode tiny. */
+#ifdef SYN4PS3_BPF_COMPAT_H
+#define V2_SIP_FN static __attribute__((noinline))
+#else
+#define V2_SIP_FN static __always_inline
+#endif
+
+V2_SIP_FN void v2_sip_compress(struct v2_sip_state *s, __u64 m) {
     s->v3 ^= m;
     V2_SIPROUND(s->v0, s->v1, s->v2, s->v3);
     V2_SIPROUND(s->v0, s->v1, s->v2, s->v3);
     s->v0 ^= m;
 }
 
-static __always_inline __u64 v2_sip_finish(struct v2_sip_state *s, __u64 total_len) {
+V2_SIP_FN __u64 v2_sip_finish(struct v2_sip_state *s, __u64 total_len) {
     __u64 b = (total_len & 0xFFULL) << 56;
     v2_sip_compress(s, b);
     s->v2 ^= 0xffULL;
@@ -349,7 +394,22 @@ static __always_inline __u64 v2_sip_finish(struct v2_sip_state *s, __u64 total_l
     return s->v0 ^ s->v1 ^ s->v2 ^ s->v3;
 }
 
-/* SipHash-2-4 over a 256-byte (32 x 8-byte) full control frame (host/verifier reference). */
+static __always_inline void v2_sip_init_domain(struct v2_sip_state *s, __u64 k0, __u64 k1, __u64 domain) {
+    v2_sip_init(s, k0, k1);
+    v2_sip_compress(s, V2_DOMAIN_MAGIC | (domain & 0xFFULL));
+}
+
+/* SipHash-2-4 over a 256-byte (32 x 8-byte) full control frame with domain separation. */
+static __always_inline __u64 v2_siphash24_256_domain(__u64 k0, __u64 k1, __u64 domain, const __u8 msg[256]) {
+    struct v2_sip_state s;
+    v2_sip_init_domain(&s, k0, k1, domain);
+    for (int blk = 0; blk < 32; blk++) {
+        v2_sip_compress(&s, v2_load_le64(&msg[blk * 8]));
+    }
+    return v2_sip_finish(&s, 264ULL);
+}
+
+/* SipHash-2-4 over a 256-byte (32 x 8-byte) full control frame (unprefixed reference). */
 static __always_inline __u64 v2_siphash24_256(__u64 k0, __u64 k1, const __u8 msg[256]) {
     struct v2_sip_state s;
     v2_sip_init(&s, k0, k1);
@@ -359,7 +419,18 @@ static __always_inline __u64 v2_siphash24_256(__u64 k0, __u64 k1, const __u8 msg
     return v2_sip_finish(&s, 256ULL);
 }
 
-/* SipHash-2-4 over a 32-byte (4 x 8-byte) XDP_TX reply header+summary for return-path auth. */
+/* SipHash-2-4 over a 32-byte (4 x 8-byte) message with domain separation. */
+static __always_inline __u64 v2_siphash24_32_domain(__u64 k0, __u64 k1, __u64 domain, const __u8 msg[32]) {
+    struct v2_sip_state s;
+    v2_sip_init_domain(&s, k0, k1, domain);
+    v2_sip_compress(&s, v2_load_le64(&msg[0]));
+    v2_sip_compress(&s, v2_load_le64(&msg[8]));
+    v2_sip_compress(&s, v2_load_le64(&msg[16]));
+    v2_sip_compress(&s, v2_load_le64(&msg[24]));
+    return v2_sip_finish(&s, 40ULL);
+}
+
+/* SipHash-2-4 over a 32-byte (4 x 8-byte) message (unprefixed reference). */
 static __always_inline __u64 v2_siphash24_32(__u64 k0, __u64 k1, const __u8 msg[32]) {
     struct v2_sip_state s;
     v2_sip_init(&s, k0, k1);
@@ -368,6 +439,39 @@ static __always_inline __u64 v2_siphash24_32(__u64 k0, __u64 k1, const __u8 msg[
     v2_sip_compress(&s, v2_load_le64(&msg[16]));
     v2_sip_compress(&s, v2_load_le64(&msg[24]));
     return v2_sip_finish(&s, 32ULL);
+}
+
+/*
+ * Check and advance a 64-entry RFC-1982-style sliding replay window.
+ * Caller must hold the protecting lock (e.g. bpf_spin_lock).
+ * Returns 1 if seq is fresh and accepted, 0 if replay/too old/zero.
+ */
+static __always_inline int v2_replay_accept(__u32 seq, __u32 *last_seq, __u64 *mask) {
+    if (seq == 0)
+        return 0;
+    if (*last_seq == 0 && *mask == 0) {
+        *last_seq = seq;
+        *mask = 1ULL;
+        return 1;
+    }
+    __s32 diff = (__s32)(seq - *last_seq);
+    if (diff > 0) {
+        __u32 shift = (__u32)diff;
+        if (shift >= 64U)
+            *mask = 1ULL;
+        else
+            *mask = (*mask << shift) | 1ULL;
+        *last_seq = seq;
+        return 1;
+    }
+    __u32 behind = (__u32)(-diff);
+    if (behind >= 64U)
+        return 0;
+    __u64 bit = 1ULL << behind;
+    if (*mask & bit)
+        return 0;
+    *mask |= bit;
+    return 1;
 }
 
 #endif /* SYN4PS3_V2_CORE_H */

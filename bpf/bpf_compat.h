@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: (Dual BSD-2-Clause OR GPL-2.0) */
 #ifndef SYN4PS3_BPF_COMPAT_H
 #define SYN4PS3_BPF_COMPAT_H
 
@@ -17,6 +18,14 @@
 
 #ifndef ETH_P_IP
 #define ETH_P_IP 0x0800
+#endif
+
+#ifndef ETH_P_8021Q
+#define ETH_P_8021Q 0x8100
+#endif
+
+#ifndef ETH_P_8021AD
+#define ETH_P_8021AD 0x88A8
 #endif
 
 #ifndef ETH_ALEN
@@ -84,5 +93,51 @@ static __u32 (*bpf_get_smp_processor_id)(void) =
 static long (*bpf_fib_lookup)(void *ctx, struct bpf_fib_lookup *params,
                               int plen, __u32 flags) =
     (void *)BPF_FUNC_fib_lookup;
+
+static long (*bpf_spin_lock)(struct bpf_spin_lock *lock) =
+    (void *)BPF_FUNC_spin_lock;
+
+static long (*bpf_spin_unlock)(struct bpf_spin_lock *lock) =
+    (void *)BPF_FUNC_spin_unlock;
+
+struct syn_vlan_hdr {
+    __be16 h_vlan_TCI;
+    __be16 h_vlan_encapsulated_proto;
+};
+
+static __always_inline int syn_is_invalid_unicast_ipv4(__be32 addr) {
+    __u32 h = bpf_ntohl(addr);
+    if (h == 0U || h == 0xFFFFFFFFU)
+        return 1;
+    if ((h & 0xF0000000U) == 0xE0000000U) /* 224.0.0.0/4 multicast */
+        return 1;
+    return 0;
+}
+
+/* Parse Ethernet + up to 2 optional 802.1Q/802.1ad VLAN tags, returning L3 pointer and proto. */
+static __always_inline int syn_parse_eth_l3(void *data, void *data_end,
+                                            struct ethhdr **eth_out,
+                                            void **l3_out,
+                                            __be16 *proto_out) {
+    struct ethhdr *eth = data;
+    if ((void *)(eth + 1) > data_end)
+        return -1;
+    __be16 proto = eth->h_proto;
+    void *pos = (void *)(eth + 1);
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        if (proto == bpf_htons(ETH_P_8021Q) || proto == bpf_htons(ETH_P_8021AD)) {
+            struct syn_vlan_hdr *vh = pos;
+            if ((void *)(vh + 1) > data_end)
+                return -1;
+            proto = vh->h_vlan_encapsulated_proto;
+            pos = (void *)(vh + 1);
+        }
+    }
+    *eth_out = eth;
+    *l3_out = pos;
+    *proto_out = proto;
+    return 0;
+}
 
 #endif /* SYN4PS3_BPF_COMPAT_H */

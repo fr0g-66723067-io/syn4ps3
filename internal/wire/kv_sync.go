@@ -34,6 +34,10 @@ const (
 
 	BlobChunkHeaderLen = 14
 	BlobChunkMaxData   = KVSyncMaxVal - BlobChunkHeaderLen // 162 bytes/chunk
+	// MaxBlobChunks bounds chunked transfers to 64 KiB (ceil(65536/162) = 405).
+	MaxBlobChunks = 405
+	// KVSyncMaxOriginLen is the fixed 16-byte OriginID wire field width.
+	KVSyncMaxOriginLen = 16
 )
 
 var (
@@ -49,7 +53,7 @@ var (
 // Layout:
 //   [0..3]   Magic ("SYNK")
 //   [4]      Version (1)
-//   [5]      Op (1..7)
+//   [5]      Op (1..11)
 //   [6]      KeyLen (<=64)
 //   [7]      ValLen (<=176)
 //   [8..11]  MsgID (u32 BE)
@@ -71,8 +75,17 @@ type KVSyncMsg struct {
 	MAC       uint64
 }
 
-// MarshalSigned serializes the binary SYNK frame and appends its 64-bit SipHash-2-4 MAC.
+// MarshalSigned serializes the binary SYNK frame and appends its domain-separated SipHash-2-4 MAC.
 func (m KVSyncMsg) MarshalSigned(k0, k1 uint64) ([]byte, error) {
+	if k0 == 0 && k1 == 0 {
+		return nil, ErrZeroAuthKey
+	}
+	if m.Op == 0 || m.Op > KVSyncOpFullSnapshot {
+		return nil, fmt.Errorf("wire: invalid SYNK op %d", m.Op)
+	}
+	if len(m.OriginID) > KVSyncMaxOriginLen {
+		return nil, fmt.Errorf("wire: SYNK origin_id len %d > %d", len(m.OriginID), KVSyncMaxOriginLen)
+	}
 	if len(m.Key) > KVSyncMaxKey {
 		return nil, fmt.Errorf("wire: SYNK key len %d > %d", len(m.Key), KVSyncMaxKey)
 	}
@@ -95,13 +108,16 @@ func (m KVSyncMsg) MarshalSigned(k0, k1 uint64) ([]byte, error) {
 	copy(buf[KVSyncHeaderLen:KVSyncHeaderLen+len(m.Key)], m.Key)
 	copy(buf[KVSyncHeaderLen+len(m.Key):bodyEnd], m.Val)
 
-	mac := SipHash24(k0, k1, buf[:bodyEnd])
+	mac := SipHash24Domain(k0, k1, DomainSYNK, buf[:bodyEnd])
 	binary.BigEndian.PutUint64(buf[bodyEnd:bodyEnd+KVSyncMACLen], mac)
 	return buf, nil
 }
 
 // UnmarshalKVSyncVerified decodes and cryptographically verifies a signed binary SYNK frame.
 func UnmarshalKVSyncVerified(buf []byte, k0, k1 uint64) (KVSyncMsg, error) {
+	if k0 == 0 && k1 == 0 {
+		return KVSyncMsg{}, ErrZeroAuthKey
+	}
 	if len(buf) < KVSyncHeaderLen+KVSyncMACLen {
 		return KVSyncMsg{}, fmt.Errorf("%w: got %d bytes", ErrKVSyncShort, len(buf))
 	}
@@ -121,13 +137,16 @@ func UnmarshalKVSyncVerified(buf []byte, k0, k1 uint64) (KVSyncMsg, error) {
 
 	bodyEnd := KVSyncHeaderLen + kLen + vLen
 	provided := binary.BigEndian.Uint64(buf[bodyEnd : bodyEnd+KVSyncMACLen])
-	expected := SipHash24(k0, k1, buf[:bodyEnd])
-	if (provided ^ expected) != 0 {
+	expected := SipHash24Domain(k0, k1, DomainSYNK, buf[:bodyEnd])
+	if !EqualMAC64(provided, expected) {
 		return KVSyncMsg{}, ErrKVSyncMAC
 	}
 
 	var m KVSyncMsg
 	m.Op = buf[5]
+	if m.Op == 0 || m.Op > KVSyncOpFullSnapshot {
+		return KVSyncMsg{}, fmt.Errorf("wire: invalid SYNK op %d", m.Op)
+	}
 	m.MsgID = binary.BigEndian.Uint32(buf[8:12])
 	m.TTLMS = binary.BigEndian.Uint32(buf[12:16])
 	m.LamportTS = binary.BigEndian.Uint64(buf[16:24])
@@ -153,7 +172,17 @@ type BlobChunkPayload struct {
 	Data        []byte
 }
 
+// EncodeBlobChunk validates and encodes a BlobChunkPayload into KVSyncMsg.Val bytes.
 func EncodeBlobChunk(c BlobChunkPayload) ([]byte, error) {
+	if c.Kind > BlobKindModel {
+		return nil, fmt.Errorf("wire: unknown blob kind %d", c.Kind)
+	}
+	if c.TotalChunks == 0 || int(c.TotalChunks) > MaxBlobChunks {
+		return nil, fmt.Errorf("wire: invalid total_chunks %d (must be 1..%d)", c.TotalChunks, MaxBlobChunks)
+	}
+	if c.ChunkIdx >= c.TotalChunks {
+		return nil, fmt.Errorf("wire: chunk_idx %d >= total_chunks %d", c.ChunkIdx, c.TotalChunks)
+	}
 	if len(c.Data) > BlobChunkMaxData {
 		return nil, fmt.Errorf("wire: blob chunk data %d > %d", len(c.Data), BlobChunkMaxData)
 	}
@@ -167,15 +196,32 @@ func EncodeBlobChunk(c BlobChunkPayload) ([]byte, error) {
 	return out, nil
 }
 
+// DecodeBlobChunk decodes and validates a BlobChunkPayload from KVSyncMsg.Val bytes.
 func DecodeBlobChunk(raw []byte) (BlobChunkPayload, error) {
 	if len(raw) < BlobChunkHeaderLen {
 		return BlobChunkPayload{}, fmt.Errorf("wire: truncated blob chunk (%d bytes)", len(raw))
 	}
+	dataLen := len(raw) - BlobChunkHeaderLen
+	if dataLen > BlobChunkMaxData {
+		return BlobChunkPayload{}, fmt.Errorf("wire: blob chunk data %d > %d", dataLen, BlobChunkMaxData)
+	}
+	kind := raw[0]
+	if kind > BlobKindModel {
+		return BlobChunkPayload{}, fmt.Errorf("wire: unknown blob kind %d", kind)
+	}
+	chunkIdx := binary.BigEndian.Uint16(raw[2:4])
+	totalChunks := binary.BigEndian.Uint16(raw[4:6])
+	if totalChunks == 0 || int(totalChunks) > MaxBlobChunks {
+		return BlobChunkPayload{}, fmt.Errorf("wire: invalid total_chunks %d (must be 1..%d)", totalChunks, MaxBlobChunks)
+	}
+	if chunkIdx >= totalChunks {
+		return BlobChunkPayload{}, fmt.Errorf("wire: chunk_idx %d >= total_chunks %d", chunkIdx, totalChunks)
+	}
 	return BlobChunkPayload{
-		Kind:        raw[0],
+		Kind:        kind,
 		ModelID:     raw[1],
-		ChunkIdx:    binary.BigEndian.Uint16(raw[2:4]),
-		TotalChunks: binary.BigEndian.Uint16(raw[4:6]),
+		ChunkIdx:    chunkIdx,
+		TotalChunks: totalChunks,
 		HashPrefix:  binary.BigEndian.Uint64(raw[6:14]),
 		Data:        append([]byte(nil), raw[14:]...),
 	}, nil

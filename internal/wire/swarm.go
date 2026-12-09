@@ -46,9 +46,10 @@ const (
 )
 
 var (
-	ErrSwarmResultLen   = errors.New("wire: swarm result must be 264 bytes")
-	ErrSwarmResultMagic = errors.New("wire: invalid swarm result magic")
-	ErrSwarmResultMAC   = errors.New("wire: invalid swarm result SipHash-2-4 MAC")
+	ErrSwarmResultLen     = errors.New("wire: swarm result must be 264 bytes")
+	ErrSwarmResultMagic   = errors.New("wire: invalid swarm result magic")
+	ErrSwarmResultMAC     = errors.New("wire: invalid swarm result SipHash-2-4 MAC")
+	ErrSwarmResultDataLen = errors.New("wire: swarm result data_len exceeds 176 bytes")
 )
 
 // SwarmResult is the SipHash-2-4 authenticated 264-byte binary result frame returned
@@ -156,7 +157,7 @@ func EncodeBinaryOperand(key, val []byte) ([]byte, error) {
 	return out, nil
 }
 
-// DecodeBinaryOperand unpacks [keyLen(1B), key..., valLen(1B), val...].
+// DecodeBinaryOperand unpacks [keyLen(1B), key..., valLen(1B), val...] and rejects trailing bytes.
 func DecodeBinaryOperand(buf []byte) (key, val []byte, err error) {
 	if len(buf) == 0 {
 		return nil, nil, nil
@@ -170,8 +171,8 @@ func DecodeBinaryOperand(buf []byte) (key, val []byte, err error) {
 	}
 	key = append([]byte(nil), buf[1:1+kLen]...)
 	vLen := int(buf[1+kLen])
-	if 2+kLen+vLen > len(buf) {
-		return nil, nil, fmt.Errorf("invalid operand val length %d in %d bytes", vLen, len(buf))
+	if 2+kLen+vLen != len(buf) {
+		return nil, nil, fmt.Errorf("invalid operand val length %d in %d bytes (expected %d)", vLen, len(buf), 2+kLen+vLen)
 	}
 	val = append([]byte(nil), buf[2+kLen:2+kLen+vLen]...)
 	return key, val, nil
@@ -184,7 +185,11 @@ func (r SwarmResult) marshalUnsigned() []byte {
 	buf[8] = r.Action
 	buf[9] = r.Status
 	buf[10] = r.Confidence
-	buf[11] = r.DataLen
+	dLen := r.DataLen
+	if int(dLen) > SwarmOperandMax {
+		dLen = SwarmOperandMax
+	}
+	buf[11] = dLen
 	binary.BigEndian.PutUint32(buf[12:16], r.ExecUS)
 	for i := 0; i < V2InDim; i++ {
 		buf[16+i] = byte(r.StateVec[i])
@@ -193,16 +198,19 @@ func (r SwarmResult) marshalUnsigned() []byte {
 	return buf
 }
 
-// MarshalSigned encodes the 264-byte SwarmResult with a 64-bit SipHash-2-4 MAC in [256..263].
+// MarshalSigned encodes the 264-byte SwarmResult with a domain-separated 64-bit SipHash-2-4 MAC in [256..263].
 func (r SwarmResult) MarshalSigned(k0, k1 uint64) []byte {
 	buf := r.marshalUnsigned()
-	mac := SipHash24(k0, k1, buf[:256])
+	mac := SipHash24Domain(k0, k1, DomainSWR1, buf[:256])
 	binary.BigEndian.PutUint64(buf[256:264], mac)
 	return buf
 }
 
 // UnmarshalSwarmResultVerified decodes and cryptographically verifies a 264-byte SwarmResult.
 func UnmarshalSwarmResultVerified(buf []byte, k0, k1 uint64) (SwarmResult, error) {
+	if k0 == 0 && k1 == 0 {
+		return SwarmResult{}, ErrZeroAuthKey
+	}
 	if len(buf) != SwarmResultSize {
 		return SwarmResult{}, fmt.Errorf("%w: got %d", ErrSwarmResultLen, len(buf))
 	}
@@ -211,9 +219,12 @@ func UnmarshalSwarmResultVerified(buf []byte, k0, k1 uint64) (SwarmResult, error
 		return SwarmResult{}, fmt.Errorf("%w: 0x%08x", ErrSwarmResultMagic, magic)
 	}
 	provided := binary.BigEndian.Uint64(buf[256:264])
-	expected := SipHash24(k0, k1, buf[:256])
-	if (provided ^ expected) != 0 {
+	expected := SipHash24Domain(k0, k1, DomainSWR1, buf[:256])
+	if !EqualMAC64(provided, expected) {
 		return SwarmResult{}, ErrSwarmResultMAC
+	}
+	if int(buf[11]) > SwarmOperandMax {
+		return SwarmResult{}, fmt.Errorf("%w: got %d", ErrSwarmResultDataLen, buf[11])
 	}
 	var r SwarmResult
 	r.TaskSeq = binary.BigEndian.Uint32(buf[4:8])

@@ -80,6 +80,7 @@ func (r *V2Runner) LoadPluginWithAdapt(slot uint32, moduleName string, param0, p
 		Maps: map[string]*ebpf.MapSpec{
 			xdpplugMapV2PluginCfgMap: spec.Maps[xdpplugMapV2PluginCfgMap].Copy(),
 			xdpplugMapV2CtrlMap:      spec.Maps[xdpplugMapV2CtrlMap].Copy(),
+			xdpplugMapV2RuntimeMap:   spec.Maps[xdpplugMapV2RuntimeMap].Copy(),
 		},
 		Programs: map[string]*ebpf.ProgramSpec{
 			moduleName: progSpec.Copy(),
@@ -91,6 +92,7 @@ func (r *V2Runner) LoadPluginWithAdapt(slot uint32, moduleName string, param0, p
 		MapReplacements: map[string]*ebpf.Map{
 			xdpplugMapV2PluginCfgMap: r.objs.V2PluginCfgMap,
 			xdpplugMapV2CtrlMap:      r.objs.V2CtrlMap,
+			xdpplugMapV2RuntimeMap:   r.objs.V2RuntimeMap,
 		},
 	})
 	if err != nil {

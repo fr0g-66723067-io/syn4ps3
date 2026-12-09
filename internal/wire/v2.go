@@ -126,19 +126,23 @@ func NewV2Infer(seq uint32, modelID uint8, input [V2InDim]int8) V2Frame {
 	return f
 }
 
+// NewV2BatchInfer constructs an OP_BATCH_INFER frame for up to V2MaxBatch (4) inputs.
+// If inputs is empty, a single zero-filled input vector is encoded without panicking.
 func NewV2BatchInfer(seq uint32, modelID uint8, inputs [][V2InDim]int8) V2Frame {
 	n := len(inputs)
-	if n < 1 {
-		n = 1
-	} else if n > V2MaxBatch {
+	if n > V2MaxBatch {
 		n = V2MaxBatch
+	}
+	batchLen := n
+	if batchLen < 1 {
+		batchLen = 1
 	}
 	f := V2Frame{
 		Magic:    V2Magic,
 		Version:  V2Version,
 		Opcode:   V2OpBatchInfer,
 		ModelID:  modelID & (V2MaxModels - 1),
-		BatchLen: uint8(n),
+		BatchLen: uint8(batchLen),
 		Seq:      seq,
 	}
 	for b := 0; b < n; b++ {
@@ -249,6 +253,8 @@ func NewV2FlowReset(seq uint32, modelID uint8, k0, k1 uint64, updateSeq uint32, 
 	return f
 }
 
+// DecodeInferResults decodes up to V2MaxBatch 16-byte inference result slots from f.Body.
+// PredClass and ModelID are clamped to valid bounds so callers cannot panic indexing class/model tables.
 func (f V2Frame) DecodeInferResults() []V2InferItem {
 	n := int(f.BatchLen)
 	if n < 1 {
@@ -263,10 +269,14 @@ func (f V2Frame) DecodeInferResults() []V2InferItem {
 		for o := 0; o < V2OutDim; o++ {
 			item.Logits[o] = int8(f.Body[off+o])
 		}
-		item.PredClass = f.Body[off+8]
+		pred := f.Body[off+8]
+		if pred >= V2OutDim {
+			pred = pred & (V2OutDim - 1)
+		}
+		item.PredClass = pred
 		item.Confidence = f.Body[off+9]
-		item.ActiveSlot = f.Body[off+10]
-		item.ModelID = f.Body[off+11]
+		item.ActiveSlot = f.Body[off+10] & 1
+		item.ModelID = f.Body[off+11] & (V2MaxModels - 1)
 		items[i] = item
 	}
 	return items

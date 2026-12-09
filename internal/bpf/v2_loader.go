@@ -46,8 +46,11 @@ const (
 	v2StatPluginCall   uint32 = 16
 	v2StatPluginMiss   uint32 = 17
 	v2StatXDPFwd       uint32 = 18
-	v2StatFIBHit       uint32 = 19
-	v2StatFIBFallback  uint32 = 20
+	v2StatFIBHit        uint32 = 19
+	v2StatFIBFallback   uint32 = 20
+	v2StatRingDropSwarm uint32 = 21
+	v2StatRingDropFwd   uint32 = 22
+	v2StatFlowErr       uint32 = 23
 
 	v2EventSize       = 32
 	v2SwarmEventSize  = 216
@@ -103,6 +106,9 @@ type V2Stats struct {
 	XDPForward    uint64 `json:"xdp_forward"`
 	FIBHits       uint64 `json:"fib_hits"`
 	FIBFallback   uint64 `json:"fib_fallback"`
+	RingDropSwarm uint64 `json:"ring_drop_swarm"`
+	RingDropFwd   uint64 `json:"ring_drop_fwd"`
+	FlowErr       uint64 `json:"flow_err"`
 }
 
 // SwarmEvent is a decoded 216-byte binary dispatch record streamed from XDP v2_swarm_rb
@@ -440,6 +446,15 @@ func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
 	if s.FIBFallback, err = sum(v2StatFIBFallback); err != nil {
 		return s, err
 	}
+	if s.RingDropSwarm, err = sum(v2StatRingDropSwarm); err != nil {
+		return s, err
+	}
+	if s.RingDropFwd, err = sum(v2StatRingDropFwd); err != nil {
+		return s, err
+	}
+	if s.FlowErr, err = sum(v2StatFlowErr); err != nil {
+		return s, err
+	}
 	return s, nil
 }
 
@@ -705,9 +720,10 @@ func pinV2Maps(m xdpv2Maps, pinDir string) error {
 		return err
 	}
 	entries := map[string]*ebpf.Map{
-		xdpv2MapV2ModelMap: m.V2ModelMap,
-		xdpv2MapV2CtrlMap:  m.V2CtrlMap,
-		xdpv2MapV2LutMap:   m.V2LutMap,
+		xdpv2MapV2ModelMap:     m.V2ModelMap,
+		xdpv2MapV2CtrlMap:      m.V2CtrlMap,
+		xdpv2MapV2RuntimeMap:   m.V2RuntimeMap,
+		xdpv2MapV2LutMap:       m.V2LutMap,
 		xdpv2MapV2FlowMap:  m.V2FlowMap,
 		xdpv2MapV2StatsMap:     m.V2StatsMap,
 		xdpv2MapV2EventsRb:     m.V2EventsRb,
@@ -732,6 +748,7 @@ func unpinV2Maps(pinDir string) {
 	for _, name := range []string{
 		xdpv2MapV2ModelMap,
 		xdpv2MapV2CtrlMap,
+		xdpv2MapV2RuntimeMap,
 		xdpv2MapV2LutMap,
 		xdpv2MapV2FlowMap,
 		xdpv2MapV2StatsMap,

@@ -41,12 +41,26 @@ type xdpplugV2PluginCfg struct {
 	AdaptEvents uint32
 }
 
+type xdpplugV2RuntimeState struct {
+	_    structs.HostLayout
+	Lock struct {
+		_   structs.HostLayout
+		Val uint32
+	}
+	LastSeq        uint32
+	ReplayMask     uint64
+	LastAuthFailNs uint64
+	DynConfThresh  uint8
+	Pad            [7]uint8
+}
+
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
 	xdpplugMapV2CtrlMap         = "v2_ctrl_map"
 	xdpplugMapV2PluginCfgMap    = "v2_plugin_cfg_map"
+	xdpplugMapV2RuntimeMap      = "v2_runtime_map"
 	xdpplugProgModEntropyProbe  = "mod_entropy_probe"
 	xdpplugProgModLatencyBeacon = "mod_latency_beacon"
 	xdpplugProgModPatternGuard  = "mod_pattern_guard"
@@ -107,6 +121,7 @@ type xdpplugProgramSpecs struct {
 type xdpplugMapSpecs struct {
 	V2CtrlMap      *ebpf.MapSpec `ebpf:"v2_ctrl_map"`
 	V2PluginCfgMap *ebpf.MapSpec `ebpf:"v2_plugin_cfg_map"`
+	V2RuntimeMap   *ebpf.MapSpec `ebpf:"v2_runtime_map"`
 }
 
 // xdpplugVariableSpecs contains global variables before they are loaded into the kernel.
@@ -137,12 +152,14 @@ func (o *xdpplugObjects) Close() error {
 type xdpplugMaps struct {
 	V2CtrlMap      *ebpf.Map `ebpf:"v2_ctrl_map"`
 	V2PluginCfgMap *ebpf.Map `ebpf:"v2_plugin_cfg_map"`
+	V2RuntimeMap   *ebpf.Map `ebpf:"v2_runtime_map"`
 }
 
 func (m *xdpplugMaps) Close() error {
 	return _XdpplugClose(
 		m.V2CtrlMap,
 		m.V2PluginCfgMap,
+		m.V2RuntimeMap,
 	)
 }
 

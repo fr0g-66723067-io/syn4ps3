@@ -1,4 +1,5 @@
 //go:build ignore
+/* SPDX-License-Identifier: (Dual BSD-2-Clause OR GPL-2.0) */
 
 #include "bpf_compat.h"
 #include "nn_core.h"
@@ -86,8 +87,8 @@ struct {
 } chain_map SEC(".maps");
 
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, 4096);
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
     __type(key, struct peer_key);
     __type(value, struct peer_state);
 } dedup_map SEC(".maps");
@@ -174,7 +175,7 @@ static __always_inline void emit_event(__u32 telem_enabled,
     inc_stat(STAT_RING_EMIT);
 }
 
-/* Parse Ethernet + IPv4 (no options) + UDP:9999 + 29-byte syn_msg using CO-RE ctx reads. */
+/* Parse Ethernet (+ optional VLAN) + unfragmented IPv4 (ihl==5) + UDP:9999 + 29-byte syn_msg. */
 static __always_inline int parse_syn_packet(struct xdp_md *ctx,
                                             struct ethhdr **eth_out,
                                             struct iphdr **ip_out,
@@ -183,16 +184,23 @@ static __always_inline int parse_syn_packet(struct xdp_md *ctx,
     void *data     = (void *)(long)BPF_CORE_READ(ctx, data);
     void *data_end = (void *)(long)BPF_CORE_READ(ctx, data_end);
 
-    struct ethhdr *eth = data;
-    if ((void *)(eth + 1) > data_end)
+    struct ethhdr *eth;
+    void *l3;
+    __be16 proto;
+    if (syn_parse_eth_l3(data, data_end, &eth, &l3, &proto) < 0)
         return -1;
-    if (eth->h_proto != bpf_htons(ETH_P_IP))
+    if (proto != bpf_htons(ETH_P_IP))
         return -1;
 
-    struct iphdr *ip = (void *)(eth + 1);
+    struct iphdr *ip = l3;
     if ((void *)(ip + 1) > data_end)
         return -1;
     if (ip->version != 4 || ip->ihl != 5 || ip->protocol != IPPROTO_UDP)
+        return -1;
+    /* Reject IPv4 fragments (IP_MF | IP_OFFSET) */
+    if ((ip->frag_off & bpf_htons(0x3FFF)) != 0)
+        return -1;
+    if (syn_is_invalid_unicast_ipv4(ip->saddr) || syn_is_invalid_unicast_ipv4(ip->daddr))
         return -1;
 
     struct udphdr *udp = (void *)(ip + 1);
@@ -200,7 +208,10 @@ static __always_inline int parse_syn_packet(struct xdp_md *ctx,
         return -1;
     if (udp->dest != bpf_htons(SYN_PORT))
         return -1;
-    if (bpf_ntohs(udp->len) != sizeof(*udp) + sizeof(struct syn_msg))
+    __u16 ulen = bpf_ntohs(udp->len);
+    if (ulen != sizeof(*udp) + sizeof(struct syn_msg))
+        return -1;
+    if (bpf_ntohs(ip->tot_len) != sizeof(*ip) + ulen)
         return -1;
 
     struct syn_msg *msg = (void *)(udp + 1);
@@ -231,6 +242,7 @@ static __always_inline void swap_headers_and_csum(struct ethhdr *eth,
     __be32 tmp_ip = ip->saddr;
     ip->saddr     = ip->daddr;
     ip->daddr     = tmp_ip;
+    ip->frag_off  = 0;
     ip->ttl       = 64;
     ip->check     = 0;
     ip->check     = ipv4_csum(ip);
@@ -397,14 +409,16 @@ int xdp_stage1_in_prog(struct xdp_md *ctx) {
     for (int h = 0; h < SYN_HID_DIM; h++) {
         msg->payload[h] = hidden[h];
     }
-    __u32 orig_ip   = ip->saddr;
-    __u16 orig_port = udp->source;
-    msg->payload[8]  = (__s8)(orig_ip & 0xFFU);
-    msg->payload[9]  = (__s8)((orig_ip >> 8) & 0xFFU);
-    msg->payload[10] = (__s8)((orig_ip >> 16) & 0xFFU);
-    msg->payload[11] = (__s8)((orig_ip >> 24) & 0xFFU);
-    msg->payload[12] = (__s8)(orig_port & 0xFFU);
-    msg->payload[13] = (__s8)((orig_port >> 8) & 0xFFU);
+    __be32 orig_ip   = ip->saddr;
+    __be16 orig_port = udp->source;
+    __u32 orig_ip_h   = bpf_ntohl(orig_ip);
+    __u16 orig_port_h = bpf_ntohs(orig_port);
+    msg->payload[8]  = (__s8)((orig_ip_h >> 24) & 0xFFU);
+    msg->payload[9]  = (__s8)((orig_ip_h >> 16) & 0xFFU);
+    msg->payload[10] = (__s8)((orig_ip_h >> 8) & 0xFFU);
+    msg->payload[11] = (__s8)(orig_ip_h & 0xFFU);
+    msg->payload[12] = (__s8)((orig_port_h >> 8) & 0xFFU);
+    msg->payload[13] = (__s8)(orig_port_h & 0xFFU);
     msg->payload[14] = 0;
     msg->payload[15] = 0;
     msg->flags       = SYN_FLAG_STAGE2;
@@ -418,19 +432,24 @@ int xdp_stage1_in_prog(struct xdp_md *ctx) {
         eth->h_source[i] = cc->local_out_mac[i];
         eth->h_dest[i]   = cc->next_mac[i];
     }
-    ip->saddr   = cc->local_out_ip;
-    ip->daddr   = cc->next_ip;
-    ip->ttl     = 64;
-    ip->check   = 0;
-    ip->check   = ipv4_csum(ip);
+    ip->saddr    = cc->local_out_ip;
+    ip->daddr    = cc->next_ip;
+    ip->frag_off = 0;
+    ip->ttl      = 64;
+    ip->check    = 0;
+    ip->check    = ipv4_csum(ip);
 
     udp->source = bpf_htons(SYN_PORT);
     udp->dest   = bpf_htons(SYN_PORT);
     udp->check  = 0;
     udp->check  = udp_csum_syn(ip, udp, msg);
 
-    inc_stat(STAT_CHAIN_FWD);
-    return bpf_redirect(cc->out_ifindex, 0);
+    long rc = bpf_redirect(cc->out_ifindex, 0);
+    if (rc == XDP_REDIRECT)
+        inc_stat(STAT_CHAIN_FWD);
+    else
+        inc_stat(STAT_ERR_MAP);
+    return rc;
 }
 
 /* Chained Node A egress return (Node B -> Node A -> client): redirect reply to client. */
@@ -456,13 +475,24 @@ int xdp_stage1_out_prog(struct xdp_md *ctx) {
         inc_stat(STAT_ERR_MAP);
         return XDP_PASS;
     }
+    /* Reject spoofed Stage-2 responses not originating from configured Node B peer */
+    if (ip->saddr != cc->next_ip) {
+        inc_stat(STAT_PASS_OTHER);
+        return XDP_DROP;
+    }
 
-    __u32 client_ip = ((__u32)(__u8)msg->payload[8]) |
-                      ((__u32)(__u8)msg->payload[9] << 8) |
-                      ((__u32)(__u8)msg->payload[10] << 16) |
-                      ((__u32)(__u8)msg->payload[11] << 24);
-    __u16 client_port = ((__u16)(__u8)msg->payload[12]) |
-                        ((__u16)(__u8)msg->payload[13] << 8);
+    __u32 client_ip_h = ((__u32)(__u8)msg->payload[8] << 24) |
+                        ((__u32)(__u8)msg->payload[9] << 16) |
+                        ((__u32)(__u8)msg->payload[10] << 8) |
+                        ((__u32)(__u8)msg->payload[11]);
+    __u16 client_port_h = ((__u16)(__u8)msg->payload[12] << 8) |
+                          ((__u16)(__u8)msg->payload[13]);
+    __be32 client_ip   = bpf_htonl(client_ip_h);
+    __be16 client_port = bpf_htons(client_port_h);
+    if (syn_is_invalid_unicast_ipv4(client_ip) || client_port_h == 0) {
+        inc_stat(STAT_ERR_MAP);
+        return XDP_DROP;
+    }
 
     msg->flags = SYN_FLAG_RESP;
 #pragma unroll
@@ -475,19 +505,24 @@ int xdp_stage1_out_prog(struct xdp_md *ctx) {
         eth->h_source[i] = cc->local_in_mac[i];
         eth->h_dest[i]   = cc->client_mac[i];
     }
-    ip->saddr   = cc->local_in_ip;
-    ip->daddr   = client_ip;
-    ip->ttl     = 64;
-    ip->check   = 0;
-    ip->check   = ipv4_csum(ip);
+    ip->saddr    = cc->local_in_ip;
+    ip->daddr    = client_ip;
+    ip->frag_off = 0;
+    ip->ttl      = 64;
+    ip->check    = 0;
+    ip->check    = ipv4_csum(ip);
 
     udp->source = bpf_htons(SYN_PORT);
     udp->dest   = client_port;
     udp->check  = 0;
     udp->check  = udp_csum_syn(ip, udp, msg);
 
-    inc_stat(STAT_TX_OK);
-    return bpf_redirect(cc->in_ifindex, 0);
+    long rc = bpf_redirect(cc->in_ifindex, 0);
+    if (rc == XDP_REDIRECT)
+        inc_stat(STAT_TX_OK);
+    else
+        inc_stat(STAT_ERR_MAP);
+    return rc;
 }
 
 /* Chained Node B (receives hidden[0..7] from Node A): Layer 2 + hybrid dedup + XDP_TX. */
@@ -520,12 +555,14 @@ int xdp_stage2_prog(struct xdp_md *ctx) {
 
     inc_stat(STAT_RX_VALID);
 
-    __u32 orig_ip = ((__u32)(__u8)msg->payload[8]) |
-                    ((__u32)(__u8)msg->payload[9] << 8) |
-                    ((__u32)(__u8)msg->payload[10] << 16) |
-                    ((__u32)(__u8)msg->payload[11] << 24);
-    __u16 orig_port = ((__u16)(__u8)msg->payload[12]) |
-                      ((__u16)(__u8)msg->payload[13] << 8);
+    __u32 orig_ip_h = ((__u32)(__u8)msg->payload[8] << 24) |
+                      ((__u32)(__u8)msg->payload[9] << 16) |
+                      ((__u32)(__u8)msg->payload[10] << 8) |
+                      ((__u32)(__u8)msg->payload[11]);
+    __u16 orig_port_h = ((__u16)(__u8)msg->payload[12] << 8) |
+                        ((__u16)(__u8)msg->payload[13]);
+    __be32 orig_ip   = bpf_htonl(orig_ip_h);
+    __be16 orig_port = bpf_htons(orig_port_h);
 
     struct peer_key pkey = {
         .src_ip   = orig_ip,
