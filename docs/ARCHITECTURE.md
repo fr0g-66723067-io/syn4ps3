@@ -1,6 +1,6 @@
 # syn4ps3 Architecture
 
-`syn4ps3` is a CPU-only Linux 7.0 eBPF CO-RE XDP and Go neural inference, dynamic kernel-plugin, and machine-speed swarm actuation engine. It executes quantized fixed-point multi-layer perceptrons (MLPs) directly inside XDP hooks over IPv4 UDP (`float_ops=0`), routes binary 64-D `int8` latent intents between LLMs and sandboxed Linux nodes without human-language serialization on the wire, forwards quantized tensors node-to-node inside XDP across both L2 bridges and strict `rp_filter=1` routed L3 subnets, and synchronizes distributed KV state, quorum lease locks, and multi-kilobyte binary blobs/weights across a self-healing binary peer mesh.
+`syn4ps3` is a CPU-only Linux eBPF CO-RE XDP (minimum Linux `5.8+` for v1, `5.17+` for v2/plugins; verified and benchmarked on Linux `7.0`) and Go neural inference, dynamic kernel-plugin, and machine-speed swarm actuation engine. It executes quantized fixed-point multi-layer perceptrons (MLPs) directly inside XDP hooks over IPv4 UDP (`float_ops=0`), routes binary 64-D `int8` latent intents between LLMs and sandboxed Linux nodes without human-language serialization on the wire, forwards quantized tensors node-to-node inside XDP across both L2 bridges and strict `rp_filter=1` routed L3 subnets, and synchronizes distributed KV state, quorum lease locks, and multi-kilobyte binary blobs/weights across a self-healing binary peer mesh.
 
 ## System Topology
 
@@ -55,7 +55,7 @@ flowchart LR
   - **Zero-Drop Cold-ARP Fallback (`v2_fwd_rb`)**: if `bpf_fib_lookup()` returns `BPF_FIB_LKUP_RET_NO_NEIGH` (cold local ARP entry, packet #1 only) and no static fallback MAC is set, XDP copies the full 272-byte frame + target IPv4:port into the 256 KiB `v2_fwd_rb` ring buffer. `Worker.runFwdFallbackLoop` immediately transmits it via a normal Linux UDP socket—delivering packet #1 with zero drop while forcing the Linux kernel to emit ARP `who-has` and populate the neighbor table so packet #2 onward hits `BPF_FIB_LKUP_RET_SUCCESS` at wire speed.
 
 ### 5. Sandboxed Swarm Actuators, Autonomous Controller & Binary `SYNK` Peer Mesh
-- **Sandboxed Actuator (`internal/swarm/worker.go`)**: consumes 216-byte `v2_swarm_rb` events decoded by the 3-layer latent-intent router (`testdata/v2_swarm_model.json`), enforces strict `filepath.Clean` + prefix containment under `--root` (blocking absolute paths and `../` traversal with `SwarmStatusSandbox`), executes FS/KV/lock/`/proc`/plugin/adapt/blob primitives, and returns a SipHash-2-4 signed 264-byte binary `SwarmResult` (`"SWR1"`).
+- **Sandboxed Actuator (`internal/swarm/worker.go`)**: consumes 216-byte `v2_swarm_rb` events decoded by the 3-layer latent-intent router (`testdata/v2_swarm_model.json`), enforces kernel-level `os.Root` (`openat2`) confinement under `--root` (blocking symlinks escaping root, absolute paths, non-regular files, and `../` traversal with `SwarmStatusSandbox`, with 64 KiB read and 64 MiB disk quota caps), executes FS/KV/lock/`/proc`/plugin/adapt/blob primitives on a bounded 4-worker pool, and returns a SipHash-2-4 signed 264-byte binary `SwarmResult` (`"SWR1"`).
 - **Unattended `--auto-adapt`**: background loop in `Worker.Run` polls `v2_plugin_cfg_map` every 100 ms; when cumulative plugin anomalies advance, it acquires distributed lock `"adapt-model-0"`, applies a bounded atomic double-buffered online micro-update (`V2Runner.ApplyMicroUpdate`), replicates `adapt:last:<nodeID>` into the binary KV mesh, and releases the lock.
 - **Self-Healing Binary Peer Mesh (`internal/swarm/kv_mesh.go`, UDP `:9997`, `"SYNK"`)**:
   - **LWW Replicated KV**: SipHash-2-4 authenticated `Put`/`Del` with deterministic `(LamportTS, OriginID)` conflict resolution.
@@ -92,7 +92,7 @@ All 14 CO-RE eBPF programs compile with `clang -O2 -g -Wall -Werror` against BTF
 - `model_map` (`ARRAY`, 2 × `struct nn_model`): double-buffered v1 weights.
 - `active_map` (`ARRAY`, 1 × `struct active_cfg`): active slot (`0|1`) + ringbuf telemetry toggle.
 - `chain_map` (`ARRAY`, 1 × `struct chain_cfg`): L2/L3 routing metadata for 2-node chained inference.
-- `dedup_map` (`HASH`, 4,096 × `struct peer_state`): `(src_ip, src_port)` hybrid dedup/replay cache.
+- `dedup_map` (`LRU_HASH`, 16,384 × `struct peer_state`): `(src_ip, src_port)` hybrid dedup/replay cache with automatic LRU eviction.
 - `stats_map` (`PERCPU_ARRAY`, 9 × `u64`): lock-free per-CPU datapath counters.
 - `events_rb` (`RINGBUF`, 256 KiB): 32-byte `syn_event` stream.
 - `offload_model_map` (`ARRAY`, 1 × `struct nn_model`): dedicated hardware-offloadable weight map.
@@ -100,21 +100,22 @@ All 14 CO-RE eBPF programs compile with `clang -O2 -g -Wall -Werror` against BTF
 ### v2 & Plugin Maps (`bpf/xdp_v2.c`, shared into `bpf/xdp_plugins.c` via `MapReplacements`)
 - `v2_model_map` (`ARRAY`, 16 × 2,928 B `struct v2_model`): 8 models × 2 atomic double-buffered slots.
 - `v2_ctrl_map` (`ARRAY`, 8 × `struct v2_model_ctrl`, shared with plugins): `active_slot`, `policy_mask`, `update_seq`, `inline_enforce`, `eval_stride`, `conf_threshold`, `inline_model_id`, and 128-bit SipHash key `(auth_k0, auth_k1)`.
+- `v2_runtime_map` (`ARRAY`, 8 × `struct v2_runtime_state`, shared with plugins): `bpf_spin_lock`-protected 64-entry sliding anti-replay window (`last_seq`, `replay_mask`), `V2_ACT_AUTH_FAIL` rate-limit timestamp, and dynamic plugin-adapted `dyn_conf_thresh`.
 - `v2_lut_map` (`ARRAY`, 1 × `struct v2_luts`): 256-entry `act_lut` (quantized GELU) + 256-entry `exp_lut` (Softmax).
 - `v2_scratch_map` (`PERCPU_ARRAY`, 1 × `struct v2_scratch`): zero-contention per-CPU bridge across tail-called MLP stages.
 - `v2_progs` (`PROG_ARRAY`, 4): tail-call table (`0=L1`, `1=L2`, `2=L3`).
 - `v2_plugins` (`PROG_ARRAY`, 8): runtime hot-pluggable eBPF kernel module slots (`0..7`).
 - `v2_plugin_cfg_map` (`ARRAY`, 8 × `struct v2_plugin_cfg`, shared with plugins): `active`, `param0..2`, `hits`, `anomaly_hits`, `ewma_score`, `last_score`, `adapt_thresh`, `adapt_step`, `adapt_events`.
 - `v2_peer_map` (`ARRAY`, 8 × `struct v2_peer_route`): peer IPv4/port, `use_fib` flag, optional fallback MACs for `OP_SWARM_FORWARD`.
-- `v2_flow_map` (`HASH`, 4,096 × `struct v2_flow_state`): per-source-IP temporal flow features and cached autonomous verdicts.
-- `v2_stats_map` (`PERCPU_ARRAY`, 21 × `u64`): lock-free per-CPU counters (`rx_valid` through `fib_fallback`).
+- `v2_flow_map` (`LRU_HASH`, 16,384 × `struct v2_flow_state`): per-source-IP temporal flow features and cached autonomous verdicts with LRU eviction.
+- `v2_stats_map` (`PERCPU_ARRAY`, 24 × `u64`): lock-free per-CPU counters (`rx_valid` through `flow_err`, including split `ring_drop_swarm` and `ring_drop_fwd`).
 - `v2_events_rb` (`RINGBUF`, 256 KiB): 32-byte `v2_event` telemetry stream.
 - `v2_swarm_rb` (`RINGBUF`, 512 KiB): 216-byte `v2_swarm_event` dispatch stream to `swarm-node`.
 - `v2_fwd_rb` (`RINGBUF`, 256 KiB): 280-byte `v2_fwd_fallback` zero-drop cold-ARP queue to `swarm-node`.
 
 ## Security & Cryptographic Boundaries
 
-1. **Full-Frame Request Authentication**: Every mutating or privileged v2 opcode (`OP_WEIGHT_DELTA`, `OP_POLICY_SET`, `OP_FLOW_RESET`, `OP_SWARM_INTENT`, `OP_PLUGIN_EXEC`, `OP_SWARM_FORWARD`) carries an 8-byte SipHash-2-4 MAC in `body[0..7]` computed over all 256 bytes (`seq BE || opcode || model_id || batch_len || 0 || body[8..255]`) plus a strictly monotonic `update_seq`/`task_seq` anti-replay counter verified inside XDP.
-2. **End-to-End Return-Path Authentication**: XDP signs replies (`OP_SWARM_INTENT`, `OP_PLUGIN_EXEC`, and `OP_SWARM_FORWARD`) with a 32-byte SipHash-2-4 MAC in `body[24..31]`. `swarm-node` signs 264-byte `SwarmResult` return datagrams with SipHash-2-4 over bytes `[0..255]`, and `Coordinator` enforces an O(1)-memory 256-bit sliding replay window per node.
-3. **Peer Mesh Authentication**: Every `"SYNK"` peer datagram (KV replication, quorum locks, digest gossip, snapshot pulls, and multi-KB blob chunks) is authenticated with SipHash-2-4; invalid MACs are dropped and counted in `auth_rejected`.
-4. **Curated Plugin Surface & Sandboxed Actuation**: Dynamic plugins load strictly from the compile-time verified CO-RE ELF catalog (`xdpplug_bpfel.o`) by name rather than executing untrusted external ELF bytes off the wire, and filesystem actuators enforce strict canonical-path containment under `--root`.
+1. **Full-Frame Domain-Separated Request & Hop-2 Authentication**: Every mutating or privileged v2 opcode (`OP_WEIGHT_DELTA`, `OP_POLICY_SET`, `OP_FLOW_RESET`, `OP_SWARM_INTENT`, `OP_PLUGIN_EXEC`, `OP_SWARM_FORWARD`) carries an 8-byte domain-separated SipHash-2-4 MAC (`V2_DOMAIN_CTRL = 0x01`) in `body[0..7]` computed over all 256 bytes plus a `bpf_spin_lock`-protected 64-entry sliding replay window in `v2_runtime_map`. Hop-1 `OP_SWARM_FORWARD` scrubs unused tail bytes (`body[92..255]`) and signs the forwarded packet under `V2_DOMAIN_FWD = 0x03`, which Hop 2 verifies before running inference or transmitting.
+2. **End-to-End Return-Path Authentication**: XDP signs replies (`OP_SWARM_INTENT`, `OP_PLUGIN_EXEC`, and `OP_SWARM_FORWARD`) with a full-body domain-separated SipHash-2-4 MAC (`V2_DOMAIN_REPLY = 0x02`) in `body[24..31]` covering `magic`, `ack`, `body[0..23]`, and `body[32..255]`. `swarm-node` signs 264-byte `SwarmResult` return datagrams with SipHash-2-4 over bytes `[0..255]`, and `Coordinator` enforces an allowlist of configured node IPs plus an O(1)-memory 256-bit sliding replay window per node.
+3. **Peer Mesh Authentication**: Every `"SYNK"` peer datagram (KV replication, quorum locks, digest gossip, snapshot pulls, and multi-KB blob chunks) is authenticated with SipHash-2-4, verified against the configured peer IP allowlist, and replay-checked per peer.
+4. **Curated Plugin Surface, Sandboxed Actuation & Read-Only MCP Default**: Dynamic plugins load strictly from the compile-time verified CO-RE ELF catalog (`xdpplug_bpfel.o`) by name, filesystem actuators enforce kernel `os.Root` containment under `--root` with 64 KiB read / 64 MiB disk caps, and `mcp-serve` defaults to read-only mode (`--allow-mutations` required for mutating tools/ops).

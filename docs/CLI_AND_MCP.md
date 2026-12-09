@@ -1,26 +1,29 @@
 # syn4ps3 CLI, MCP & Operations Reference
 
-This guide documents all **27 CLI subcommands**, all **14 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, and the verification/benchmark harnesses.
+This guide documents all **28 CLI subcommands**, all **14 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, and the verification/benchmark harnesses.
 
 ---
 
 ## 1. Prerequisites & Build
 
-- **OS / Kernel**: Linux 7.0+ with BTF (`/sys/kernel/btf/vmlinux`) and `CAP_BPF` / `CAP_NET_ADMIN` (root for XDP attach and kernel verifier checks).
-- **Toolchain**: `go` 1.27+, `clang` (with BPF target), `bpftool`, `ip` (iproute2), `tc` (for chaos tests). No external `libbpf-dev` package is required (`bpf/bpf_compat.h` + `bpf/vmlinux.h` are self-contained).
+- **Go Toolchain**: `go` `1.27.3+` (`CGO_ENABLED=0` builds run on Linux, macOS, and Windows using committed CO-RE eBPF objects).
+- **Linux XDP Runtime**: Linux `5.8+` (v1 `BPF_MAP_TYPE_RINGBUF`) / Linux `5.17+` (v2 `bpf_loop` & plugins) with `CONFIG_DEBUG_INFO_BTF=y` (`/sys/kernel/btf/vmlinux`) and `CAP_BPF` + `CAP_NET_ADMIN` (tested and benchmarked on Linux `7.0`).
+- **eBPF Regeneration & Netns Suites (Linux)**: `clang` (with BPF target), `bpftool`, `iproute2` (`ip`, `tc`), `python3`, `util-linux` (`mountpoint`), and `kmod` (`modprobe netdevsim`). No external `libbpf-dev` package is required (`bpf/bpf_compat.h` + `bpf/vmlinux.h` are self-contained).
 
 ```bash
-make generate   # dumps bpf/vmlinux.h and runs go generate ./internal/bpf (v1/v2/plugins)
-make build      # runs make generate and builds bin/syn4ps3
-make train      # trains & quantizes v1 4-class MLP -> testdata/weights_trained.json
-make v2-train   # trains & quantizes v2 8-class, flow-calibrated, and swarm latent-router MLPs
-make verify     # Clang Static Analyzer + UBSan/ASan (v1+v2) + kernel verifier audit (14 progs)
-make clean      # removes bin/, bpf/vmlinux.h, and generated bpf2go artifacts
+make build          # builds bin/syn4ps3 using committed CO-RE .o (no Clang needed)
+make generate       # dumps bpf/vmlinux.h and runs go generate ./internal/bpf (v1/v2/plugins)
+make train          # trains & quantizes v1 4-class MLP -> testdata/weights_trained.json
+make v2-train       # trains & quantizes v2 8-class, flow-calibrated, and swarm latent-router MLPs
+make verify-static  # Clang Static Analyzer + UBSan/ASan (v1+v2) + unprivileged static ELF audit
+make verify         # verify-static + privileged Linux kernel verifier proof (14 progs)
+make release-gate   # format check, cross-OS vet, unit tests (-race), tag-check tests
+make clean          # removes bin/, dist/, and bpf/vmlinux.h
 ```
 
 ---
 
-## 2. Complete CLI Subcommand Reference (27 Subcommands)
+## 2. Complete CLI Subcommand Reference (28 Subcommands)
 
 ### v1 Compact XDP Engine (UDP `:9999`, `"SYN4"`)
 
@@ -38,7 +41,8 @@ make clean      # removes bin/, bpf/vmlinux.h, and generated bpf2go artifacts
 | `stats` | `--pin-dir`, `--json` | Read per-CPU v1 counters and composite `(src_ip, src_port)` peer dedup cache |
 | `watch` | `--pin-dir`, `--count`, `--timeout`, `--json` | Stream 32-byte `events_rb` telemetry events asynchronously (text or NDJSON) |
 | `probe` | `--iface`, `--json` | Probe NIC drivers for `XDP_FLAGS_HW_MODE` SmartNIC offload support |
-| `verify` | `--json` | Audit `.BTF`/`.BTF.ext` metadata, zero float ops, and Linux kernel verifier proofs across all **14 eBPF programs** |
+| `verify` | `--json` | Audit `.BTF`/`.BTF.ext` metadata, zero float ops, and (on Linux with `CAP_BPF`/root) kernel verifier proofs across all **14 eBPF programs** |
+| `version` | `--json` | Print build version, VCS commit, Go version, and OS/arch metadata (also `-v` / `--version`) |
 
 ### v2 Scalable Tail-Call Engine (UDP `:9998`, `"SYN5"`)
 
@@ -47,28 +51,28 @@ make clean      # removes bin/, bpf/vmlinux.h, and generated bpf2go artifacts
 | `v2-train` | `--seed` (`2026`), `--epochs` (`200`), `--out-weights`, `--out-samples` | Train & INT8-quantize v2 8-class residual GELU MLP (`benign_web`, `burst_ddos`, `port_scan`, `exfil_tunnel`, `dns_amp`, `c2_beacon`, `lateral_smb`, `crypto_miner`) |
 | `v2-train-flow` | `--seed` (`4242`), `--epochs` (`220`), `--out-weights` | Train flow-calibrated v2 model matched to `v2_flow_to_features` live extractor |
 | `v2-train-swarm` | `--seed` (`7777`), `--epochs` (`200`), `--out-weights` | Train 8-action swarm latent-intent router (`testdata/v2_swarm_model.json`) |
-| `v2-serve` | `--iface`, `--mode` (`driver`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key`, `--pin-dir` | Attach 4-stage tail-called v2 XDP engine with up to 3 initial models and inline defense policy |
-| `v2-send` | `--addr`, `--op` (`infer\|batch\|policy\|flow\|ping\|stats\|delta\|policy-set\|flow-reset`), `--model-id`, `--samples`, `--sample-idx`, `--batch-len`, `--weights`, `--target-ip`, `--auth-key`, `--update-seq`, `--neuron`, `--bias-delta`, `--weight-delta`, `--policy-mask`, `--inline-enforce`, `--eval-stride`, `--conf-threshold`, `--inline-model-id`, `--timeout`, `--retries` | Execute any v2 inference, telemetry, or SipHash-2-4 authenticated control opcode |
+| `v2-serve` | `--iface`, `--mode` (`driver`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key-file` / `SYN4PS3_AUTH_KEY` / `--insecure-dev-key`, `--pin-dir` | Attach 4-stage tail-called v2 XDP engine with up to 3 initial models and inline defense policy |
+| `v2-send` | `--addr`, `--op` (`infer\|batch\|policy\|flow\|ping\|stats\|delta\|policy-set\|flow-reset`), `--model-id`, `--samples`, `--sample-idx`, `--batch-len`, `--weights`, `--target-ip`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--update-seq`, `--neuron`, `--bias-delta`, `--weight-delta`, `--policy-mask`, `--inline-enforce`, `--eval-stride`, `--conf-threshold`, `--inline-model-id`, `--timeout`, `--retries` | Execute any v2 inference, telemetry, or SipHash-2-4 authenticated control opcode |
 | `v2-swap` | `--pin-dir`, `--model-id`, `--weights` | Atomically hot-swap a full 2,928-byte v2 model into inactive slot and flip `v2_ctrl_map[model_id]` |
-| `v2-stats` | `--pin-dir` | Print aggregated per-CPU v2 counters (`rx_valid`, `tx_ok`, `policy_drop`, `inline_allow`, `inline_drop`, `tail_calls`, `weight_upd`, `policy_set`, `flow_reset`, `auth_fail`, `flow_pkts`, `ring_emit`, `ring_drop`, `xdp_fwd`, `fib_hit`, `fib_fb`, `err`) |
+| `v2-stats` | `--pin-dir`, `--json` | Print aggregated per-CPU v2 counters (`rx_valid`, `tx_ok`, `policy_drop`, `inline_allow`, `inline_drop`, `tail_calls`, `weight_upd`, `policy_set`, `flow_reset`, `auth_fail`, `flow_pkts`, `ring_emit`, `ring_drop`, `ring_drop_swarm`, `ring_drop_fwd`, `flow_err`, `xdp_fwd`, `fib_hit`, `fib_fb`, `err`) |
 | `v2-flows` | `--pin-dir`, `--json` | Enumerate all live tracked flows in `v2_flow_map` with EWMA stats and cached `ALLOW`/`DROP` verdicts |
 | `v2-watch` | `--pin-dir`, `--count`, `--timeout`, `--json` | Stream 32-byte `v2_events_rb` events asynchronously |
-| `v2-adapt` | `--pin-dir`, `--addr`, `--auth-key`, `--model-id`, `--trigger-action` (`inline_drop`), `--target-neuron`, `--bias-delta`, `--start-update-seq`, `--max-updates`, `--timeout` | Closed-loop Observe(`v2_events_rb`) -> Decide -> Act(SipHash `OP_WEIGHT_DELTA`) controller |
+| `v2-adapt` | `--pin-dir`, `--addr`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--model-id`, `--trigger-action` (`inline_drop`), `--target-neuron`, `--bias-delta`, `--start-update-seq`, `--max-updates`, `--timeout` | Closed-loop Observe(`v2_events_rb`) -> Decide -> Act(SipHash `OP_WEIGHT_DELTA`) controller |
 | `v2-bench` | `--addr`, `--count` (`1000`), `--warmup` (`50`), `--batch-len` (`1..4`), `--samples`, `--label` | Benchmark v2 throughput (`pps`, `infer/s`, `MMAC/s`) and p50/p95/p99 latency |
 
 ### Swarm Actuators & MCP LLM Bridge
 
 | Subcommand | Key Flags | Purpose |
 | --- | --- | --- |
-| `swarm-node` | `--id`, `--iface`, `--mode` (`driver`), `--swarm-model`, `--infer-model`, `--root` (strict FS sandbox), `--conf-threshold` (`60`), `--auth-key`, `--pin-dir`, `--sync-listen` (`ip:9997`), `--peers` (`id=ip:port,...`), `--fwd-peers` (`slot=ip:port[@fallback_mac],...`), `--auto-adapt` | Run a full XDP neural swarm worker node: XDP router + dynamic plugins + `v2_swarm_rb` actuator + `v2_fwd_rb` cold-ARP fallback + `SYNK` KV/lock/blob peer mesh + optional unattended `--auto-adapt` |
-| `swarm-exec` | `--nodes` (`name=ip:port,...`), `--action`, `--key`, `--value`, `--subop`, `--auth-key`, `--timeout` | One-shot CLI fan-out of a SipHash-authenticated binary `OP_SWARM_INTENT` across swarm nodes |
-| `mcp-serve` | `--nodes` (`name=ip:port,...`), `--auth-key`, `--timeout` (`500ms`), `--retries` (`2`) | Run the **MCP JSON-RPC 2.0 stdio server** exposing all 14 swarm tools to any MCP-compatible LLM |
+| `swarm-node` | `--id`, `--iface`, `--mode` (`driver`), `--swarm-model`, `--infer-model`, `--root` (`$XDG_STATE_HOME/syn4ps3/sandbox`, `0700` `os.Root`), `--conf-threshold` (`60`), `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--pin-dir`, `--sync-listen` (`ip:9997`), `--peers` (`id=ip:port,...`), `--fwd-peers` (`slot=ip:port[@fallback_mac],...`), `--auto-adapt`, `--allow-host-metrics` | Run a full XDP neural swarm worker node: XDP router + dynamic plugins + `v2_swarm_rb` actuator + `v2_fwd_rb` cold-ARP fallback + `SYNK` KV/lock/blob peer mesh + optional unattended `--auto-adapt` |
+| `swarm-exec` | `--nodes` (`name=ip:port,...`), `--action`, `--key`, `--value`, `--subop`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--timeout` | One-shot CLI fan-out of a SipHash-authenticated binary `OP_SWARM_INTENT` across swarm nodes |
+| `mcp-serve` | `--nodes` (`name=ip:port,...`), `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--allow-mutations` (`false`), `--tools`, `--require-init` (`false`), `--audit-log` (`true`), `--timeout` (`500ms`), `--retries` (`2`) | Run the **MCP JSON-RPC 2.0 stdio server** exposing swarm tools to any MCP-compatible LLM (read-only by default) |
 
 ---
 
 ## 3. MCP JSON-RPC 2.0 Tool Reference (`syn4ps3 mcp-serve`, 14 Tools)
 
-`mcp-serve` implements MCP protocol version `2024-11-05` (`serverInfo.name = "syn4ps3-xdp-swarm"`, `version = "2.0.0"`) over newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`.
+`mcp-serve` negotiates MCP protocol versions `2024-11-05` and `2025-03-26` (`serverInfo.name = "syn4ps3-xdp-swarm"`) over newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (4 MiB max line cap, bounded concurrent dispatch, structured JSON audit logs on `stderr`). By default, **mutating operations are denied** unless `--allow-mutations` or an explicit `--tools` allowlist is supplied.
 
 | # | Tool Name | Required Args | Optional Args | Behavior |
 | :---: | --- | --- | --- | --- |
@@ -93,16 +97,18 @@ make clean      # removes bin/, bpf/vmlinux.h, and generated bpf2go artifacts
 {
   "mcpServers": {
     "syn4ps3-swarm": {
-      "command": "/path/to/syn4ps3/bin/syn4ps3",
+      "command": "/usr/local/bin/syn4ps3",
       "args": [
         "mcp-serve",
         "--nodes", "n1=10.99.7.2:9998,n2=10.99.8.2:9998",
-        "--auth-key", "000102030405060708090a0b0c0d0e0f"
+        "--auth-key-file", "/etc/syn4ps3/swarm.key"
       ]
     }
   }
 }
 ```
+
+Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mutating operations.
 
 ### Example MCP JSON-RPC Calls
 
