@@ -1,0 +1,120 @@
+# syn4ps3 Architecture
+
+`syn4ps3` is a CPU-only Linux 7.0 eBPF CO-RE XDP and Go neural inference, dynamic kernel-plugin, and machine-speed swarm actuation engine. It executes quantized fixed-point multi-layer perceptrons (MLPs) directly inside XDP hooks over IPv4 UDP (`float_ops=0`), routes binary 64-D `int8` latent intents between LLMs and sandboxed Linux nodes without human-language serialization on the wire, forwards quantized tensors node-to-node inside XDP across both L2 bridges and strict `rp_filter=1` routed L3 subnets, and synchronizes distributed KV state, quorum lease locks, and multi-kilobyte binary blobs/weights across a self-healing binary peer mesh.
+
+## System Topology
+
+```mermaid
+flowchart LR
+    LLM["LLM / Agent Client"] <-->|"MCP JSON-RPC 2.0 (stdio, 14 tools)"| MCP["syn4ps3 mcp-serve / Coordinator"]
+    MCP -->|"UDP :9998 SYN5 (272B, 256B SipHash-2-4)"| N1XDP["Node 1 XDP (xdp_v2_entry -> L1 -> L2 -> L3)"]
+    N1XDP -->|"XDP_TX signed ACK (32B SipHash)"| MCP
+    N1XDP -->|"OP_PLUGIN_EXEC tail-call"| N1PLUG["v2_plugins[0..7] (4 CO-RE modules)"]
+    N1XDP -->|"OP_SWARM_FORWARD (bpf_fib_lookup L2/L3)"| N2XDP["Node 2 XDP (L1 -> L2 -> L3)"]
+    N2XDP -->|"Direct signed XDP_TX reply (rp_filter=1 safe)"| MCP
+    N1XDP -->|"v2_swarm_rb (216B) / v2_fwd_rb (280B)"| N1ACT["Node 1 swarm-node (Sandboxed FS / KV / Adapt / ARP Fallback)"]
+    N2XDP -->|"v2_swarm_rb (216B) / v2_fwd_rb (280B)"| N2ACT["Node 2 swarm-node (Sandboxed FS / KV / Adapt / ARP Fallback)"]
+    N1ACT <-->|"UDP :9997 SYNK (Signed LWW KV, 16-Bucket Anti-Entropy, Locks, Blobs)"| N2ACT
+    N1ACT -->|"Signed 264B SWR1 SwarmResult (UDP)"| MCP
+    N2ACT -->|"Signed 264B SWR1 SwarmResult (UDP)"| MCP
+```
+
+## Subsystems
+
+### 1. v1 Compact XDP Engine (`bpf/xdp_nn.c`, `bpf/nn_core.h`, UDP `:9999`)
+- **Topology**: 2-layer fixed-point ReLU MLP (`16 -> 8 -> 4`, 160 MACs, `int8` weights/inputs, `int32` biases/accumulators, bit-shift quantization `shift1`/`shift2`).
+- **Atomic Double-Buffering**: `model_map` holds 2 slots (`0` and `1`); `swap` writes the inactive slot then flips `active_map[0].slot` in a single atomic map update—eliminating torn reads during live traffic.
+- **Hybrid Deduplication**: `dedup_map` is keyed by composite `(src_ip, src_port)` with RFC 1982 serial-number wraparound: stale sequences are dropped (`XDP_DROP`), exact duplicates replay the cached 4-byte output (`XDP_TX`), and fresh sequences run inference.
+- **Chained 2-Node Inference**: `xdp_stage1_in_prog` runs Layer 1 (`16 -> 8`) on Node A and `bpf_redirect`s to Node B (`xdp_stage2_prog`), which runs Layer 2 (`8 -> 4`) and returns via `XDP_TX` to Node A (`xdp_stage1_out_prog`), which redirects back to the client.
+- **SmartNIC Hardware Offload**: `xdp_nn_offload_prog` uses a single-entry `offload_model_map` (`map_ifindex` + `prog_ifindex` + `XDP_FLAGS_HW_MODE`), live-verified on Linux `netdevsim`.
+- **Telemetry**: 256 KiB lock-free `events_rb` (`BPF_MAP_TYPE_RINGBUF`) streams 32-byte `syn_event` records asynchronously (`watch`).
+
+### 2. v2 Scalable Tail-Call ML Engine (`bpf/xdp_v2.c`, `bpf/v2_core.h`, UDP `:9998`)
+- **Topology**: 3-layer residual quantized-GELU MLP (`64 -> 32 -> 16 -> 8`, **2,688 MACs per inference**; up to 4× batched = **10,752 MACs per UDP packet** across 12 tail calls):
+  - **Stage 0 (`xdp_v2_entry`)**: parses Ethernet/IPv4/UDP, tracks live non-SYN5 passing flows in `v2_flow_map`, drives autonomous inline defense, authenticates control opcodes via full-frame 256-byte SipHash-2-4, dispatches dynamic plugins (`v2_plugins`), or stages 64-D inputs into per-CPU `v2_scratch_map` and tail-calls `V2_STAGE_L1`.
+  - **Stage 1 (`xdp_v2_layer1`)**: computes 32 hidden neurons via `bpf_loop(32, v2_l1_neuron_cb, ...)` using the 256-entry quantized GELU LUT (`v2_lut_map`), then tail-calls `V2_STAGE_L2`.
+  - **Stage 2 (`xdp_v2_layer2`)**: computes 16 hidden neurons via `bpf_loop(16, v2_l2_neuron_cb, ...)` with a pooled residual skip connection (`h2[j] += (h1[2j] + h1[2j+1]) >> 1` when `V2_MFLAG_RESIDUAL` is set), then tail-calls `V2_STAGE_L3`.
+  - **Stage 3 (`xdp_v2_layer3`)**: computes 8 output logits + argmax + pure-integer Softmax confidence (`0..255`) using the 256-entry `exp_lut` (`exp(-delta/16) * 1024`), loops back to `V2_STAGE_L1` for remaining batch items, or executes the terminal action (`XDP_TX` inference reply, `XDP_DROP` policy enforcement, `v2_swarm_rb` dispatch, or `OP_SWARM_FORWARD` L2/L3 kernel forwarding).
+- **Multi-Model Hosting**: 8 concurrent models (`model_id = 0..7`) × 2 double-buffered slots = 16 `v2_model` entries (2,928 bytes each) in `v2_model_map`, each governed by `v2_ctrl_map[model_id]`.
+- **Live Per-Flow Temporal Extraction & Autonomous Inline Defense**: `v2_track_live_flow` maintains EWMA packet length, EWMA inter-arrival time, TCP/UDP/ICMP counts, destination port transitions, and 16-packet rolling windows per source IPv4 in `v2_flow_map` (4,096 entries). When `inline_enforce=1`, every `eval_stride` packets triggers the 3-layer MLP (`V2_OP_INLINE_AUTO`) and caches `ALLOW`/`DROP` verdicts for sub-microsecond enforcement on subsequent packets.
+
+### 3. Dynamic Hot-Pluggable Kernel Modules (`bpf/xdp_plugins.c`, `internal/bpf/plugins.go`)
+- 8 runtime-programmable slots (`v2_plugins[0..7]`, `BPF_MAP_TYPE_PROG_ARRAY`) paired with `v2_plugin_cfg_map`.
+- `V2Runner.LoadPluginWithAdapt` loads individual `SEC("xdp")` modules from the embedded CO-RE ELF (`xdpplug_bpfel.o`) via `cilium/ebpf` `CollectionOptions.MapReplacements`, binding the newly loaded program directly to the live node's `v2_plugin_cfg_map` and `v2_ctrl_map` with **zero XDP detach or packet-processing interruption**.
+- **Built-in kernel modules**:
+  1. `mod_entropy_probe`: computes printable/high-bit/zero byte histograms, byte-to-byte transition rate, and integer entropy score (`0..255`); flags high-entropy (encrypted/compressed) payloads.
+  2. `mod_xor_cipher`: wire-speed keyed XOR stream transform (`param0`) + 64-bit FNV-1a digest over up to 176 bytes in-place.
+  3. `mod_pattern_guard`: dual-signature 4-byte wire-speed DPI scanner (`param0` = primary signature e.g. `\x7fELF`, `param2` = secondary signature e.g. `MZ\x90\x00`, `param1 != 0` enables immediate `XDP_DROP`) using two linear single-byte shift-register `bpf_loop` passes.
+  4. `mod_latency_beacon`: returns kernel monotonic timestamp (`bpf_ktime_get_ns`), executing CPU ID (`bpf_get_smp_processor_id`), `ingress_ifindex`, and cumulative hit count.
+- **Autonomous In-Kernel Adaptation**: every plugin updates `hits`, `last_score`, Q8 fixed-point `ewma_score`, and `anomaly_hits` in `v2_plugin_cfg_map`. When `adapt_thresh > 0` and `anomaly_hits` crosses a multiple of `adapt_thresh`, the plugin **directly increments `v2_ctrl_map[0].conf_threshold`** (by `adapt_step`, capped at `220`) inside the packet path and sets bit 7 (`0x80`) on the signed reply (`adapt_triggered=true`).
+
+### 4. Zero-Copy XDP-to-XDP Forwarding & Cold-ARP Zero-Drop Fallback
+- **`OP_SWARM_FORWARD` (`0x0C`)**:
+  - **Hop 1 (Node 1)**: runs Node 1's 3-layer MLP, packs its 64-D quantized neural representation (`h1[32] || h2[16] || out[8] || meta[8]`) into `body[0..63]`, stores `(orig_coord_ip, orig_coord_port)` in `body[77..82]` (`V2_FWD_COORD_MARKER = 0x55`) and original MAC in `body[64..69]`, rewrites `ip->saddr` to Node 1's own legitimate egress-subnet IP (passing **strict `rp_filter=1`** on any L3 router), and queries Linux 7.0 `bpf_fib_lookup()` for the live L2/L3 next-hop MAC.
+  - **Hop 2 (Node 2)**: runs Node 2's 3-layer MLP on Node 1's 64-D tensor, signs the reply (`body[24..31]`) carrying both Hop-1 and Hop-2 outputs, queries `bpf_fib_lookup()` for the return route to `orig_coord_ip`, and returns `XDP_TX` directly from Node 2's legitimate IP to the coordinator.
+  - **Zero-Drop Cold-ARP Fallback (`v2_fwd_rb`)**: if `bpf_fib_lookup()` returns `BPF_FIB_LKUP_RET_NO_NEIGH` (cold local ARP entry, packet #1 only) and no static fallback MAC is set, XDP copies the full 272-byte frame + target IPv4:port into the 256 KiB `v2_fwd_rb` ring buffer. `Worker.runFwdFallbackLoop` immediately transmits it via a normal Linux UDP socket—delivering packet #1 with zero drop while forcing the Linux kernel to emit ARP `who-has` and populate the neighbor table so packet #2 onward hits `BPF_FIB_LKUP_RET_SUCCESS` at wire speed.
+
+### 5. Sandboxed Swarm Actuators, Autonomous Controller & Binary `SYNK` Peer Mesh
+- **Sandboxed Actuator (`internal/swarm/worker.go`)**: consumes 216-byte `v2_swarm_rb` events decoded by the 3-layer latent-intent router (`testdata/v2_swarm_model.json`), enforces strict `filepath.Clean` + prefix containment under `--root` (blocking absolute paths and `../` traversal with `SwarmStatusSandbox`), executes FS/KV/lock/`/proc`/plugin/adapt/blob primitives, and returns a SipHash-2-4 signed 264-byte binary `SwarmResult` (`"SWR1"`).
+- **Unattended `--auto-adapt`**: background loop in `Worker.Run` polls `v2_plugin_cfg_map` every 100 ms; when cumulative plugin anomalies advance, it acquires distributed lock `"adapt-model-0"`, applies a bounded atomic double-buffered online micro-update (`V2Runner.ApplyMicroUpdate`), replicates `adapt:last:<nodeID>` into the binary KV mesh, and releases the lock.
+- **Self-Healing Binary Peer Mesh (`internal/swarm/kv_mesh.go`, UDP `:9997`, `"SYNK"`)**:
+  - **LWW Replicated KV**: SipHash-2-4 authenticated `Put`/`Del` with deterministic `(LamportTS, OriginID)` conflict resolution.
+  - **16-Bucket Hierarchical Anti-Entropy**: 100 ms gossip sends a 64-bit root digest + 16 × 32-bit FNV-1a bucket digests; peers compute a 16-bit `diffMask` and repair only divergent buckets (live-verified under 30% `tc netem` packet loss).
+  - **Lamport GC Watermark Fencing**: sweeping expired tombstones advances `gcWatermark` (embedded in every digest). Incoming writes with `ts <= gcWatermark` are rejected (`StaleRejected`), and lagging reconnecting peers (`lamport < remoteWatermark`) purge pre-watermark entries (`WatermarkResets`) and pull a clean `KVSyncOpFullSnapshot`—preventing tombstone resurrection after arbitrary-length partitions.
+  - **Quorum Lease Locking**: majority-quorum (`N/2 + 1`, unanimous for 2 nodes) mutual exclusion with strictly monotonic fencing tokens and automatic TTL expiry.
+  - **Multi-KB Chunked Binary Blob & Live Model Sync**: streams up to 64 KiB in 162-byte SipHash-signed chunks with SHA-256 verification and automatic retries, supporting both sandboxed file sync (`blobs/<name>`) and live 2,928-byte `v2_model` atomic hot-swaps (`HotSwapModelRaw`).
+  - **Bounded-Memory GC**: `maintenanceLoop` sweeps completed blob assemblies (`60s` TTL), abandoned partial assemblies (`15s` TTL, hard cap `256`), expired locks, tombstones (`5m` TTL), `adapt:hist:*` records (`10m` TTL), and stale rate-limit entries; `Coordinator` uses a fixed 40-byte-per-node 256-bit sliding `replayWindow`.
+
+## Verified CO-RE eBPF Program Inventory (Linux 7.0.0-44-generic)
+
+All 14 CO-RE eBPF programs compile with `clang -O2 -g -Wall -Werror` against BTF-generated `bpf/vmlinux.h` and pass `sudo ./bin/syn4ps3 verify` with `float_ops=0`:
+
+| Bundle | Program | Role | Bytecode Insns | Verified Insns | Stack | Peak States |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| `v1` | `xdp_nn_prog` | v1 single-node 2-layer MLP (`16->8->4`) | 1,168 | 8,686 | 264 B | 110 |
+| `v1` | `xdp_nn_offload_prog` | SmartNIC hardware-offloadable 2-layer MLP | 834 | 5,134 | 200 B | 40 |
+| `v1` | `xdp_pass_prog` | Minimal `XDP_PASS` peer stub for native driver mode | 2 | 2 | 0 B | 0 |
+| `v1` | `xdp_stage1_in_prog` | Chained inference Node A Layer 1 + `bpf_redirect` | 773 | 3,026 | 232 B | 43 |
+| `v1` | `xdp_stage1_out_prog` | Chained inference Node A return redirect | 354 | 365 | 88 B | 9 |
+| `v1` | `xdp_stage2_prog` | Chained inference Node B Layer 2 + `XDP_TX` | 913 | 3,828 | 184 B | 75 |
+| `v2` | `xdp_v2_entry` | v2 entry, flow tracker, inline trigger, SipHash auth, dispatch | 6,924 | 17,152 | 232 B | 402 |
+| `v2` | `xdp_v2_layer1` | Stage 1 (`64 -> 32`, GELU LUT via `bpf_loop`) | 149 | 1,138 | 72 B | 34 |
+| `v2` | `xdp_v2_layer2` | Stage 2 (`32 -> 16` + pooled residual skip via `bpf_loop`) | 167 | 723 | 64 B | 36 |
+| `v2` | `xdp_v2_layer3` | Stage 3 (`16 -> 8` + Softmax + swarm/FIB/fallback terminal) | 4,160 | 18,282 | 360 B | 257 |
+| `plugins` | `mod_entropy_probe` | Byte histogram + entropy scorer + kernel threshold adapt | 1,155 | 3,602 | 168 B | 170 |
+| `plugins` | `mod_xor_cipher` | Keyed XOR stream transform + 64-bit FNV-1a hash | 1,028 | 1,690 | 152 B | 47 |
+| `plugins` | `mod_pattern_guard` | Dual-signature 4-byte DPI + optional `XDP_DROP` + adapt | 1,199 | 3,086 | 168 B | 173 |
+| `plugins` | `mod_latency_beacon` | Kernel `ktime_ns`, SMP CPU ID, `ifindex`, hit counter | 989 | 1,486 | 120 B | 14 |
+
+## BPF Map Inventory
+
+### v1 Maps (`bpf/xdp_nn.c`)
+- `model_map` (`ARRAY`, 2 × `struct nn_model`): double-buffered v1 weights.
+- `active_map` (`ARRAY`, 1 × `struct active_cfg`): active slot (`0|1`) + ringbuf telemetry toggle.
+- `chain_map` (`ARRAY`, 1 × `struct chain_cfg`): L2/L3 routing metadata for 2-node chained inference.
+- `dedup_map` (`HASH`, 4,096 × `struct peer_state`): `(src_ip, src_port)` hybrid dedup/replay cache.
+- `stats_map` (`PERCPU_ARRAY`, 9 × `u64`): lock-free per-CPU datapath counters.
+- `events_rb` (`RINGBUF`, 256 KiB): 32-byte `syn_event` stream.
+- `offload_model_map` (`ARRAY`, 1 × `struct nn_model`): dedicated hardware-offloadable weight map.
+
+### v2 & Plugin Maps (`bpf/xdp_v2.c`, shared into `bpf/xdp_plugins.c` via `MapReplacements`)
+- `v2_model_map` (`ARRAY`, 16 × 2,928 B `struct v2_model`): 8 models × 2 atomic double-buffered slots.
+- `v2_ctrl_map` (`ARRAY`, 8 × `struct v2_model_ctrl`, shared with plugins): `active_slot`, `policy_mask`, `update_seq`, `inline_enforce`, `eval_stride`, `conf_threshold`, `inline_model_id`, and 128-bit SipHash key `(auth_k0, auth_k1)`.
+- `v2_lut_map` (`ARRAY`, 1 × `struct v2_luts`): 256-entry `act_lut` (quantized GELU) + 256-entry `exp_lut` (Softmax).
+- `v2_scratch_map` (`PERCPU_ARRAY`, 1 × `struct v2_scratch`): zero-contention per-CPU bridge across tail-called MLP stages.
+- `v2_progs` (`PROG_ARRAY`, 4): tail-call table (`0=L1`, `1=L2`, `2=L3`).
+- `v2_plugins` (`PROG_ARRAY`, 8): runtime hot-pluggable eBPF kernel module slots (`0..7`).
+- `v2_plugin_cfg_map` (`ARRAY`, 8 × `struct v2_plugin_cfg`, shared with plugins): `active`, `param0..2`, `hits`, `anomaly_hits`, `ewma_score`, `last_score`, `adapt_thresh`, `adapt_step`, `adapt_events`.
+- `v2_peer_map` (`ARRAY`, 8 × `struct v2_peer_route`): peer IPv4/port, `use_fib` flag, optional fallback MACs for `OP_SWARM_FORWARD`.
+- `v2_flow_map` (`HASH`, 4,096 × `struct v2_flow_state`): per-source-IP temporal flow features and cached autonomous verdicts.
+- `v2_stats_map` (`PERCPU_ARRAY`, 21 × `u64`): lock-free per-CPU counters (`rx_valid` through `fib_fallback`).
+- `v2_events_rb` (`RINGBUF`, 256 KiB): 32-byte `v2_event` telemetry stream.
+- `v2_swarm_rb` (`RINGBUF`, 512 KiB): 216-byte `v2_swarm_event` dispatch stream to `swarm-node`.
+- `v2_fwd_rb` (`RINGBUF`, 256 KiB): 280-byte `v2_fwd_fallback` zero-drop cold-ARP queue to `swarm-node`.
+
+## Security & Cryptographic Boundaries
+
+1. **Full-Frame Request Authentication**: Every mutating or privileged v2 opcode (`OP_WEIGHT_DELTA`, `OP_POLICY_SET`, `OP_FLOW_RESET`, `OP_SWARM_INTENT`, `OP_PLUGIN_EXEC`, `OP_SWARM_FORWARD`) carries an 8-byte SipHash-2-4 MAC in `body[0..7]` computed over all 256 bytes (`seq BE || opcode || model_id || batch_len || 0 || body[8..255]`) plus a strictly monotonic `update_seq`/`task_seq` anti-replay counter verified inside XDP.
+2. **End-to-End Return-Path Authentication**: XDP signs replies (`OP_SWARM_INTENT`, `OP_PLUGIN_EXEC`, and `OP_SWARM_FORWARD`) with a 32-byte SipHash-2-4 MAC in `body[24..31]`. `swarm-node` signs 264-byte `SwarmResult` return datagrams with SipHash-2-4 over bytes `[0..255]`, and `Coordinator` enforces an O(1)-memory 256-bit sliding replay window per node.
+3. **Peer Mesh Authentication**: Every `"SYNK"` peer datagram (KV replication, quorum locks, digest gossip, snapshot pulls, and multi-KB blob chunks) is authenticated with SipHash-2-4; invalid MACs are dropped and counted in `auth_rejected`.
+4. **Curated Plugin Surface & Sandboxed Actuation**: Dynamic plugins load strictly from the compile-time verified CO-RE ELF catalog (`xdpplug_bpfel.o`) by name rather than executing untrusted external ELF bytes off the wire, and filesystem actuators enforce strict canonical-path containment under `--root`.

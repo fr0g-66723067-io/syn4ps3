@@ -1,0 +1,162 @@
+# syn4ps3 CLI, MCP & Operations Reference
+
+This guide documents all **27 CLI subcommands**, all **14 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, and the verification/benchmark harnesses.
+
+---
+
+## 1. Prerequisites & Build
+
+- **OS / Kernel**: Linux 7.0+ with BTF (`/sys/kernel/btf/vmlinux`) and `CAP_BPF` / `CAP_NET_ADMIN` (root for XDP attach and kernel verifier checks).
+- **Toolchain**: `go` 1.27+, `clang` (with BPF target), `bpftool`, `ip` (iproute2), `tc` (for chaos tests). No external `libbpf-dev` package is required (`bpf/bpf_compat.h` + `bpf/vmlinux.h` are self-contained).
+
+```bash
+make generate   # dumps bpf/vmlinux.h and runs go generate ./internal/bpf (v1/v2/plugins)
+make build      # runs make generate and builds bin/syn4ps3
+make train      # trains & quantizes v1 4-class MLP -> testdata/weights_trained.json
+make v2-train   # trains & quantizes v2 8-class, flow-calibrated, and swarm latent-router MLPs
+make verify     # Clang Static Analyzer + UBSan/ASan (v1+v2) + kernel verifier audit (14 progs)
+make clean      # removes bin/, bpf/vmlinux.h, and generated bpf2go artifacts
+```
+
+---
+
+## 2. Complete CLI Subcommand Reference (27 Subcommands)
+
+### v1 Compact XDP Engine (UDP `:9999`, `"SYN4"`)
+
+| Subcommand | Key Flags | Purpose |
+| --- | --- | --- |
+| `serve` | `--iface`, `--mode` (`generic\|driver\|offload\|auto`), `--weights`, `--pin-dir` (`/sys/fs/bpf/syn4ps3`), `--telemetry` (`true`) | Attach v1 XDP MLP (`xdp_nn_prog` or `xdp_nn_offload_prog` in `offload` mode) |
+| `serve-stage1` | `--in-iface`, `--out-iface`, `--mode`, `--weights`, `--pin-dir`, `--telemetry`, `--local-in-ip`, `--local-out-ip`, `--next-ip`, `--next-mac`, `--client-mac` | Attach chained 2-node inference Stage 1 (Node A: Layer 1 + `bpf_redirect`) |
+| `serve-stage2` | `--iface`, `--mode`, `--weights`, `--pin-dir`, `--telemetry` | Attach chained 2-node inference Stage 2 (Node B: Layer 2 + `XDP_TX`) |
+| `serve-udp` | `--listen` (`0.0.0.0:9999`), `--weights` | Userspace UDP baseline server implementing identical `"SYN4"` semantics for benchmarking |
+| `stub` | `--iface`, `--mode` (`driver\|generic\|auto`), `--ready-file` | Attach minimal 2-instruction `xdp_pass_prog` stub on peer `veth` to unlock native `XDPDriverMode` |
+| `send` | `--addr`, `--input` (16 comma-separated `int8`), `--samples`, `--seq`, `--local-port`, `--timeout`, `--retries`, `--weights` | Send v1 inference frame(s) and optionally assert bit-exact parity against Go reference MLP |
+| `bench` | `--addr`, `--count` (`2000`), `--warmup` (`100`), `--workers` (`1`), `--timeout`, `--retries`, `--input`, `--weights`, `--label` | Measure v1 throughput (pps) and p50/p95/p99 latency |
+| `train` | `--seed` (`1337`), `--epochs` (`250`), `--out-weights`, `--out-samples` | Train and INT8-quantize v1 4-class telemetry MLP (`benign_web`, `burst_ddos`, `port_scan`, `exfil_tunnel`) |
+| `swap` | `--pin-dir`, `--weights` | Atomically hot-swap v1 weights into inactive slot and flip `active_map[0]` |
+| `stats` | `--pin-dir`, `--json` | Read per-CPU v1 counters and composite `(src_ip, src_port)` peer dedup cache |
+| `watch` | `--pin-dir`, `--count`, `--timeout`, `--json` | Stream 32-byte `events_rb` telemetry events asynchronously (text or NDJSON) |
+| `probe` | `--iface`, `--json` | Probe NIC drivers for `XDP_FLAGS_HW_MODE` SmartNIC offload support |
+| `verify` | `--json` | Audit `.BTF`/`.BTF.ext` metadata, zero float ops, and Linux kernel verifier proofs across all **14 eBPF programs** |
+
+### v2 Scalable Tail-Call Engine (UDP `:9998`, `"SYN5"`)
+
+| Subcommand | Key Flags | Purpose |
+| --- | --- | --- |
+| `v2-train` | `--seed` (`2026`), `--epochs` (`200`), `--out-weights`, `--out-samples` | Train & INT8-quantize v2 8-class residual GELU MLP (`benign_web`, `burst_ddos`, `port_scan`, `exfil_tunnel`, `dns_amp`, `c2_beacon`, `lateral_smb`, `crypto_miner`) |
+| `v2-train-flow` | `--seed` (`4242`), `--epochs` (`220`), `--out-weights` | Train flow-calibrated v2 model matched to `v2_flow_to_features` live extractor |
+| `v2-train-swarm` | `--seed` (`7777`), `--epochs` (`200`), `--out-weights` | Train 8-action swarm latent-intent router (`testdata/v2_swarm_model.json`) |
+| `v2-serve` | `--iface`, `--mode` (`driver`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key`, `--pin-dir` | Attach 4-stage tail-called v2 XDP engine with up to 3 initial models and inline defense policy |
+| `v2-send` | `--addr`, `--op` (`infer\|batch\|policy\|flow\|ping\|stats\|delta\|policy-set\|flow-reset`), `--model-id`, `--samples`, `--sample-idx`, `--batch-len`, `--weights`, `--target-ip`, `--auth-key`, `--update-seq`, `--neuron`, `--bias-delta`, `--weight-delta`, `--policy-mask`, `--inline-enforce`, `--eval-stride`, `--conf-threshold`, `--inline-model-id`, `--timeout`, `--retries` | Execute any v2 inference, telemetry, or SipHash-2-4 authenticated control opcode |
+| `v2-swap` | `--pin-dir`, `--model-id`, `--weights` | Atomically hot-swap a full 2,928-byte v2 model into inactive slot and flip `v2_ctrl_map[model_id]` |
+| `v2-stats` | `--pin-dir` | Print aggregated per-CPU v2 counters (`rx_valid`, `tx_ok`, `policy_drop`, `inline_allow`, `inline_drop`, `tail_calls`, `weight_upd`, `policy_set`, `flow_reset`, `auth_fail`, `flow_pkts`, `ring_emit`, `ring_drop`, `xdp_fwd`, `fib_hit`, `fib_fb`, `err`) |
+| `v2-flows` | `--pin-dir`, `--json` | Enumerate all live tracked flows in `v2_flow_map` with EWMA stats and cached `ALLOW`/`DROP` verdicts |
+| `v2-watch` | `--pin-dir`, `--count`, `--timeout`, `--json` | Stream 32-byte `v2_events_rb` events asynchronously |
+| `v2-adapt` | `--pin-dir`, `--addr`, `--auth-key`, `--model-id`, `--trigger-action` (`inline_drop`), `--target-neuron`, `--bias-delta`, `--start-update-seq`, `--max-updates`, `--timeout` | Closed-loop Observe(`v2_events_rb`) -> Decide -> Act(SipHash `OP_WEIGHT_DELTA`) controller |
+| `v2-bench` | `--addr`, `--count` (`1000`), `--warmup` (`50`), `--batch-len` (`1..4`), `--samples`, `--label` | Benchmark v2 throughput (`pps`, `infer/s`, `MMAC/s`) and p50/p95/p99 latency |
+
+### Swarm Actuators & MCP LLM Bridge
+
+| Subcommand | Key Flags | Purpose |
+| --- | --- | --- |
+| `swarm-node` | `--id`, `--iface`, `--mode` (`driver`), `--swarm-model`, `--infer-model`, `--root` (strict FS sandbox), `--conf-threshold` (`60`), `--auth-key`, `--pin-dir`, `--sync-listen` (`ip:9997`), `--peers` (`id=ip:port,...`), `--fwd-peers` (`slot=ip:port[@fallback_mac],...`), `--auto-adapt` | Run a full XDP neural swarm worker node: XDP router + dynamic plugins + `v2_swarm_rb` actuator + `v2_fwd_rb` cold-ARP fallback + `SYNK` KV/lock/blob peer mesh + optional unattended `--auto-adapt` |
+| `swarm-exec` | `--nodes` (`name=ip:port,...`), `--action`, `--key`, `--value`, `--subop`, `--auth-key`, `--timeout` | One-shot CLI fan-out of a SipHash-authenticated binary `OP_SWARM_INTENT` across swarm nodes |
+| `mcp-serve` | `--nodes` (`name=ip:port,...`), `--auth-key`, `--timeout` (`500ms`), `--retries` (`2`) | Run the **MCP JSON-RPC 2.0 stdio server** exposing all 14 swarm tools to any MCP-compatible LLM |
+
+---
+
+## 3. MCP JSON-RPC 2.0 Tool Reference (`syn4ps3 mcp-serve`, 14 Tools)
+
+`mcp-serve` implements MCP protocol version `2024-11-05` (`serverInfo.name = "syn4ps3-xdp-swarm"`, `version = "2.0.0"`) over newline-delimited JSON-RPC 2.0 on `stdin`/`stdout`.
+
+| # | Tool Name | Required Args | Optional Args | Behavior |
+| :---: | --- | --- | --- | --- |
+| 1 | `swarm_ping` | — | `nodes` | Direct kernel `XDP_TX` liveness ping returning RTT, `active_slot`, `kernel_ns` |
+| 2 | `swarm_dispatch_latent` | `action` or `latent_vec` | `nodes`, `key`, `value`, `subop`, `model_id` | Dispatch raw 64-D `int8` latent embedding + binary TLV operand via signed `OP_SWARM_INTENT` |
+| 3 | `swarm_fs_op` | `op` (`write\|read\|stat\|list`) | `nodes`, `path`, `content` | Atomic sandboxed FS operations across nodes; blocks absolute & `../` escapes (`status=1`) |
+| 4 | `swarm_sys_metrics` | — | `nodes` | Harvest real Linux `/proc` metrics quantized into 64-D `int8` `state_vec` + 20B summary |
+| 5 | `swarm_kv` | `op` (`get\|put\|del\|digest`) | `nodes`, `key`, `value` | Replicated LWW binary KV (`SYNK`) or cluster convergence digest + GC/anti-entropy telemetry |
+| 6 | `swarm_latent_relay` | `source_node`, `target_node` | `source_action` (`sys_metrics`), `path`, `target_model` (`1`) | Zero-prose model-to-model relay: pipes `source_node`'s 64-D `state_vec` into `target_node`'s XDP MLP |
+| 7 | `swarm_plugin_load` | `slot` (`0..7`), `module` | `nodes`, `param0`, `param1`, `param2`, `adapt_thresh`, `adapt_step` | Live hot-plug a verified CO-RE eBPF module into `v2_plugins[slot]` without detaching XDP |
+| 8 | `swarm_plugin_unload` | `slot` (`0..7`) | `nodes` | Live unload eBPF module from `v2_plugins[slot]` |
+| 9 | `swarm_plugin_exec` | `slot` (`0..7`) | `nodes`, `payload`, `payload_hex` | Execute hot-plugged kernel module directly in XDP via signed `OP_PLUGIN_EXEC` |
+| 10 | `swarm_lock` | `op` (`acquire\|release\|status`), `lock` | `nodes`, `ttl_ms` (`5000`), `token` | Distributed quorum lease lock with strictly monotonic fencing tokens across `SYNK` mesh |
+| 11 | `swarm_plugin_telemetry` | — | `nodes` | Read live kernel plugin counters (`hits`, `anomaly_hits`, `ewma_score`, `adapt_events`) + model `active_slot`, `conf_threshold`, `micro_updates` |
+| 12 | `swarm_adapt` | — | `nodes`, `mode` (`config\|apply`), `slot`, `adapt_thresh`, `adapt_step`, `target_class`, `bias_delta`, `conf_step` | Configure in-kernel plugin adaptation thresholds or run a lock-coordinated atomic double-buffered online micro-update |
+| 13 | `swarm_kernel_forward` | `source_node`, `target_node` | `peer_slot` (`0`), `source_model` (`0`), `target_model` (`1`), `action`, `latent_vec` | Zero-copy XDP-to-XDP 2-node neural forwarding via Linux 7.0 `bpf_fib_lookup` (L2 & strict `rp_filter=1` L3) with cold-ARP zero-drop fallback |
+| 14 | `swarm_blob_sync` | `source_node`, `kind` (`model\|file`) | `model_id` (`0`), `path` | Stream multi-KB sandboxed file (up to 64 KiB) or live 2,928-byte `v2_model` over signed `SYNK` chunks with SHA-256 verification and atomic hot-swap |
+
+### Example MCP Client Configuration
+
+```json
+{
+  "mcpServers": {
+    "syn4ps3-swarm": {
+      "command": "/path/to/syn4ps3/bin/syn4ps3",
+      "args": [
+        "mcp-serve",
+        "--nodes", "n1=10.99.7.2:9998,n2=10.99.8.2:9998",
+        "--auth-key", "000102030405060708090a0b0c0d0e0f"
+      ]
+    }
+  }
+}
+```
+
+### Example MCP JSON-RPC Calls
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"swarm_plugin_load","arguments":{"nodes":["n1"],"slot":1,"module":"mod_pattern_guard","param0":2135247942,"param1":0,"param2":1297780736,"adapt_thresh":3,"adapt_step":16}}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"swarm_kernel_forward","arguments":{"source_node":"n1","target_node":"n2","peer_slot":0,"source_model":0,"target_model":1,"action":"sys_metrics"}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"swarm_lock","arguments":{"nodes":["n1"],"op":"acquire","lock":"deploy-weights","ttl_ms":5000}}}
+{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"swarm_blob_sync","arguments":{"source_node":"n1","kind":"model","model_id":0}}}
+```
+
+---
+
+## 4. Dynamic eBPF Plugin Parameters Reference
+
+| Module | `param0` | `param1` | `param2` | Returned Fields (`swarm_plugin_exec`) |
+| --- | --- | --- | --- | --- |
+| `mod_entropy_probe` | High-entropy cutoff (`1..255`, default `180`) | — | — | `entropy_score`, `high_entropy`, `adapt_triggered`, `len`, `printable`, `highbit`, `zeros`, `transitions` |
+| `mod_xor_cipher` | 8-bit XOR key (`1..255`, default `0x5A`) | — | — | `xor_key`, `len`, `fnv64_hex`, `transformed_hex` |
+| `mod_pattern_guard` | Primary 4-byte BE signature (default `0x7f454c46` `\x7fELF`) | `0`=report only, `1`=`XDP_DROP` on match | Secondary 4-byte BE signature (`0`=disabled, e.g. `0x4d5a9000` `MZ\x90\x00`) | `matched`, `adapt_triggered`, `sig_mask` (`1\|2\|3`), `matches`, `first_offset`, `signature_hex`, `signature2_hex` |
+| `mod_latency_beacon` | — | — | — | `ktime_ns`, `cpu_id`, `ingress_ifindex`, `hits` |
+
+---
+
+## 5. Verification, Testing & Measured Performance
+
+### Test & Benchmark Targets (`Makefile`)
+
+| Target | Privilege | What It Verifies |
+| --- | :---: | --- |
+| `make verify` | `sudo` | Clang Static Analyzer + UBSan/ASan (120k v1 trials + 26.88M v2 MACs + 256B/32B SipHash) + kernel verifier audit across all 14 CO-RE eBPF programs |
+| `make test` | User | Unprivileged Go `-race` unit tests (`wire`, `nn`, `client`, `swarm` including 3-peer `SYNK` locking, bucketed anti-entropy, GC sweep, GC-watermark anti-resurrection, and coordinator forgery/replay rejection) |
+| `make test-bpf` | `sudo` | Kernel `BPF_PROG_TEST_RUN` suite for v1 and v2 tail-call MLPs, SipHash tampering/replay, and signed XDP reply MACs |
+| `make test-e2e` | `sudo` | [scripts/test_netns.sh](../scripts/test_netns.sh): v1 native `XDPDriverMode`, dedup/replay, 50% loss retry, atomic swap, ringbuf `watch` |
+| `make test-chain` | `sudo` | [scripts/test_chain.sh](../scripts/test_chain.sh): v1 3-netns 2-node chained inference (`bpf_redirect` + `XDP_TX`) |
+| `make test-offload` | `sudo` | [scripts/test_offload.sh](../scripts/test_offload.sh): NIC capability probe + Linux `netdevsim` `xdpoffload` verification |
+| `make test-v2` | `sudo` | [scripts/test_v2_netns.sh](../scripts/test_v2_netns.sh): v2 3-layer MLP, 4× batching, SipHash control ops, live port-scan autonomous `XDP_DROP`, closed-loop `v2-adapt`, throughput benchmark |
+| `make test-swarm` | `sudo` | [scripts/test_swarm.sh](../scripts/test_swarm.sh): native `XDPDriverMode` 3-netns 14-tool MCP bridge, cold-ARP zero-drop (`retries=0`), zero-copy XDP forward, unattended `--auto-adapt`, dual-sig DPI, 4 KiB file & 2,928B model sync, 30% `tc netem` chaos |
+| `make test-swarm-l3` | `sudo` | [scripts/test_swarm_l3_routed.sh](../scripts/test_swarm_l3_routed.sh): 4-netns 3-subnet **strict `rp_filter=1`** routed L3 `bpf_fib_lookup` forward + cross-subnet `SYNK` KV & quorum locking |
+| `make bench-e2e` | `sudo` | [scripts/bench_netns.sh](../scripts/bench_netns.sh): v1 driver/generic XDP (+/- ringbuf) vs userspace UDP server |
+| `make test-all` | `sudo` | Complete verification + unit + BPF + all E2E + benchmark pipeline |
+
+### Measured Linux 7.0 Performance Summary (veth `XDPDriverMode`, single worker)
+
+| Workload | Measured Throughput / Latency | Notes |
+| --- | --- | --- |
+| v1 `16->8->4` MLP (`XDPDriverMode`) | ~66,666 pps (>3× userspace UDP) | Single worker, `xdp_pass_prog` peer stub |
+| v2 `64->32->16->8` MLP (`batch=1`) | 42,300–46,700 infer/s (114–125 MMAC/s), `p50=18–20 µs` | 2,688 MACs / packet across 4 tail-called stages |
+| v2 `64->32->16->8` MLP (`batch=4`) | 73,900–90,173 infer/s (199–242 MMAC/s), `p50=38–47 µs` | 10,752 MACs / packet across 12 tail calls |
+| `swarm_ping` (direct `XDP_TX`) | 34–57 µs RTT | Answered directly inside `xdp_v2_entry` |
+| `swarm_kernel_forward` (L2 bridge, FIB) | 69–87 µs median RTT | 2-node 6-layer neural hop; **8–13× faster** than userspace `swarm_latent_relay` (677–910 µs) |
+| `swarm_kernel_forward` (3-subnet L3, strict `rp_filter=1`) | 93–113 µs median RTT | Zero static MACs; live Linux 7.0 `bpf_fib_lookup()` |
+| Cold-ARP packet #1 (`v2_fwd_rb`, `retries=0`) | 370 µs (packet #1) -> 117 µs (packet #2+) | Zero packet drops; ARP auto-warmed on packet #1 |
+
+### Operational Troubleshooting Notes
+- **`ip netns exec` and `bpffs`**: Entering a mount-namespaced `netns` can hide host `/sys/fs/bpf`. All E2E scripts mount a private `bpffs` under `/run/syn4ps3-*-bpffs-$$` and clean it up on exit.
+- **Native `XDPDriverMode` on `veth`**: Linux requires an XDP program on *both* ends of a `veth` pair for driver-mode `XDP_TX`; run `syn4ps3 stub --iface <peer-veth> --mode driver` on the peer side.
+- **Monotonic Anti-Replay on Coordinator Restarts**: `Coordinator` seeds `taskSeq` from a millisecond wall-clock counter so restarted MCP sessions stay strictly ahead of XDP's per-node `update_seq`. If manually invoking `v2-send` across multiple commands, pass increasing `--update-seq` values.
