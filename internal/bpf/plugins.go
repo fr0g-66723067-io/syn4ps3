@@ -30,6 +30,7 @@ type PluginSlotTelemetry struct {
 	Active      bool   `json:"active"`
 	Param0      uint32 `json:"param0"`
 	Param1      uint32 `json:"param1"`
+	Param2      uint32 `json:"param2,omitempty"`
 	Hits        uint32 `json:"hits"`
 	AnomalyHits uint32 `json:"anomaly_hits"`
 	EWMAScore   uint32 `json:"ewma_score"`
@@ -112,18 +113,25 @@ func (r *V2Runner) LoadPluginWithAdapt(slot uint32, moduleName string, param0, p
 		AdaptThresh: adaptThresh,
 		AdaptStep:   adaptStep,
 	}
+
+	r.plugMu.Lock()
+	var prevCfg xdpv2V2PluginCfg
+	_ = r.objs.V2PluginCfgMap.Lookup(&slot, &prevCfg)
+
 	if err := r.objs.V2PluginCfgMap.Update(&slot, &cfg, ebpf.UpdateAny); err != nil {
-		prog.Close()
+		r.plugMu.Unlock()
+		_ = prog.Close()
 		return fmt.Errorf("update v2_plugin_cfg_map[%d]: %w", slot, err)
 	}
 
 	fd := uint32(prog.FD())
 	if err := r.objs.V2Plugins.Update(&slot, &fd, ebpf.UpdateAny); err != nil {
-		prog.Close()
+		_ = r.objs.V2PluginCfgMap.Update(&slot, &prevCfg, ebpf.UpdateAny)
+		r.plugMu.Unlock()
+		_ = prog.Close()
 		return fmt.Errorf("install plugin %q into v2_plugins[%d]: %w", moduleName, slot, err)
 	}
 
-	r.plugMu.Lock()
 	old := r.plugins[slot]
 	r.plugins[slot] = prog
 	r.plugMu.Unlock()
@@ -163,6 +171,7 @@ func (r *V2Runner) PluginTelemetry(modelID uint8) ([]PluginSlotTelemetry, ModelR
 			Active:      cfg.Active != 0,
 			Param0:      cfg.Param0,
 			Param1:      cfg.Param1,
+			Param2:      cfg.Param2,
 			Hits:        cfg.Hits,
 			AnomalyHits: cfg.AnomalyHits,
 			EWMAScore:   cfg.EwmaScore >> 8,
@@ -178,11 +187,24 @@ func (r *V2Runner) PluginTelemetry(modelID uint8) ([]PluginSlotTelemetry, ModelR
 	if err := r.objs.V2CtrlMap.Lookup(&mid, &ctrl); err != nil {
 		return nil, ModelRuntimeState{}, fmt.Errorf("lookup v2_ctrl_map[%d]: %w", mid, err)
 	}
+	confTh := ctrl.ConfThreshold
+	updSeq := ctrl.UpdateSeq
+	if r.objs.V2RuntimeMap != nil {
+		var rt xdpv2V2RuntimeState
+		if err := r.objs.V2RuntimeMap.Lookup(&mid, &rt); err == nil {
+			if rt.DynConfThresh > confTh {
+				confTh = rt.DynConfThresh
+			}
+			if rt.LastSeq > updSeq {
+				updSeq = rt.LastSeq
+			}
+		}
+	}
 	st := ModelRuntimeState{
 		ModelID:       uint8(mid),
 		ActiveSlot:    ctrl.ActiveSlot & 1,
-		ConfThreshold: ctrl.ConfThreshold,
-		UpdateSeq:     ctrl.UpdateSeq,
+		ConfThreshold: confTh,
+		UpdateSeq:     updSeq,
 		InlineEnforce: ctrl.InlineEnforce != 0,
 		PolicyMask:    ctrl.PolicyMask,
 	}
@@ -226,7 +248,13 @@ func (r *V2Runner) ApplyMicroUpdate(modelID, neuron uint8, w3Delta [nn.V2H2Dim]i
 		}
 		m.W3[neuron][j] = int8(nw)
 	}
-	m.B3[neuron] += b3Delta
+	bSum := int64(m.B3[neuron]) + int64(b3Delta)
+	if bSum < -2147483648 {
+		bSum = -2147483648
+	} else if bSum > 2147483647 {
+		bSum = 2147483647
+	}
+	m.B3[neuron] = int32(bSum)
 
 	if err := r.objs.V2ModelMap.Update(&nextIdx, &m, ebpf.UpdateAny); err != nil {
 		return 0, 0, fmt.Errorf("write inactive v2_model_map[%d]: %w", nextIdx, err)
@@ -344,35 +372,64 @@ func (r *V2Runner) HotSwapModelRaw(modelID uint8, raw []byte) (uint32, error) {
 	var m xdpv2V2Model
 	for h := 0; h < nn.V2H1Dim; h++ {
 		for i := 0; i < wire.V2InDim; i++ {
-			b, _ := rd.ReadByte()
+			b, err := rd.ReadByte()
+			if err != nil {
+				return 0, fmt.Errorf("decode W1[%d][%d]: %w", h, i, err)
+			}
 			m.W1[h][i] = int8(b)
 		}
 	}
 	for h := 0; h < nn.V2H1Dim; h++ {
-		_ = binary.Read(rd, binary.LittleEndian, &m.B1[h])
+		if err := binary.Read(rd, binary.LittleEndian, &m.B1[h]); err != nil {
+			return 0, fmt.Errorf("decode B1[%d]: %w", h, err)
+		}
 	}
 	for j := 0; j < nn.V2H2Dim; j++ {
 		for h := 0; h < nn.V2H1Dim; h++ {
-			b, _ := rd.ReadByte()
+			b, err := rd.ReadByte()
+			if err != nil {
+				return 0, fmt.Errorf("decode W2[%d][%d]: %w", j, h, err)
+			}
 			m.W2[j][h] = int8(b)
 		}
 	}
 	for j := 0; j < nn.V2H2Dim; j++ {
-		_ = binary.Read(rd, binary.LittleEndian, &m.B2[j])
+		if err := binary.Read(rd, binary.LittleEndian, &m.B2[j]); err != nil {
+			return 0, fmt.Errorf("decode B2[%d]: %w", j, err)
+		}
 	}
 	for o := 0; o < wire.V2OutDim; o++ {
 		for j := 0; j < nn.V2H2Dim; j++ {
-			b, _ := rd.ReadByte()
+			b, err := rd.ReadByte()
+			if err != nil {
+				return 0, fmt.Errorf("decode W3[%d][%d]: %w", o, j, err)
+			}
 			m.W3[o][j] = int8(b)
 		}
 	}
 	for o := 0; o < wire.V2OutDim; o++ {
-		_ = binary.Read(rd, binary.LittleEndian, &m.B3[o])
+		if err := binary.Read(rd, binary.LittleEndian, &m.B3[o]); err != nil {
+			return 0, fmt.Errorf("decode B3[%d]: %w", o, err)
+		}
 	}
-	_ = binary.Read(rd, binary.LittleEndian, &m.Shift1)
-	_ = binary.Read(rd, binary.LittleEndian, &m.Shift2)
-	_ = binary.Read(rd, binary.LittleEndian, &m.Shift3)
-	_ = binary.Read(rd, binary.LittleEndian, &m.Flags)
+	if err := binary.Read(rd, binary.LittleEndian, &m.Shift1); err != nil {
+		return 0, fmt.Errorf("decode Shift1: %w", err)
+	}
+	if err := binary.Read(rd, binary.LittleEndian, &m.Shift2); err != nil {
+		return 0, fmt.Errorf("decode Shift2: %w", err)
+	}
+	if err := binary.Read(rd, binary.LittleEndian, &m.Shift3); err != nil {
+		return 0, fmt.Errorf("decode Shift3: %w", err)
+	}
+	if err := binary.Read(rd, binary.LittleEndian, &m.Flags); err != nil {
+		return 0, fmt.Errorf("decode Flags: %w", err)
+	}
+	if m.Shift1 > nn.V2MaxShift || m.Shift2 > nn.V2MaxShift || m.Shift3 > nn.V2MaxShift {
+		return 0, fmt.Errorf("raw v2_model shifts (%d,%d,%d) exceed max %d", m.Shift1, m.Shift2, m.Shift3, nn.V2MaxShift)
+	}
+	if (m.Flags &^ (nn.V2FlagGELULUT | nn.V2FlagResidual)) != 0 {
+		return 0, fmt.Errorf("raw v2_model has unknown flags 0x%x", m.Flags)
+	}
 
 	r.plugMu.Lock()
 	defer r.plugMu.Unlock()
@@ -399,18 +456,24 @@ func (r *V2Runner) UnloadPlugin(slot uint32) error {
 	if slot >= wire.V2MaxPlugins {
 		return fmt.Errorf("plugin slot %d out of range [0..%d]", slot, wire.V2MaxPlugins-1)
 	}
-	_ = r.objs.V2Plugins.Delete(&slot)
-	zeroCfg := xdpv2V2PluginCfg{}
-	_ = r.objs.V2PluginCfgMap.Update(&slot, &zeroCfg, ebpf.UpdateAny)
-
 	r.plugMu.Lock()
+	var firstErr error
+	if err := r.objs.V2Plugins.Delete(&slot); err != nil && !os.IsNotExist(err) {
+		firstErr = fmt.Errorf("delete v2_plugins[%d]: %w", slot, err)
+	}
+	zeroCfg := xdpv2V2PluginCfg{}
+	if err := r.objs.V2PluginCfgMap.Update(&slot, &zeroCfg, ebpf.UpdateAny); err != nil && firstErr == nil {
+		firstErr = fmt.Errorf("clear v2_plugin_cfg_map[%d]: %w", slot, err)
+	}
 	old := r.plugins[slot]
 	r.plugins[slot] = nil
 	r.plugMu.Unlock()
 	if old != nil {
-		return old.Close()
+		if err := old.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
-	return nil
+	return firstErr
 }
 
 // VerifyPluginsAll audits CO-RE BTF metadata and kernel verifier proof stats for all 4 plugin modules.
@@ -446,7 +509,7 @@ func VerifyPluginsAll() (VerifyReport, error) {
 	sort.Strings(names)
 
 	var coll *ebpf.Collection
-	if os.Geteuid() == 0 {
+	if hasBPFVerifyCap() {
 		if err := rlimit.RemoveMemlock(); err != nil {
 			return rep, err
 		}
@@ -476,6 +539,12 @@ func VerifyPluginsAll() (VerifyReport, error) {
 			pr.MaxStatesPerInsn = parseMatchInt(reMaxStates, log)
 			pr.TotalStates = parseMatchInt(reTotalState, log)
 			pr.PeakStates = parseMatchInt(rePeakState, log)
+			for _, line := range splitLines(log) {
+				if reProcessed.MatchString(line) {
+					pr.VerifierStatsLine = line
+					break
+				}
+			}
 			if pr.StackDepthBytes > 512 {
 				return rep, fmt.Errorf("plugin %s stack %d > 512", name, pr.StackDepthBytes)
 			}

@@ -1,6 +1,7 @@
 package bench
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"sync"
@@ -10,6 +11,9 @@ import (
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
+
+// MaxWorkers caps concurrent benchmark UDP sockets to prevent FD exhaustion.
+const MaxWorkers = 256
 
 // Config controls a latency/throughput benchmark run.
 type Config struct {
@@ -39,11 +43,19 @@ type Result struct {
 
 // Run executes warmup + timed requests across cfg.Workers concurrent UDP sockets.
 func Run(cfg Config) (Result, error) {
+	return RunContext(context.Background(), cfg)
+}
+
+// RunContext executes warmup + timed requests honoring ctx cancellation and cancelling peers on first error.
+func RunContext(ctx context.Context, cfg Config) (Result, error) {
 	if cfg.Count <= 0 {
 		return Result{}, fmt.Errorf("count must be > 0")
 	}
 	if cfg.Workers <= 0 {
 		cfg.Workers = 1
+	}
+	if cfg.Workers > MaxWorkers {
+		return Result{}, fmt.Errorf("workers %d exceeds max %d", cfg.Workers, MaxWorkers)
 	}
 
 	var wantOut [wire.OutputLen]int8
@@ -58,18 +70,42 @@ func Run(cfg Config) (Result, error) {
 			return Result{}, fmt.Errorf("warmup dial: %w", err)
 		}
 		for i := 0; i < cfg.Warmup; i++ {
-			rep, err := wc.Send(cfg.Input)
+			rep, err := wc.SendContext(ctx, cfg.Input)
 			if err != nil {
-				wc.Close()
+				_ = wc.Close()
 				return Result{}, fmt.Errorf("warmup req %d: %w", i+1, err)
 			}
 			if cfg.RefModel != nil && rep.Output != wantOut {
-				wc.Close()
+				_ = wc.Close()
 				return Result{}, fmt.Errorf("warmup mismatch: got %v want %v", rep.Output, wantOut)
 			}
 		}
-		wc.Close()
+		if err := wc.Close(); err != nil {
+			return Result{}, fmt.Errorf("warmup close: %w", err)
+		}
 	}
+
+	// Pre-dial worker sockets so timing measures only wire inference, not socket setup.
+	activeWorkers := cfg.Workers
+	if activeWorkers > cfg.Count {
+		activeWorkers = cfg.Count
+	}
+	clients := make([]*client.Client, activeWorkers)
+	for w := 0; w < activeWorkers; w++ {
+		cl, err := client.Dial(cfg.Addr, cfg.Timeout, cfg.MaxRetries, 1)
+		if err != nil {
+			for j := 0; j < w; j++ {
+				_ = clients[j].Close()
+			}
+			return Result{}, fmt.Errorf("dial worker %d: %w", w, err)
+		}
+		clients[w] = cl
+	}
+	defer func() {
+		for _, cl := range clients {
+			_ = cl.Close()
+		}
+	}()
 
 	type workerOut struct {
 		rtts    []time.Duration
@@ -77,40 +113,35 @@ func Run(cfg Config) (Result, error) {
 		err     error
 	}
 
-	outs := make([]workerOut, cfg.Workers)
-	perWorker := cfg.Count / cfg.Workers
-	rem := cfg.Count % cfg.Workers
+	outs := make([]workerOut, activeWorkers)
+	perWorker := cfg.Count / activeWorkers
+	rem := cfg.Count % activeWorkers
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	var wg sync.WaitGroup
 	start := time.Now()
-	for w := 0; w < cfg.Workers; w++ {
+	for w := 0; w < activeWorkers; w++ {
 		n := perWorker
 		if w < rem {
 			n++
 		}
-		if n == 0 {
-			continue
-		}
 		wg.Add(1)
-		go func(idx, count int) {
+		go func(idx, count int, cl *client.Client) {
 			defer wg.Done()
-			cl, err := client.Dial(cfg.Addr, cfg.Timeout, cfg.MaxRetries, 1)
-			if err != nil {
-				outs[idx].err = err
-				return
-			}
-			defer cl.Close()
-
 			rtts := make([]time.Duration, 0, count)
 			retries := 0
 			for i := 0; i < count; i++ {
-				rep, err := cl.Send(cfg.Input)
+				rep, err := cl.SendContext(runCtx, cfg.Input)
 				if err != nil {
 					outs[idx].err = fmt.Errorf("worker %d req %d: %w", idx, i+1, err)
+					cancel()
 					return
 				}
 				if cfg.RefModel != nil && rep.Output != wantOut {
 					outs[idx].err = fmt.Errorf("worker %d mismatch: got %v want %v", idx, rep.Output, wantOut)
+					cancel()
 					return
 				}
 				rtts = append(rtts, rep.RTT)
@@ -118,10 +149,13 @@ func Run(cfg Config) (Result, error) {
 			}
 			outs[idx].rtts = rtts
 			outs[idx].retries = retries
-		}(w, n)
+		}(w, n, clients[w])
 	}
 	wg.Wait()
 	elapsed := time.Since(start)
+	if elapsed <= 0 {
+		elapsed = time.Nanosecond
+	}
 
 	allRTTs := make([]time.Duration, 0, cfg.Count)
 	totalRetries := 0
@@ -144,7 +178,7 @@ func Run(cfg Config) (Result, error) {
 
 	return Result{
 		Count:      len(allRTTs),
-		Workers:    cfg.Workers,
+		Workers:    activeWorkers,
 		TotalRetry: totalRetries,
 		Elapsed:    elapsed,
 		PPS:        float64(len(allRTTs)) / elapsed.Seconds(),

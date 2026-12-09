@@ -1,9 +1,11 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
@@ -21,8 +23,9 @@ type Reply struct {
 	RTT     time.Duration
 }
 
-// Client implements a lightweight stop-and-wait reliability layer over IPv4 UDP.
+// Client implements a concurrency-safe stop-and-wait reliability layer over IPv4 UDP.
 type Client struct {
+	mu         sync.Mutex
 	conn       *net.UDPConn
 	timeout    time.Duration
 	maxRetries int
@@ -78,28 +81,62 @@ func (c *Client) Close() error {
 // Send transmits input with the next monotonically increasing sequence number
 // (wrapping 0xFFFFFFFF -> 1 per RFC 1982 while reserving 0 as invalid).
 func (c *Client) Send(input [wire.PayloadLen]int8) (Reply, error) {
+	return c.SendContext(context.Background(), input)
+}
+
+// SendContext transmits input with the next sequence number, honoring ctx cancellation.
+func (c *Client) SendContext(ctx context.Context, input [wire.PayloadLen]int8) (Reply, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	seq := c.nextSeq
 	c.nextSeq++
 	if c.nextSeq == 0 {
 		c.nextSeq = 1
 	}
-	return c.SendSeq(seq, input)
+	return c.sendSeqLocked(ctx, seq, input)
 }
 
 // SendSeq transmits input using an explicit sequence number, retransmitting on
 // timeout up to maxRetries until an XDP_TX reply with ack == seq arrives.
 func (c *Client) SendSeq(seq uint32, input [wire.PayloadLen]int8) (Reply, error) {
+	return c.SendSeqContext(context.Background(), seq, input)
+}
+
+// SendSeqContext transmits input using an explicit sequence number, honoring ctx cancellation.
+func (c *Client) SendSeqContext(ctx context.Context, seq uint32, input [wire.PayloadLen]int8) (Reply, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sendSeqLocked(ctx, seq, input)
+}
+
+func (c *Client) sendSeqLocked(ctx context.Context, seq uint32, input [wire.PayloadLen]int8) (Reply, error) {
 	reqBytes := wire.NewRequest(seq, input).MarshalBinary()
 	buf := make([]byte, 256)
 	start := time.Now()
 
 	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return Reply{}, err
+		}
+		writeDeadline := time.Now().Add(c.timeout)
+		if dl, ok := ctx.Deadline(); ok && dl.Before(writeDeadline) {
+			writeDeadline = dl
+		}
+		if err := c.conn.SetWriteDeadline(writeDeadline); err != nil {
+			return Reply{}, fmt.Errorf("set write deadline: %w", err)
+		}
 		if _, err := c.conn.Write(reqBytes); err != nil {
 			return Reply{}, fmt.Errorf("udp write seq=%d attempt=%d: %w", seq, attempt, err)
 		}
 
 		deadline := time.Now().Add(c.timeout)
+		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+			deadline = dl
+		}
 		for {
+			if err := ctx.Err(); err != nil {
+				return Reply{}, err
+			}
 			if err := c.conn.SetReadDeadline(deadline); err != nil {
 				return Reply{}, fmt.Errorf("set read deadline: %w", err)
 			}
@@ -108,6 +145,9 @@ func (c *Client) SendSeq(seq uint32, input [wire.PayloadLen]int8) (Reply, error)
 			if err != nil {
 				var netErr net.Error
 				if errors.As(err, &netErr) && netErr.Timeout() {
+					if ctx.Err() != nil {
+						return Reply{}, ctx.Err()
+					}
 					break // retransmit on timeout
 				}
 				return Reply{}, fmt.Errorf("udp read seq=%d attempt=%d: %w", seq, attempt, err)

@@ -58,10 +58,10 @@ func DecodeEvent(raw []byte) (Event, error) {
 	if len(raw) < synEventSize {
 		return Event{}, fmt.Errorf("ringbuf record too short: got %d, want %d", len(raw), synEventSize)
 	}
-	ts := binary.LittleEndian.Uint64(raw[0:8])
+	ts := binary.NativeEndian.Uint64(raw[0:8])
 	srcIP := net.IPv4(raw[8], raw[9], raw[10], raw[11]).String()
-	seq := binary.LittleEndian.Uint32(raw[12:16])
-	ifidx := binary.LittleEndian.Uint32(raw[16:20])
+	seq := binary.NativeEndian.Uint32(raw[12:16])
+	ifidx := binary.NativeEndian.Uint32(raw[16:20])
 	// src_port is stored in network byte order (udp->source)
 	srcPort := binary.BigEndian.Uint16(raw[20:22])
 	act := raw[22]
@@ -109,9 +109,14 @@ func WatchEventsMap(ctx context.Context, rbMap *ebpf.Map, handler func(Event) bo
 	}
 	defer rd.Close()
 
+	stopCh := make(chan struct{})
+	defer close(stopCh)
 	go func() {
-		<-ctx.Done()
-		_ = rd.Close()
+		select {
+		case <-ctx.Done():
+			_ = rd.Close()
+		case <-stopCh:
+		}
 	}()
 
 	for {

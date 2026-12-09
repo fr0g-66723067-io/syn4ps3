@@ -27,25 +27,25 @@ const (
 	v2StageL2 uint32 = 1
 	v2StageL3 uint32 = 2
 
-	v2StatRxValid      uint32 = 0
-	v2StatTxOK         uint32 = 1
-	v2StatPolicyDrop   uint32 = 2
-	v2StatTailCalls    uint32 = 3
-	v2StatWeightUpdate uint32 = 4
-	v2StatAuthFail     uint32 = 5
-	v2StatFlowPackets  uint32 = 6
-	v2StatRingEmit     uint32 = 7
-	v2StatRingDrop     uint32 = 8
-	v2StatErr          uint32 = 9
-	v2StatInlineAllow  uint32 = 10
-	v2StatInlineDrop   uint32 = 11
-	v2StatPolicySet    uint32 = 12
-	v2StatFlowReset    uint32 = 13
-	v2StatSwarmDisp    uint32 = 14
-	v2StatSwarmRej     uint32 = 15
-	v2StatPluginCall   uint32 = 16
-	v2StatPluginMiss   uint32 = 17
-	v2StatXDPFwd       uint32 = 18
+	v2StatRxValid       uint32 = 0
+	v2StatTxOK          uint32 = 1
+	v2StatPolicyDrop    uint32 = 2
+	v2StatTailCalls     uint32 = 3
+	v2StatWeightUpdate  uint32 = 4
+	v2StatAuthFail      uint32 = 5
+	v2StatFlowPackets   uint32 = 6
+	v2StatRingEmit      uint32 = 7
+	v2StatRingDrop      uint32 = 8
+	v2StatErr           uint32 = 9
+	v2StatInlineAllow   uint32 = 10
+	v2StatInlineDrop    uint32 = 11
+	v2StatPolicySet     uint32 = 12
+	v2StatFlowReset     uint32 = 13
+	v2StatSwarmDisp     uint32 = 14
+	v2StatSwarmRej      uint32 = 15
+	v2StatPluginCall    uint32 = 16
+	v2StatPluginMiss    uint32 = 17
+	v2StatXDPFwd        uint32 = 18
 	v2StatFIBHit        uint32 = 19
 	v2StatFIBFallback   uint32 = 20
 	v2StatRingDropSwarm uint32 = 21
@@ -85,16 +85,16 @@ type V2FlowEntry struct {
 
 // V2Stats holds aggregated per-CPU counters for the v2 tail-call MLP engine.
 type V2Stats struct {
-	RxValid      uint64 `json:"rx_valid"`
-	TxOK         uint64 `json:"tx_ok"`
-	PolicyDrop   uint64 `json:"policy_drop"`
-	TailCalls    uint64 `json:"tail_calls"`
-	WeightUpdate uint64 `json:"weight_update"`
-	AuthFail     uint64 `json:"auth_fail"`
-	FlowPackets  uint64 `json:"flow_packets"`
-	RingEmit     uint64 `json:"ring_emit"`
-	RingDrop     uint64 `json:"ring_drop"`
-	Err          uint64 `json:"err"`
+	RxValid       uint64 `json:"rx_valid"`
+	TxOK          uint64 `json:"tx_ok"`
+	PolicyDrop    uint64 `json:"policy_drop"`
+	TailCalls     uint64 `json:"tail_calls"`
+	WeightUpdate  uint64 `json:"weight_update"`
+	AuthFail      uint64 `json:"auth_fail"`
+	FlowPackets   uint64 `json:"flow_packets"`
+	RingEmit      uint64 `json:"ring_emit"`
+	RingDrop      uint64 `json:"ring_drop"`
+	Err           uint64 `json:"err"`
 	InlineAllow   uint64 `json:"inline_allow"`
 	InlineDrop    uint64 `json:"inline_drop"`
 	PolicySet     uint64 `json:"policy_set"`
@@ -150,11 +150,13 @@ type V2Event struct {
 
 // V2Runner manages the 4-stage tail-called v2 XDP ML engine and hot-plugged kernel modules.
 type V2Runner struct {
-	objs    xdpv2Objects
-	link    link.Link
-	pinDir  string
-	plugMu  sync.Mutex
-	plugins [wire.V2MaxPlugins]*ebpf.Program
+	objs      xdpv2Objects
+	link      link.Link
+	pinDir    string
+	plugMu    sync.Mutex
+	plugins   [wire.V2MaxPlugins]*ebpf.Program
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func v2ModelToBPF(m nn.V2Model) xdpv2V2Model {
@@ -183,6 +185,21 @@ func v2LutsToBPF(l nn.V2LUTs) xdpv2V2Luts {
 // wires v2_progs (BPF_MAP_TYPE_PROG_ARRAY), loads up to 8 concurrent models,
 // pins maps, and attaches xdp_v2_entry to ifaceName.
 func LoadAndAttachV2(ifaceName, mode, pinDir string, models map[uint8]nn.V2Model, ctrls map[uint8]V2ModelCtrl) (*V2Runner, error) {
+	// Validate models and control map IDs before allocating kernel resources.
+	for mid, m := range models {
+		if mid >= wire.V2MaxModels {
+			return nil, fmt.Errorf("model_id %d >= %d", mid, wire.V2MaxModels)
+		}
+		if err := m.Validate(); err != nil {
+			return nil, fmt.Errorf("model_id %d: %w", mid, err)
+		}
+	}
+	for mid := range ctrls {
+		if mid >= wire.V2MaxModels {
+			return nil, fmt.Errorf("ctrl model_id %d >= %d", mid, wire.V2MaxModels)
+		}
+	}
+
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("remove memlock: %w", err)
 	}
@@ -223,21 +240,22 @@ func LoadAndAttachV2(ifaceName, mode, pinDir string, models map[uint8]nn.V2Model
 	}
 
 	// 3. Populate all configured models (slot 0) and per-model control entries
+	ctrlSet := make(map[uint8]bool, len(models)+len(ctrls)+1)
 	for mid, m := range models {
-		if mid >= wire.V2MaxModels {
-			objs.Close()
-			return nil, fmt.Errorf("model_id %d >= %d", mid, wire.V2MaxModels)
-		}
-		if err := m.Validate(); err != nil {
-			objs.Close()
-			return nil, err
-		}
 		slot0Idx := uint32(mid) * 2
 		bm := v2ModelToBPF(m)
 		if err := objs.V2ModelMap.Update(&slot0Idx, &bm, ebpf.UpdateAny); err != nil {
 			objs.Close()
 			return nil, fmt.Errorf("init v2_model_map[%d]: %w", slot0Idx, err)
 		}
+		ctrlSet[mid] = true
+	}
+	for mid := range ctrls {
+		ctrlSet[mid] = true
+	}
+	// Slot 0 ctrl always carries the node's shared SipHash key and inline defense config.
+	ctrlSet[0] = true
+	for mid := range ctrlSet {
 		mc := ctrls[mid]
 		key := uint32(mid)
 		var inlineEn uint8
@@ -297,27 +315,30 @@ func (r *V2Runner) Stats() (V2Stats, error) {
 }
 
 func (r *V2Runner) Close() error {
-	var firstErr error
-	r.plugMu.Lock()
-	for i := range r.plugins {
-		if r.plugins[i] != nil {
-			_ = r.plugins[i].Close()
-			r.plugins[i] = nil
+	r.closeOnce.Do(func() {
+		var firstErr error
+		r.plugMu.Lock()
+		for i := range r.plugins {
+			if r.plugins[i] != nil {
+				_ = r.plugins[i].Close()
+				r.plugins[i] = nil
+			}
 		}
-	}
-	r.plugMu.Unlock()
-	if r.link != nil {
-		if err := r.link.Close(); err != nil && firstErr == nil {
+		r.plugMu.Unlock()
+		if r.link != nil {
+			if err := r.link.Close(); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		if r.pinDir != "" {
+			unpinV2Maps(r.pinDir)
+		}
+		if err := r.objs.Close(); err != nil && firstErr == nil {
 			firstErr = err
 		}
-	}
-	if r.pinDir != "" {
-		unpinV2Maps(r.pinDir)
-	}
-	if err := r.objs.Close(); err != nil && firstErr == nil {
-		firstErr = err
-	}
-	return firstErr
+		r.closeErr = firstErr
+	})
+	return r.closeErr
 }
 
 // HotSwapV2Pinned atomically hot-swaps modelID (0..7) by writing its inactive slot
@@ -524,6 +545,8 @@ func v2ActionName(a uint8) string {
 		return "swarm_dispatch"
 	case 11:
 		return "swarm_reject"
+	case 12:
+		return "xdp_forward"
 	default:
 		return fmt.Sprintf("unknown(%d)", a)
 	}
@@ -543,9 +566,9 @@ func DecodeV2Event(raw []byte) (V2Event, error) {
 		predName = nn.V2ClassNames[pred]
 	}
 	return V2Event{
-		TimestampNS: binary.LittleEndian.Uint64(raw[0:8]),
+		TimestampNS: binary.NativeEndian.Uint64(raw[0:8]),
 		SrcIP:       net.IPv4(raw[8], raw[9], raw[10], raw[11]).String(),
-		Seq:         binary.LittleEndian.Uint32(raw[12:16]),
+		Seq:         binary.NativeEndian.Uint32(raw[12:16]),
 		SrcPort:     binary.BigEndian.Uint16(raw[16:18]),
 		Action:      raw[18],
 		ActionName:  v2ActionName(raw[18]),
@@ -572,9 +595,14 @@ func WatchV2Events(ctx context.Context, pinDir string, handler func(V2Event) boo
 	}
 	defer rd.Close()
 
+	stopCh := make(chan struct{})
+	defer close(stopCh)
 	go func() {
-		<-ctx.Done()
-		_ = rd.Close()
+		select {
+		case <-ctx.Done():
+			_ = rd.Close()
+		case <-stopCh:
+		}
 	}()
 
 	for {
@@ -599,7 +627,7 @@ func DecodeSwarmEvent(raw []byte) (SwarmEvent, error) {
 	if len(raw) < v2SwarmEventSize {
 		return SwarmEvent{}, fmt.Errorf("v2 swarm event too short: %d < %d", len(raw), v2SwarmEventSize)
 	}
-	opLen := binary.LittleEndian.Uint16(raw[28:30])
+	opLen := binary.NativeEndian.Uint16(raw[28:30])
 	if int(opLen) > wire.SwarmOperandMax {
 		opLen = wire.SwarmOperandMax
 	}
@@ -608,12 +636,12 @@ func DecodeSwarmEvent(raw []byte) (SwarmEvent, error) {
 		logits[o] = int8(raw[32+o])
 	}
 	return SwarmEvent{
-		TimestampNS: binary.LittleEndian.Uint64(raw[0:8]),
+		TimestampNS: binary.NativeEndian.Uint64(raw[0:8]),
 		SrcIP:       net.IPv4(raw[8], raw[9], raw[10], raw[11]),
-		Seq:         binary.LittleEndian.Uint32(raw[12:16]),
-		TaskSeq:     binary.LittleEndian.Uint32(raw[16:20]),
+		Seq:         binary.NativeEndian.Uint32(raw[12:16]),
+		TaskSeq:     binary.NativeEndian.Uint32(raw[16:20]),
 		SrcPort:     binary.BigEndian.Uint16(raw[20:22]),
-		ReplyPort:   binary.LittleEndian.Uint16(raw[22:24]),
+		ReplyPort:   binary.NativeEndian.Uint16(raw[22:24]),
 		ModelID:     raw[24],
 		ActiveSlot:  raw[25],
 		PredClass:   raw[26],
@@ -662,9 +690,14 @@ func (r *V2Runner) WatchFwdFallbacks(ctx context.Context, handler func(FwdFallba
 	}
 	defer rd.Close()
 
+	stopCh := make(chan struct{})
+	defer close(stopCh)
 	go func() {
-		<-ctx.Done()
-		_ = rd.Close()
+		select {
+		case <-ctx.Done():
+			_ = rd.Close()
+		case <-stopCh:
+		}
 	}()
 
 	for {
@@ -692,9 +725,14 @@ func watchSwarmMap(ctx context.Context, rbMap *ebpf.Map, handler func(SwarmEvent
 	}
 	defer rd.Close()
 
+	stopCh := make(chan struct{})
+	defer close(stopCh)
 	go func() {
-		<-ctx.Done()
-		_ = rd.Close()
+		select {
+		case <-ctx.Done():
+			_ = rd.Close()
+		case <-stopCh:
+		}
 	}()
 
 	for {
@@ -724,7 +762,7 @@ func pinV2Maps(m xdpv2Maps, pinDir string) error {
 		xdpv2MapV2CtrlMap:      m.V2CtrlMap,
 		xdpv2MapV2RuntimeMap:   m.V2RuntimeMap,
 		xdpv2MapV2LutMap:       m.V2LutMap,
-		xdpv2MapV2FlowMap:  m.V2FlowMap,
+		xdpv2MapV2FlowMap:      m.V2FlowMap,
 		xdpv2MapV2StatsMap:     m.V2StatsMap,
 		xdpv2MapV2EventsRb:     m.V2EventsRb,
 		xdpv2MapV2SwarmRb:      m.V2SwarmRb,
@@ -797,7 +835,7 @@ func VerifyV2All() (VerifyReport, error) {
 	sort.Strings(names)
 
 	var coll *ebpf.Collection
-	if os.Geteuid() == 0 {
+	if hasBPFVerifyCap() {
 		if err := rlimit.RemoveMemlock(); err != nil {
 			return rep, err
 		}
@@ -827,6 +865,12 @@ func VerifyV2All() (VerifyReport, error) {
 			pr.MaxStatesPerInsn = parseMatchInt(reMaxStates, log)
 			pr.TotalStates = parseMatchInt(reTotalState, log)
 			pr.PeakStates = parseMatchInt(rePeakState, log)
+			for _, line := range splitLines(log) {
+				if reProcessed.MatchString(line) {
+					pr.VerifierStatsLine = line
+					break
+				}
+			}
 			if pr.StackDepthBytes > 512 {
 				return rep, fmt.Errorf("v2 program %s stack %d > 512", name, pr.StackDepthBytes)
 			}

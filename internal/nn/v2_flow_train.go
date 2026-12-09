@@ -20,24 +20,37 @@ type FlowSampleState struct {
 	RecentIATs    [16]int8
 }
 
-// FlowStateToFeatures matches bpf/xdp_v2.c v2_flow_to_features() bit-for-bit so
-// models trained with TrainV2FlowCalibrated classify live kernel traffic directly.
+// FlowStateToFeatures matches bpf/xdp_v2.c v2_flow_to_features() bit-for-bit using
+// saturating 64-bit arithmetic so long-lived flows cannot wrap negative.
 func FlowStateToFeatures(fs FlowSampleState) [V2InDim]int8 {
 	var out [V2InDim]int8
-	rateFeat := int32(100) - int32(fs.EwmaIATUs>>5)
-	lenFeat := int32(fs.EwmaLen>>3) - 60
-	scanFeat := int32(fs.PortChanges<<3) - 40
-	volFeat := int32(fs.PktCount<<1) - 40
-	udpBias := int32(fs.UDPCount<<2) - int32(fs.TCPCount<<2)
-	icmpBias := int32(fs.ICMPCount<<3) - 20
+	rateFeat := int64(100) - int64(fs.EwmaIATUs>>5)
+	lenFeat := int64(fs.EwmaLen>>3) - 60
+	scanFeat := (int64(fs.PortChanges) << 3) - 40
+	pktsCap := fs.PktCount
+	if pktsCap > 1024 {
+		pktsCap = 1024
+	}
+	volFeat := (int64(pktsCap) << 1) - 40
+	udpBias := (int64(fs.UDPCount) << 2) - (int64(fs.TCPCount) << 2)
+	icmpCap := uint64(fs.ICMPCount)
+	if icmpCap > 1024 {
+		icmpCap = 1024
+	}
+	icmpBias := (int64(icmpCap) << 3) - 20
+	byteSh := fs.ByteCount >> 9
+	if byteSh > 1024 {
+		byteSh = 1024
+	}
+	byteFeat := int64(byteSh) - 40
 
-	out[0] = v2ClampS8(rateFeat)
-	out[1] = v2ClampS8(lenFeat)
-	out[2] = v2ClampS8(scanFeat)
-	out[3] = v2ClampS8(volFeat)
-	out[4] = v2ClampS8(udpBias)
-	out[5] = v2ClampS8(icmpBias)
-	out[6] = v2ClampS8(int32(fs.ByteCount>>9) - 40)
+	out[0] = v2ClampS8S64(rateFeat)
+	out[1] = v2ClampS8S64(lenFeat)
+	out[2] = v2ClampS8S64(scanFeat)
+	out[3] = v2ClampS8S64(volFeat)
+	out[4] = v2ClampS8S64(udpBias)
+	out[5] = v2ClampS8S64(icmpBias)
+	out[6] = v2ClampS8S64(byteFeat)
 	out[7] = v2ClampS8(int32(fs.UniquePortXor&0x7F) - 64)
 	for i := 0; i < 8; i++ {
 		out[8+i] = out[i]
@@ -53,6 +66,9 @@ func FlowStateToFeatures(fs FlowSampleState) [V2InDim]int8 {
 }
 
 func generateFlowCalibratedDataset(seed int64, perClass int) []V2Sample {
+	if perClass <= 0 {
+		return nil
+	}
 	rng := rand.New(rand.NewSource(seed))
 	clampI := func(v float64, lo, hi int) int {
 		r := int(math.Round(v))

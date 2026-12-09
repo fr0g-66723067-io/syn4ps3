@@ -3,15 +3,61 @@ package bpf
 import (
 	"bytes"
 	"debug/elf"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
 	"sort"
 	"strconv"
+	"strings"
+	"syscall"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/rlimit"
 )
+
+// hasBPFVerifyCap reports whether the current process can load eBPF programs into the kernel
+// verifier (root OR Linux CAP_BPF (bit 39) / CAP_SYS_ADMIN (bit 21) in /proc/self/status CapEff).
+func hasBPFVerifyCap() bool {
+	if os.Geteuid() == 0 {
+		return true
+	}
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "CapEff:") {
+			hexStr := strings.TrimSpace(strings.TrimPrefix(line, "CapEff:"))
+			capEff, err := strconv.ParseUint(hexStr, 16, 64)
+			if err != nil {
+				return false
+			}
+			const capSysAdmin = uint64(1) << 21
+			const capBPF = uint64(1) << 39
+			return (capEff & (capSysAdmin | capBPF)) != 0
+		}
+	}
+	return false
+}
+
+// DiagnoseBPFError wraps raw Linux eBPF/XDP kernel errors with actionable operator hints
+// (missing CAP_BPF/CAP_NET_ADMIN, unmounted bpffs, or unsupported kernel version).
+func DiagnoseBPFError(action string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES) {
+		return fmt.Errorf("%s: %w (hint: requires root or CAP_BPF + CAP_NET_ADMIN capabilities)", action, err)
+	}
+	if errors.Is(err, syscall.ENOENT) {
+		return fmt.Errorf("%s: %w (hint: verify network interface exists and bpffs is mounted at /sys/fs/bpf)", action, err)
+	}
+	if errors.Is(err, syscall.ENOSYS) || errors.Is(err, syscall.EINVAL) {
+		return fmt.Errorf("%s: %w (hint: v1 requires Linux >= 5.8, v2/plugins require Linux >= 5.17 with CONFIG_DEBUG_INFO_BTF=y)", action, err)
+	}
+	return fmt.Errorf("%s: %w", action, err)
+}
 
 // ProgVerifyReport holds static ELF + kernel eBPF verifier proof metrics for one program.
 type ProgVerifyReport struct {
@@ -78,7 +124,7 @@ func VerifyAll() (VerifyReport, error) {
 	}
 	sort.Strings(names)
 
-	canKernelVerify := os.Geteuid() == 0
+	canKernelVerify := hasBPFVerifyCap()
 	var coll *ebpf.Collection
 	if canKernelVerify {
 		if err := rlimit.RemoveMemlock(); err != nil {
