@@ -15,6 +15,7 @@ import (
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/client"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/server"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
@@ -208,12 +209,95 @@ func cmdV2Serve(args []string) error {
 	return nil
 }
 
+func cmdV2ServeUDP(args []string) error {
+	fs := flag.NewFlagSet("v2-serve-udp", flag.ContinueOnError)
+	listenAddr := fs.String("listen", fmt.Sprintf("127.0.0.1:%d", wire.V2DefaultPort), "IPv4 UDP listen address")
+	model0 := fs.String("model0", "", "path to v2 model JSON for model_id 0 (required)")
+	model1 := fs.String("model1", "", "optional path to v2 model JSON for model_id 1")
+	model2 := fs.String("model2", "", "optional path to v2 model JSON for model_id 2")
+	policyMask := fs.Uint("policy-mask", 0x06, "bitmask of classes to drop on OP_POLICY_ENFORCE")
+	inlineEnforce := fs.Bool("inline-enforce", false, "initial inline_enforce flag reported by OP_PING")
+	evalStride := fs.Uint("eval-stride", 8, "initial eval_stride (1..64) reported by OP_PING")
+	confThreshold := fs.Uint("conf-threshold", 80, "initial conf_threshold (0..255) reported by OP_PING")
+	inlineModelID := fs.Uint("inline-model-id", 0, "initial inline_model_id (0..7)")
+	authFlags := bindAuthKeyFlags(fs)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *model0 == "" {
+		return errUsage("v2-serve-udp requires --model0")
+	}
+	if *evalStride == 0 || *evalStride > 64 {
+		return errUsage("--eval-stride %d out of range [1..64]", *evalStride)
+	}
+	if *confThreshold > 255 {
+		return errUsage("--conf-threshold %d out of range [0..255]", *confThreshold)
+	}
+	if *inlineModelID >= wire.V2MaxModels {
+		return errUsage("--inline-model-id %d out of range [0..%d]", *inlineModelID, wire.V2MaxModels-1)
+	}
+	k0, k1, err := authFlags.resolve()
+	if err != nil {
+		return err
+	}
+
+	models := make(map[uint8]nn.V2Model)
+	loadSlot := func(id uint8, path string) error {
+		if path == "" {
+			return nil
+		}
+		m, err := nn.LoadV2JSON(path)
+		if err != nil {
+			return err
+		}
+		models[id] = m
+		return nil
+	}
+	if err := loadSlot(0, *model0); err != nil {
+		return err
+	}
+	if err := loadSlot(1, *model1); err != nil {
+		return err
+	}
+	if err := loadSlot(2, *model2); err != nil {
+		return err
+	}
+
+	srv, err := server.ListenV2UDP(*listenAddr, server.V2UDPConfig{
+		Models:        models,
+		AuthK0:        k0,
+		AuthK1:        k1,
+		PolicyMask:    uint32(*policyMask),
+		InlineEnforce: *inlineEnforce,
+		EvalStride:    uint8(*evalStride),
+		ConfThreshold: uint8(*confThreshold),
+		InlineModelID: uint8(*inlineModelID),
+	})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		st := srv.Stats()
+		fmt.Printf("final v2-udp stats: rx_valid=%d tx_ok=%d policy_drop=%d tail_calls=%d weight_upd=%d policy_set=%d flow_reset=%d auth_fail=%d tx_err=%d\n",
+			st.RxValid, st.TxOK, st.PolicyDrop, st.TailCalls, st.WeightUpdate, st.PolicySet, st.FlowReset, st.AuthFail, st.TxErr)
+		_ = srv.Close()
+	}()
+
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	fmt.Printf("syn4ps3 v2 userspace UDP server listening addr=%s models=%d policy_mask=0x%x\n",
+		srv.Addr(), len(models), *policyMask)
+	return srv.Serve(ctx)
+}
+
 func cmdV2Send(args []string) error {
 	fs := flag.NewFlagSet("v2-send", flag.ContinueOnError)
 	addr := fs.String("addr", fmt.Sprintf("10.99.4.2:%d", wire.V2DefaultPort), "target IPv4 UDP address")
 	op := fs.String("op", "infer", "opcode: infer, batch, policy, flow, ping, stats, delta, policy-set, flow-reset")
 	modelID := fs.Uint("model-id", 0, "target model_id (0..7)")
 	samplesPath := fs.String("samples", "", "JSON file of labeled 64-feature v2 samples")
+	floatInputStr := fs.String("float-input", "", "comma-separated 64 float64 feature values (for infer/policy, transformed via --scaler)")
+	scalerPath := fs.String("scaler", "", "feature Scaler JSON path (required with --float-input)")
 	sampleIdx := fs.Int("sample-idx", 0, "single sample index from --samples (for infer/policy)")
 	batchLen := fs.Int("batch-len", 4, "batch size (1..4) for --op batch")
 	weightsPath := fs.String("weights", "", "optional v2 model JSON to assert bit-exact parity")
@@ -241,6 +325,12 @@ func cmdV2Send(args []string) error {
 	}
 	if *retries < 0 {
 		return errUsage("--retries must be >= 0")
+	}
+	if *floatInputStr != "" && *scalerPath == "" {
+		return errUsage("--float-input requires --scaler")
+	}
+	if *scalerPath != "" && *floatInputStr == "" {
+		return errUsage("--scaler requires --float-input")
 	}
 
 	var refModel *nn.V2Model
@@ -385,8 +475,48 @@ func cmdV2Send(args []string) error {
 		return nil
 
 	case "infer", "policy":
+		if *floatInputStr != "" {
+			vals, err := parseFloat64Vec(*floatInputStr, nn.V2InDim)
+			if err != nil {
+				return errUsage("%v", err)
+			}
+			sc, err := nn.LoadScalerJSON(*scalerPath)
+			if err != nil {
+				return err
+			}
+			qVec, err := sc.TransformV2(vals)
+			if err != nil {
+				return err
+			}
+			var req wire.V2Frame
+			if *op == "policy" {
+				req = wire.NewV2PolicyEnforce(cl.NextSeq(), mid, qVec)
+			} else {
+				req = wire.NewV2Infer(cl.NextSeq(), mid, qVec)
+			}
+			rep, err := cl.ExchangeContext(ctx, req)
+			if err != nil {
+				return err
+			}
+			item := rep.Frame.DecodeInferResults()[0]
+			if refModel != nil {
+				wantL, wantP, wantC := refModel.Forward(qVec, luts)
+				if item.Logits != wantL || item.PredClass != wantP || item.Confidence != wantC {
+					return fmt.Errorf("v2 float-input mismatch: got=(%v,p=%d,c=%d) ref=(%v,p=%d,c=%d)",
+						item.Logits, item.PredClass, item.Confidence, wantL, wantP, wantC)
+				}
+			}
+			if *op == "policy" {
+				fmt.Printf("v2 policy allowed (float-input): model=%d slot=%d pred=%d(%s) conf=%d/255 logits=%v rtt=%s\n",
+					item.ModelID, item.ActiveSlot, item.PredClass, nn.V2ClassNames[item.PredClass], item.Confidence, item.Logits, rep.RTT.Round(time.Microsecond))
+			} else {
+				fmt.Printf("v2 infer (float-input): model=%d slot=%d pred=%d(%s) conf=%d/255 logits=%v rtt=%s\n",
+					item.ModelID, item.ActiveSlot, item.PredClass, nn.V2ClassNames[item.PredClass], item.Confidence, item.Logits, rep.RTT.Round(time.Microsecond))
+			}
+			return nil
+		}
 		if *samplesPath == "" {
-			return errUsage("--op %s requires --samples", *op)
+			return errUsage("--op %s requires --samples or --float-input", *op)
 		}
 		samples, err := nn.LoadV2SamplesJSON(*samplesPath)
 		if err != nil {

@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/server"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
@@ -177,5 +181,117 @@ func TestCLIBYODatasetTrainAndQuantize(t *testing.T) {
 	q2Out := filepath.Join(tmp, "q2.json")
 	if rc := run([]string{"v2-quantize", "--in", fw2Path, "--calib", v2JL, "--out-weights", q2Out, "--json"}); rc != 0 {
 		t.Fatalf("v2-quantize failed with rc=%d", rc)
+	}
+}
+
+func TestCLIV2ServeUDPAndFloatInputScaler(t *testing.T) {
+	if rc := run([]string{"v2-serve-udp", "-h"}); rc != 0 {
+		t.Fatalf("v2-serve-udp -h: got rc=%d", rc)
+	}
+	if rc := run([]string{"v2-serve-udp"}); rc != 2 {
+		t.Fatalf("v2-serve-udp missing --model0: got rc=%d want 2", rc)
+	}
+
+	tmp := t.TempDir()
+	// Train quick v1 and v2 models with scalers and test CLI --float-input --scaler end to end.
+	v1CSV := filepath.Join(tmp, "v1.csv")
+	var b1 strings.Builder
+	for c := 0; c < 4; c++ {
+		for n := 0; n < 4; n++ {
+			for i := 0; i < 16; i++ {
+				if i >= c*4 && i < (c+1)*4 {
+					b1.WriteString("200.0,")
+				} else {
+					b1.WriteString("-20.0,")
+				}
+			}
+			b1.WriteByte(byte('0' + c))
+			b1.WriteByte('\n')
+		}
+	}
+	if err := os.WriteFile(v1CSV, []byte(b1.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v1W := filepath.Join(tmp, "v1_w.json")
+	v1Sc := filepath.Join(tmp, "v1_sc.json")
+	if rc := run([]string{"train", "--dataset", v1CSV, "--epochs", "20", "--out-weights", v1W, "--out-samples", "", "--out-scaler", v1Sc}); rc != 0 {
+		t.Fatalf("train failed rc=%d", rc)
+	}
+	m1, err := nn.LoadJSON(v1W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv1, err := server.ListenUDP("127.0.0.1:0", m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv1.Serve(ctx) }()
+
+	var f16 []string
+	for i := 0; i < 16; i++ {
+		if i < 4 {
+			f16 = append(f16, "200.0")
+		} else {
+			f16 = append(f16, "-20.0")
+		}
+	}
+	if rc := run([]string{"send", "--addr", srv1.Addr(), "--float-input", strings.Join(f16, ","), "--scaler", v1Sc, "--weights", v1W}); rc != 0 {
+		t.Fatalf("send --float-input --scaler failed rc=%d", rc)
+	}
+	if rc := run([]string{"send", "--addr", srv1.Addr(), "--float-input", strings.Join(f16, ",")}); rc != 2 {
+		t.Fatalf("expected exit 2 when --scaler omitted with --float-input, got %d", rc)
+	}
+
+	// Now test v2-send --float-input --scaler against ListenV2UDP
+	v2CSV := filepath.Join(tmp, "v2.csv")
+	var b2 strings.Builder
+	for c := 0; c < 8; c++ {
+		for n := 0; n < 4; n++ {
+			for i := 0; i < 64; i++ {
+				if i >= c*8 && i < (c+1)*8 {
+					b2.WriteString("200.0,")
+				} else {
+					b2.WriteString("-20.0,")
+				}
+			}
+			b2.WriteByte(byte('0' + c))
+			b2.WriteByte('\n')
+		}
+	}
+	if err := os.WriteFile(v2CSV, []byte(b2.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v2W := filepath.Join(tmp, "v2_w.json")
+	v2Sc := filepath.Join(tmp, "v2_sc.json")
+	if rc := run([]string{"v2-train", "--dataset", v2CSV, "--epochs", "15", "--out-weights", v2W, "--out-samples", "", "--out-scaler", v2Sc}); rc != 0 {
+		t.Fatalf("v2-train failed rc=%d", rc)
+	}
+	m2, err := nn.LoadV2JSON(v2W)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2, err := server.ListenV2UDP("127.0.0.1:0", server.V2UDPConfig{
+		Models: map[uint8]nn.V2Model{0: m2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv2.Serve(ctx) }()
+
+	var f64 []string
+	for i := 0; i < 64; i++ {
+		if i < 8 {
+			f64 = append(f64, "200.0")
+		} else {
+			f64 = append(f64, "-20.0")
+		}
+	}
+	if rc := run([]string{"v2-send", "--addr", srv2.Addr(), "--op", "infer", "--float-input", strings.Join(f64, ","), "--scaler", v2Sc, "--weights", v2W}); rc != 0 {
+		t.Fatalf("v2-send --op infer --float-input --scaler failed rc=%d", rc)
+	}
+	if rc := run([]string{"v2-send", "--addr", srv2.Addr(), "--op", "policy", "--float-input", strings.Join(f64, ","), "--scaler", v2Sc, "--weights", v2W}); rc != 0 {
+		t.Fatalf("v2-send --op policy --float-input --scaler failed rc=%d", rc)
 	}
 }

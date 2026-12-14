@@ -20,8 +20,11 @@ type (
 	V2Client = client.V2Client
 	V2Reply  = client.V2Reply
 
-	UDPServer = server.UDPServer
-	UDPStats  = server.UDPStats
+	UDPServer   = server.UDPServer
+	UDPStats    = server.UDPStats
+	V2UDPConfig = server.V2UDPConfig
+	V2UDPServer = server.V2UDPServer
+	V2UDPStats  = server.V2UDPStats
 
 	NodeEndpoint              = swarm.NodeEndpoint
 	Coordinator               = swarm.Coordinator
@@ -150,10 +153,130 @@ func FlowInferV2(ctx context.Context, cl *V2Client, modelID uint8, targetIP net.
 	return items[0], rep.Frame.DecodeFlowSummary(), rep.RTT, nil
 }
 
+// V2WeightDeltaResult summarizes a verified OP_WEIGHT_DELTA reply.
+type V2WeightDeltaResult struct {
+	NewSlot uint8
+	Neuron  uint8
+	RTT     time.Duration
+	Retries int
+}
+
+// V2PolicySetResult summarizes a verified OP_POLICY_SET reply.
+type V2PolicySetResult struct {
+	InlineEnforce bool
+	EvalStride    uint8
+	ConfThreshold uint8
+	InlineModelID uint8
+	RTT           time.Duration
+	Retries       int
+}
+
+// PolicyEnforceV2 executes an OP_POLICY_ENFORCE inference call. When the predicted class
+// matches the server's policy_mask, the server drops the packet silently (matching XDP_DROP)
+// and this method returns a timeout/retries-exhausted error.
+func PolicyEnforceV2(ctx context.Context, cl *V2Client, modelID uint8, input [V2InDim]int8) (V2InferItem, time.Duration, error) {
+	if modelID >= V2MaxModels {
+		return V2InferItem{}, 0, fmt.Errorf("model_id %d out of range [0..%d]", modelID, V2MaxModels-1)
+	}
+	rep, err := cl.ExchangeContext(ctx, NewV2PolicyEnforce(cl.NextSeq(), modelID, input))
+	if err != nil {
+		return V2InferItem{}, 0, err
+	}
+	items := rep.Frame.DecodeInferResults()
+	if len(items) == 0 {
+		return V2InferItem{}, rep.RTT, fmt.Errorf("v2 policy_enforce reply contained 0 items")
+	}
+	return items[0], rep.RTT, nil
+}
+
+// WeightDeltaV2 sends a SipHash-2-4 authenticated OP_WEIGHT_DELTA to atomically update
+// Layer-3 neuron weights/bias in the inactive slot, flips active_slot, and verifies the reply MAC.
+func WeightDeltaV2(ctx context.Context, cl *V2Client, modelID uint8, k0, k1 uint64, updateSeq uint32, neuron uint8, dw3 [V2H2Dim]int8, db3 int32) (V2WeightDeltaResult, error) {
+	if modelID >= V2MaxModels {
+		return V2WeightDeltaResult{}, fmt.Errorf("model_id %d out of range [0..%d]", modelID, V2MaxModels-1)
+	}
+	if neuron >= V2OutDim {
+		return V2WeightDeltaResult{}, fmt.Errorf("neuron %d out of range [0..%d]", neuron, V2OutDim-1)
+	}
+	if updateSeq == 0 {
+		return V2WeightDeltaResult{}, fmt.Errorf("update_seq must be > 0")
+	}
+	req := NewV2WeightDelta(cl.NextSeq(), modelID, k0, k1, updateSeq, neuron, dw3, db3)
+	rep, err := cl.ExchangeContext(ctx, req)
+	if err != nil {
+		return V2WeightDeltaResult{}, err
+	}
+	if !VerifyV2ReplyMAC(k0, k1, rep.Frame) {
+		return V2WeightDeltaResult{}, fmt.Errorf("v2 weight_delta reply MAC verification failed")
+	}
+	return V2WeightDeltaResult{
+		NewSlot: rep.Frame.Body[0] & 1,
+		Neuron:  rep.Frame.Body[1] & (V2OutDim - 1),
+		RTT:     rep.RTT,
+		Retries: rep.Retries,
+	}, nil
+}
+
+// PolicySetV2 sends a SipHash-2-4 authenticated OP_POLICY_SET to update policy_mask and
+// inline-defense parameters on modelID and verifies the signed reply MAC.
+func PolicySetV2(ctx context.Context, cl *V2Client, modelID uint8, k0, k1 uint64, updateSeq, policyMask uint32, inlineEnforce bool, evalStride, confThreshold, inlineModelID uint8) (V2PolicySetResult, error) {
+	if modelID >= V2MaxModels {
+		return V2PolicySetResult{}, fmt.Errorf("model_id %d out of range [0..%d]", modelID, V2MaxModels-1)
+	}
+	if inlineModelID >= V2MaxModels {
+		return V2PolicySetResult{}, fmt.Errorf("inline_model_id %d out of range [0..%d]", inlineModelID, V2MaxModels-1)
+	}
+	if updateSeq == 0 {
+		return V2PolicySetResult{}, fmt.Errorf("update_seq must be > 0")
+	}
+	req := NewV2PolicySet(cl.NextSeq(), modelID, k0, k1, updateSeq, policyMask, inlineEnforce, evalStride, confThreshold, inlineModelID)
+	rep, err := cl.ExchangeContext(ctx, req)
+	if err != nil {
+		return V2PolicySetResult{}, err
+	}
+	if !VerifyV2ReplyMAC(k0, k1, rep.Frame) {
+		return V2PolicySetResult{}, fmt.Errorf("v2 policy_set reply MAC verification failed")
+	}
+	return V2PolicySetResult{
+		InlineEnforce: rep.Frame.Body[0] != 0,
+		EvalStride:    rep.Frame.Body[1],
+		ConfThreshold: rep.Frame.Body[2],
+		InlineModelID: rep.Frame.Body[3] & (V2MaxModels - 1),
+		RTT:           rep.RTT,
+		Retries:       rep.Retries,
+	}, nil
+}
+
+// FlowResetV2 sends a SipHash-2-4 authenticated OP_FLOW_RESET for targetIP (nil = sender IP)
+// and verifies the signed reply MAC.
+func FlowResetV2(ctx context.Context, cl *V2Client, modelID uint8, k0, k1 uint64, updateSeq uint32, targetIP net.IP) (time.Duration, error) {
+	if modelID >= V2MaxModels {
+		return 0, fmt.Errorf("model_id %d out of range [0..%d]", modelID, V2MaxModels-1)
+	}
+	if updateSeq == 0 {
+		return 0, fmt.Errorf("update_seq must be > 0")
+	}
+	req := NewV2FlowReset(cl.NextSeq(), modelID, k0, k1, updateSeq, targetIP)
+	rep, err := cl.ExchangeContext(ctx, req)
+	if err != nil {
+		return 0, err
+	}
+	if !VerifyV2ReplyMAC(k0, k1, rep.Frame) {
+		return rep.RTT, fmt.Errorf("v2 flow_reset reply MAC verification failed")
+	}
+	return rep.RTT, nil
+}
+
 // ListenV1UDP starts an unprivileged userspace v1 ("SYN4") UDP inference server.
 // Useful for local integration tests and non-Linux hosts.
 func ListenV1UDP(listenAddr string, model V1Model) (*UDPServer, error) {
 	return server.ListenUDP(listenAddr, model)
+}
+
+// ListenV2UDP starts an unprivileged cross-OS userspace v2 ("SYN5") UDP inference and
+// authenticated control server implementing the same wire semantics as bpf/xdp_v2.c.
+func ListenV2UDP(listenAddr string, cfg V2UDPConfig) (*V2UDPServer, error) {
+	return server.ListenV2UDP(listenAddr, cfg)
 }
 
 // NewCoordinator constructs a multi-node Swarm Coordinator for SipHash-2-4 authenticated

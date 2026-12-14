@@ -78,6 +78,8 @@ func run(args []string) int {
 		err = cmdV2Quantize(args[1:])
 	case "v2-serve":
 		err = cmdV2Serve(args[1:])
+	case "v2-serve-udp":
+		err = cmdV2ServeUDP(args[1:])
 	case "v2-send":
 		err = cmdV2Send(args[1:])
 	case "v2-swap":
@@ -142,6 +144,7 @@ v2 Tail-Call ML Engine (64->32->16->8 residual GELU MLP):
   v2-train-swarm Train an 8-action latent-intent swarm router model
   v2-quantize    Quantize external float64 v2 weights JSON (e.g. PyTorch/NumPy) for XDP
   v2-serve       Attach the 4-stage tail-called v2 XDP engine
+  v2-serve-udp   Run unprivileged cross-OS userspace v2 ("SYN5") UDP server
   v2-send        Send v2 infer/batch/policy/flow/control opcodes
   v2-swap        Atomically hot-swap a pinned v2 model slot (0..7)
   v2-stats       Read pinned v2 per-CPU counters
@@ -393,6 +396,8 @@ func cmdSend(args []string) error {
 	fs := flag.NewFlagSet("send", flag.ContinueOnError)
 	addr := fs.String("addr", fmt.Sprintf("10.99.0.2:%d", wire.DefaultPort), "target IPv4 UDP address")
 	inputStr := fs.String("input", "", "comma-separated 16 int8 payload values")
+	floatInputStr := fs.String("float-input", "", "comma-separated 16 float64 feature values (transformed via --scaler)")
+	scalerPath := fs.String("scaler", "", "feature Scaler JSON path (required with --float-input)")
 	samplesPath := fs.String("samples", "", "JSON file of labeled samples to classify and verify in batch")
 	seq := fs.Uint("seq", 1, "starting sequence number")
 	localPort := fs.Int("local-port", 0, "optional local UDP source port (0 = ephemeral)")
@@ -402,8 +407,14 @@ func cmdSend(args []string) error {
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
-	if *inputStr == "" && *samplesPath == "" {
-		return errUsage("send requires --input or --samples")
+	if *inputStr == "" && *floatInputStr == "" && *samplesPath == "" {
+		return errUsage("send requires --input, --float-input, or --samples")
+	}
+	if *floatInputStr != "" && *scalerPath == "" {
+		return errUsage("--float-input requires --scaler")
+	}
+	if *scalerPath != "" && *floatInputStr == "" {
+		return errUsage("--scaler requires --float-input")
 	}
 	if *localPort < 0 || *localPort > 65535 {
 		return errUsage("--local-port %d out of range [0..65535]", *localPort)
@@ -463,9 +474,26 @@ func cmdSend(args []string) error {
 		return nil
 	}
 
-	input, err := parseInt8Vec16(*inputStr)
-	if err != nil {
-		return errUsage("%v", err)
+	var input [wire.PayloadLen]int8
+	if *floatInputStr != "" {
+		vals, err := parseFloat64Vec(*floatInputStr, wire.PayloadLen)
+		if err != nil {
+			return errUsage("%v", err)
+		}
+		sc, err := nn.LoadScalerJSON(*scalerPath)
+		if err != nil {
+			return err
+		}
+		input, err = sc.TransformV1(vals)
+		if err != nil {
+			return err
+		}
+	} else {
+		var err error
+		input, err = parseInt8Vec16(*inputStr)
+		if err != nil {
+			return errUsage("%v", err)
+		}
 	}
 
 	reply, err := cl.SendSeqContext(ctx, uint32(*seq), input)
@@ -828,6 +856,22 @@ func parseInt8Vec16(s string) ([wire.PayloadLen]int8, error) {
 			return out, fmt.Errorf("invalid int8 at index %d (%q): %w", i, raw, err)
 		}
 		out[i] = int8(v)
+	}
+	return out, nil
+}
+
+func parseFloat64Vec(s string, dim int) ([]float64, error) {
+	parts := strings.Split(s, ",")
+	if len(parts) != dim {
+		return nil, fmt.Errorf("expected %d comma-separated float values, got %d", dim, len(parts))
+	}
+	out := make([]float64, dim)
+	for i, raw := range parts {
+		v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+		if err != nil {
+			return nil, fmt.Errorf("invalid float at index %d (%q): %w", i, raw, err)
+		}
+		out[i] = v
 	}
 	return out, nil
 }
