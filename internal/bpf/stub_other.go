@@ -63,6 +63,9 @@ func (r *V2Runner) HotSwapModel(modelID uint8, model nn.V2Model) (uint32, error)
 	return 0, ErrLinuxOnly
 }
 func (r *V2Runner) RotateAuthKey(newK0, newK1 uint64, keepPrev bool) error { return ErrLinuxOnly }
+func (r *V2Runner) AddAllowlistCIDR(cidr string) (string, error)           { return "", ErrLinuxOnly }
+func (r *V2Runner) DelAllowlistCIDR(cidr string) (string, error)           { return "", ErrLinuxOnly }
+func (r *V2Runner) ListAllowlistCIDRs() ([]string, error)                  { return nil, ErrLinuxOnly }
 func (r *V2Runner) Close() error                                           { return nil }
 func (r *V2Runner) WatchSwarmEvents(ctx context.Context, handler func(SwarmEvent) bool) error {
 	return ErrLinuxOnly
@@ -100,8 +103,11 @@ func HotSwapV2Pinned(pinDir string, modelID uint8, model nn.V2Model) (uint32, er
 func RotateAuthKeyPinned(pinDir string, newK0, newK1 uint64, keepPrev bool) error {
 	return ErrLinuxOnly
 }
-func ReadV2StatsPinned(pinDir string) (V2Stats, error)       { return V2Stats{}, ErrLinuxOnly }
-func ReadV2FlowsPinned(pinDir string) ([]V2FlowEntry, error) { return nil, ErrLinuxOnly }
+func AddAllowlistCIDRPinned(pinDir, cidr string) (string, error) { return "", ErrLinuxOnly }
+func DelAllowlistCIDRPinned(pinDir, cidr string) (string, error) { return "", ErrLinuxOnly }
+func ListAllowlistCIDRsPinned(pinDir string) ([]string, error)   { return nil, ErrLinuxOnly }
+func ReadV2StatsPinned(pinDir string) (V2Stats, error)           { return V2Stats{}, ErrLinuxOnly }
+func ReadV2FlowsPinned(pinDir string) ([]V2FlowEntry, error)     { return nil, ErrLinuxOnly }
 func WatchV2Events(ctx context.Context, pinDir string, handler func(V2Event) bool) error {
 	return ErrLinuxOnly
 }

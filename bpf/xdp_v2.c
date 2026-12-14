@@ -35,7 +35,8 @@ enum v2_stat_idx {
     V2_STAT_RING_DROP_SWARM = 21,
     V2_STAT_RING_DROP_FWD   = 22,
     V2_STAT_FLOW_ERR        = 23,
-    V2_STAT_MAX             = 24,
+    V2_STAT_ALLOWLIST_PASS  = 24,
+    V2_STAT_MAX             = 25,
 };
 
 /* struct v2_plugin_cfg and struct v2_model_ctrl are shared via v2_core.h */
@@ -90,6 +91,7 @@ struct v2_scratch {
     __u8  subop;
     __u8  swarm_flags;
     __u16 swarm_pad;
+    struct v2_flow_key flow_key;
 };
 
 /* Binary machine-speed swarm dispatch event streamed from XDP to the local node actuator (216 B). */
@@ -209,10 +211,38 @@ struct {
     __type(value, struct v2_peer_route);
 } v2_peer_map SEC(".maps");
 
+struct v2_lpm4_key {
+    __u32 prefixlen;
+    __u8  data[4];
+};
+
+struct v2_lpm6_key {
+    __u32 prefixlen;
+    __u8  data[16];
+};
+
+/* IPv4 CIDR allowlist bypassing autonomous inline ML drops (BPF_MAP_TYPE_LPM_TRIE). */
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 4096);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct v2_lpm4_key);
+    __type(value, __u8);
+} v2_allow4_map SEC(".maps");
+
+/* IPv6 CIDR allowlist bypassing autonomous inline ML drops (BPF_MAP_TYPE_LPM_TRIE). */
+struct {
+    __uint(type, BPF_MAP_TYPE_LPM_TRIE);
+    __uint(max_entries, 4096);
+    __uint(map_flags, BPF_F_NO_PREALLOC);
+    __type(key, struct v2_lpm6_key);
+    __type(value, __u8);
+} v2_allow6_map SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 16384);
-    __type(key, __u32);
+    __type(key, struct v2_flow_key);
     __type(value, struct v2_flow_state);
 } v2_flow_map SEC(".maps");
 
@@ -758,9 +788,37 @@ static __always_inline void v2_swap_and_csum_v6(struct xdp_md *ctx,
     v2_recompute_v6_udp_csum(ctx, ip6, udp, msg);
 }
 
+static __always_inline void v2_make_flow_key4(__be32 ip4, struct v2_flow_key *out) {
+    __builtin_memset(out, 0, sizeof(*out));
+    out->family = AF_INET;
+    __builtin_memcpy(out->addr, &ip4, 4);
+}
+
+static __always_inline void v2_make_flow_key6(const __u8 ip6[16], struct v2_flow_key *out) {
+    __builtin_memset(out, 0, sizeof(*out));
+    out->family = AF_INET6;
+    __builtin_memcpy(out->addr, ip6, 16);
+}
+
+static __always_inline int v2_is_allowlisted_v4(__be32 ip4) {
+    struct v2_lpm4_key k = {};
+    k.prefixlen = 32;
+    __builtin_memcpy(k.data, &ip4, 4);
+    __u8 *v = bpf_map_lookup_elem(&v2_allow4_map, &k);
+    return (v && *v != 0) ? 1 : 0;
+}
+
+static __always_inline int v2_is_allowlisted_v6(const struct in6_addr *ip6) {
+    struct v2_lpm6_key k = {};
+    k.prefixlen = 128;
+    __builtin_memcpy(k.data, ip6->in6_u.u6_addr8, 16);
+    __u8 *v = bpf_map_lookup_elem(&v2_allow6_map, &k);
+    return (v && *v != 0) ? 1 : 0;
+}
+
 static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md *ctx,
                                                                    const struct ipv6hdr *ip6,
-                                                                   __u32 src_key) {
+                                                                   const struct v2_flow_key *fkey) {
     void *data_end = (void *)(long)BPF_CORE_READ(ctx, data_end);
     __u64 now      = bpf_ktime_get_ns();
     __u32 pkt_len  = 40U + (__u32)bpf_ntohs(ip6->payload_len);
@@ -785,7 +843,7 @@ static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md
     else if (len_feat > 120)
         len_feat = 120;
 
-    struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &src_key);
+    struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, fkey);
     if (!fs) {
         struct v2_flow_state init = {};
         init.pkt_count      = 1;
@@ -804,12 +862,12 @@ static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md
             init.udp_count = 1;
         else if (ip6->nexthdr == IPPROTO_ICMPV6)
             init.icmp_count = 1;
-        if (bpf_map_update_elem(&v2_flow_map, &src_key, &init, BPF_ANY) < 0) {
+        if (bpf_map_update_elem(&v2_flow_map, fkey, &init, BPF_ANY) < 0) {
             v2_inc_stat(V2_STAT_FLOW_ERR);
             return (void *)0;
         }
         v2_inc_stat(V2_STAT_FLOW_PACKETS);
-        return bpf_map_lookup_elem(&v2_flow_map, &src_key);
+        return bpf_map_lookup_elem(&v2_flow_map, fkey);
     }
 
     __u64 delta_us = (now > fs->last_ts_ns) ? ((now - fs->last_ts_ns) / 1000ULL) : 0;
@@ -884,7 +942,9 @@ static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *c
     else if (len_feat > 120)
         len_feat = 120;
 
-    struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &src_ip);
+    struct v2_flow_key fkey;
+    v2_make_flow_key4(src_ip, &fkey);
+    struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &fkey);
     if (!fs) {
         struct v2_flow_state init = {};
         init.pkt_count      = 1;
@@ -903,12 +963,12 @@ static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *c
             init.udp_count = 1;
         else if (ip->protocol == IPPROTO_ICMP)
             init.icmp_count = 1;
-        if (bpf_map_update_elem(&v2_flow_map, &src_ip, &init, BPF_ANY) < 0) {
+        if (bpf_map_update_elem(&v2_flow_map, &fkey, &init, BPF_ANY) < 0) {
             v2_inc_stat(V2_STAT_FLOW_ERR);
             return (void *)0;
         }
         v2_inc_stat(V2_STAT_FLOW_PACKETS);
-        return bpf_map_lookup_elem(&v2_flow_map, &src_ip);
+        return bpf_map_lookup_elem(&v2_flow_map, &fkey);
     }
 
     __u64 delta_us = (now > fs->last_ts_ns) ? ((now - fs->last_ts_ns) / 1000ULL) : 0;
@@ -1206,13 +1266,19 @@ int xdp_v2_entry(struct xdp_md *ctx) {
             }
         }
         if (!is_v2_v6) {
-            struct v2_flow_state *fs = v2_track_live_flow_v6(ctx, ip6, src_key);
+            struct v2_flow_key fkey6;
+            v2_make_flow_key6(ip6->saddr.in6_u.u6_addr8, &fkey6);
+            struct v2_flow_state *fs = v2_track_live_flow_v6(ctx, ip6, &fkey6);
             if (!fs)
                 return XDP_PASS;
             __u32 zero6 = 0;
             struct v2_model_ctrl *gctrl = bpf_map_lookup_elem(&v2_ctrl_map, &zero6);
             if (!gctrl || !gctrl->inline_enforce)
                 return XDP_PASS;
+            if (v2_is_allowlisted_v6(&ip6->saddr)) {
+                v2_inc_stat(V2_STAT_ALLOWLIST_PASS);
+                return XDP_PASS;
+            }
             __u32 stride = gctrl->eval_stride ? gctrl->eval_stride : 8U;
             if (fs->pkt_count >= stride && (fs->pkt_count % stride) == 0) {
                 struct v2_scratch *sc = bpf_map_lookup_elem(&v2_scratch_map, &zero6);
@@ -1229,6 +1295,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
                     sc->batch_len       = 1;
                     sc->batch_idx       = 0;
                     sc->is_ipv6         = 1;
+                    sc->flow_key        = fkey6;
                     v2_flow_to_features(fs, sc->inputs[0]);
                     v2_inc_stat(V2_STAT_TAIL_CALLS);
                     bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
@@ -1278,6 +1345,42 @@ int xdp_v2_entry(struct xdp_md *ctx) {
             write_be64(&msg6->body[48], v2_read_cpu_stat(V2_STAT_RING_EMIT));
             write_be64(&msg6->body[56], v2_read_cpu_stat(V2_STAT_INLINE_ALLOW));
             write_be64(&msg6->body[64], v2_read_cpu_stat(V2_STAT_INLINE_DROP));
+            v2_swap_and_csum_v6(ctx, eth, ip6, udp6, msg6);
+            v2_inc_stat(V2_STAT_TX_OK);
+            return XDP_TX;
+        }
+        if (op6 == V2_OP_FLOW_RESET) {
+            __u32 ctrl_seq6 = 0;
+            if (!v2_verify_control_mac(ctx, mid6, ctrl6, msg6, &ctrl_seq6)) {
+                v2_inc_stat(V2_STAT_AUTH_FAIL);
+                __s8 zout6[V2_OUT_DIM] = {};
+                v2_emit_auth_fail(mid6, src_key, udp6->source, bpf_ntohl(msg6->seq), op6,
+                                  (__u8)(ctrl6->active_slot & 1U), 0, zout6);
+                return XDP_DROP;
+            }
+            struct v2_flow_key rkey;
+            if (msg6->body[16] == 6) {
+                v2_make_flow_key6(&msg6->body[17], &rkey);
+            } else {
+                __be32 tip4 = bpf_htonl(read_be32(&msg6->body[12]));
+                if (tip4 != 0)
+                    v2_make_flow_key4(tip4, &rkey);
+                else
+                    v2_make_flow_key6(ip6->saddr.in6_u.u6_addr8, &rkey);
+            }
+            bpf_map_delete_elem(&v2_flow_map, &rkey);
+            v2_inc_stat(V2_STAT_FLOW_RESET);
+            __s8 zout6[V2_OUT_DIM] = {};
+            v2_emit_event(src_key, udp6->source, bpf_ntohl(msg6->seq), V2_ACT_FLOW_RESET, op6,
+                          (__u8)mid6, (__u8)(ctrl6->active_slot & 1U), 0, 255, zout6);
+            msg6->ack     = msg6->seq;
+            msg6->opcode  = op6 | V2_OP_RESP_BIT;
+            msg6->body[0] = 1;
+#pragma unroll
+            for (int i = 1; i < 24; i++) {
+                msg6->body[i] = 0;
+            }
+            v2_sign_reply(ctx, ctrl6, msg6);
             v2_swap_and_csum_v6(ctx, eth, ip6, udp6, msg6);
             v2_inc_stat(V2_STAT_TX_OK);
             return XDP_TX;
@@ -1347,7 +1450,17 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         sc->batch_idx       = 0;
         sc->is_ipv6         = 1;
         if (op6 == V2_OP_FLOW_INFER) {
-            struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &src_key);
+            struct v2_flow_key qkey;
+            if (msg6->body[4] == 6) {
+                v2_make_flow_key6(&msg6->body[5], &qkey);
+            } else {
+                __be32 tip4 = bpf_htonl(read_be32(&msg6->body[0]));
+                if (tip4 != 0)
+                    v2_make_flow_key4(tip4, &qkey);
+                else
+                    v2_make_flow_key6(ip6->saddr.in6_u.u6_addr8, &qkey);
+            }
+            struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &qkey);
             if (fs) {
                 v2_flow_to_features(fs, sc->inputs[0]);
                 sc->flow_pkts         = fs->pkt_count;
@@ -1422,6 +1535,10 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         struct v2_model_ctrl *gctrl = bpf_map_lookup_elem(&v2_ctrl_map, &zero);
         if (!gctrl || !gctrl->inline_enforce)
             return XDP_PASS;
+        if (v2_is_allowlisted_v4(ip->saddr)) {
+            v2_inc_stat(V2_STAT_ALLOWLIST_PASS);
+            return XDP_PASS;
+        }
 
         __u32 stride = gctrl->eval_stride;
         if (stride == 0)
@@ -1443,6 +1560,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
                 sc->batch_len       = 1;
                 sc->batch_idx       = 0;
                 sc->is_ipv6         = 0;
+                v2_make_flow_key4(ip->saddr, &sc->flow_key);
                 v2_flow_to_features(fs, sc->inputs[0]);
                 v2_inc_stat(V2_STAT_TAIL_CALLS);
                 bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
@@ -1630,13 +1748,21 @@ int xdp_v2_entry(struct xdp_md *ctx) {
     }
 
     if (op == V2_OP_FLOW_RESET) {
-        __be32 target_ip = bpf_htonl(read_be32(&msg->body[12]));
-        if (target_ip == 0)
-            target_ip = ip->saddr;
-        bpf_map_delete_elem(&v2_flow_map, &target_ip);
+        struct v2_flow_key rkey;
+        __be32 ev_ip = ip->saddr;
+        if (msg->body[16] == 6) {
+            v2_make_flow_key6(&msg->body[17], &rkey);
+        } else {
+            __be32 target_ip = bpf_htonl(read_be32(&msg->body[12]));
+            if (target_ip == 0)
+                target_ip = ip->saddr;
+            ev_ip = target_ip;
+            v2_make_flow_key4(target_ip, &rkey);
+        }
+        bpf_map_delete_elem(&v2_flow_map, &rkey);
         v2_inc_stat(V2_STAT_FLOW_RESET);
 
-        v2_emit_event(target_ip, udp->source, seq, V2_ACT_FLOW_RESET, op,
+        v2_emit_event(ev_ip, udp->source, seq, V2_ACT_FLOW_RESET, op,
                       (__u8)model_id, (__u8)ctrl->active_slot, 0, 255, zero_out);
 
         msg->ack     = msg->seq;
@@ -1789,10 +1915,16 @@ dispatch_infer:
     sc->is_ipv6         = 0;
 
     if (op == V2_OP_FLOW_INFER) {
-        __be32 target_ip = bpf_htonl(read_be32(&msg->body[0]));
-        if (target_ip == 0)
-            target_ip = ip->saddr;
-        struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &target_ip);
+        struct v2_flow_key qkey;
+        if (msg->body[4] == 6) {
+            v2_make_flow_key6(&msg->body[5], &qkey);
+        } else {
+            __be32 target_ip = bpf_htonl(read_be32(&msg->body[0]));
+            if (target_ip == 0)
+                target_ip = ip->saddr;
+            v2_make_flow_key4(target_ip, &qkey);
+        }
+        struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &qkey);
         if (fs) {
             v2_flow_to_features(fs, sc->inputs[0]);
             sc->flow_pkts         = fs->pkt_count;
@@ -1953,7 +2085,8 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         __u8  base_cth = gctrl ? gctrl->conf_threshold : ctrl->conf_threshold;
         __u8  cth   = v2_effective_conf_thresh(model_id, base_cth);
         __u32 fip   = sc->src_ip;
-        struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &fip);
+        struct v2_flow_key fkey = sc->flow_key;
+        struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &fkey);
 
         if ((pmask & (1U << pred)) && conf >= cth) {
             if (fs) {

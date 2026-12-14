@@ -13,6 +13,13 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type xdpv2V2FlowKey struct {
+	_      structs.HostLayout
+	Family uint8
+	Pad    [3]uint8
+	Addr   [16]uint8
+}
+
 type xdpv2V2FlowState struct {
 	_             structs.HostLayout
 	PktCount      uint64
@@ -32,6 +39,18 @@ type xdpv2V2FlowState struct {
 	LastConf      uint8
 	RecentLens    [16]int8
 	RecentIats    [16]int8
+}
+
+type xdpv2V2Lpm4Key struct {
+	_         structs.HostLayout
+	Prefixlen uint32
+	Data      [4]uint8
+}
+
+type xdpv2V2Lpm6Key struct {
+	_         structs.HostLayout
+	Prefixlen uint32
+	Data      [16]uint8
 }
 
 type xdpv2V2Luts struct {
@@ -139,12 +158,16 @@ type xdpv2V2Scratch struct {
 	Subop           uint8
 	SwarmFlags      uint8
 	SwarmPad        uint16
+	FlowKey         xdpv2V2FlowKey
+	_               [4]byte
 }
 
 // Names of all BPF objects in the ELF.
 //
 // Used for safe lookups in a Collection or CollectionSpec.
 const (
+	xdpv2MapV2Allow4Map    = "v2_allow4_map"
+	xdpv2MapV2Allow6Map    = "v2_allow6_map"
 	xdpv2MapV2CtrlMap      = "v2_ctrl_map"
 	xdpv2MapV2EventsRb     = "v2_events_rb"
 	xdpv2MapV2FlowMap      = "v2_flow_map"
@@ -217,6 +240,8 @@ type xdpv2ProgramSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type xdpv2MapSpecs struct {
+	V2Allow4Map    *ebpf.MapSpec `ebpf:"v2_allow4_map"`
+	V2Allow6Map    *ebpf.MapSpec `ebpf:"v2_allow6_map"`
 	V2CtrlMap      *ebpf.MapSpec `ebpf:"v2_ctrl_map"`
 	V2EventsRb     *ebpf.MapSpec `ebpf:"v2_events_rb"`
 	V2FlowMap      *ebpf.MapSpec `ebpf:"v2_flow_map"`
@@ -259,6 +284,8 @@ func (o *xdpv2Objects) Close() error {
 //
 // It can be passed to loadXdpv2Objects or ebpf.CollectionSpec.LoadAndAssign.
 type xdpv2Maps struct {
+	V2Allow4Map    *ebpf.Map `ebpf:"v2_allow4_map"`
+	V2Allow6Map    *ebpf.Map `ebpf:"v2_allow6_map"`
 	V2CtrlMap      *ebpf.Map `ebpf:"v2_ctrl_map"`
 	V2EventsRb     *ebpf.Map `ebpf:"v2_events_rb"`
 	V2FlowMap      *ebpf.Map `ebpf:"v2_flow_map"`
@@ -277,6 +304,8 @@ type xdpv2Maps struct {
 
 func (m *xdpv2Maps) Close() error {
 	return _Xdpv2Close(
+		m.V2Allow4Map,
+		m.V2Allow6Map,
 		m.V2CtrlMap,
 		m.V2EventsRb,
 		m.V2FlowMap,

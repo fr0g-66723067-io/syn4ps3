@@ -160,6 +160,13 @@ struct v2_plugin_cfg {
     __u32 adapt_events; /* count of autonomous in-kernel threshold tightenings triggered */
 };
 
+/* Collision-free 20-byte IPv4/IPv6 flow key for v2_flow_map. */
+struct v2_flow_key {
+    __u8 family;   /* AF_INET (2) or AF_INET6 (10) */
+    __u8 pad[3];
+    __u8 addr[16]; /* IPv4 in addr[0..3] (zero-padded), IPv6 in addr[0..15] */
+};
+
 /* Peer L2/L3 route entry for zero-copy XDP-to-XDP latent tensor forwarding (OP_SWARM_FORWARD). */
 struct v2_peer_route {
     __u32 active;

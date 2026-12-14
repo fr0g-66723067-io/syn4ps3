@@ -90,6 +90,8 @@ func run(args []string) int {
 		err = cmdV2Swap(args[1:])
 	case "v2-rotate-key":
 		err = cmdV2RotateKey(args[1:])
+	case "v2-allowlist":
+		err = cmdV2Allowlist(args[1:])
 	case "v2-stats":
 		err = cmdV2Stats(args[1:])
 	case "v2-flows":
@@ -155,6 +157,7 @@ v2 Tail-Call ML Engine (64->32->16->8 residual GELU MLP):
   v2-send        Send v2 infer/batch/policy/flow/control opcodes
   v2-swap        Atomically hot-swap a pinned v2 model slot (0..7)
   v2-rotate-key  Rotate the pinned SipHash-2-4 auth key with zero-downtime grace window
+  v2-allowlist   Manage live IPv4/IPv6 CIDR allowlist bypassing inline ML drop (add|del|list)
   v2-stats       Read pinned v2 per-CPU counters
   v2-flows       Inspect live kernel v2 flow table and verdicts
   v2-watch       Stream pinned v2 ringbuf telemetry events

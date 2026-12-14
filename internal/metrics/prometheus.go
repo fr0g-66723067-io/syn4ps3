@@ -117,6 +117,7 @@ func WritePrometheus(w io.Writer, snap Snapshot) {
 	writeCounter("syn4ps3_v2_policy_drop_total", "Packets dropped by OP_POLICY_ENFORCE", v.PolicyDrop)
 	writeCounter("syn4ps3_v2_inline_allow_total", "Live flow packets allowed by autonomous inline ML", v.InlineAllow)
 	writeCounter("syn4ps3_v2_inline_drop_total", "Live flow packets dropped by autonomous inline ML", v.InlineDrop)
+	writeCounter("syn4ps3_v2_allowlist_pass_total", "Live flow packets bypassed via LPM CIDR allowlist", v.AllowlistPass)
 	writeCounter("syn4ps3_v2_tail_calls_total", "Total MLP stage tail-calls executed", v.TailCalls)
 	writeCounter("syn4ps3_v2_weight_updates_total", "Authenticated OP_WEIGHT_DELTA updates applied", v.WeightUpdate)
 	writeCounter("syn4ps3_v2_policy_sets_total", "Authenticated OP_POLICY_SET updates applied", v.PolicySet)

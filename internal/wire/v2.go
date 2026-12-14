@@ -168,8 +168,13 @@ func NewV2FlowInfer(seq uint32, modelID uint8, targetIP net.IP) V2Frame {
 		BatchLen: 1,
 		Seq:      seq,
 	}
-	if ip4 := targetIP.To4(); ip4 != nil {
-		copy(f.Body[0:4], ip4)
+	if targetIP != nil {
+		if ip4 := targetIP.To4(); ip4 != nil {
+			copy(f.Body[0:4], ip4)
+		} else if ip16 := targetIP.To16(); ip16 != nil {
+			f.Body[4] = 6
+			copy(f.Body[5:21], ip16)
+		}
 	}
 	return f
 }
@@ -246,8 +251,13 @@ func NewV2FlowReset(seq uint32, modelID uint8, k0, k1 uint64, updateSeq uint32, 
 		Seq:      seq,
 	}
 	binary.BigEndian.PutUint32(f.Body[8:12], updateSeq)
-	if ip4 := targetIP.To4(); ip4 != nil {
-		copy(f.Body[12:16], ip4)
+	if targetIP != nil {
+		if ip4 := targetIP.To4(); ip4 != nil {
+			copy(f.Body[12:16], ip4)
+		} else if ip16 := targetIP.To16(); ip16 != nil {
+			f.Body[16] = 6
+			copy(f.Body[17:33], ip16)
+		}
 	}
 	SignV2Control(k0, k1, &f)
 	return f
