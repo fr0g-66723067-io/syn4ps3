@@ -22,16 +22,47 @@ func cmdV2Train(args []string) error {
 	fs := flag.NewFlagSet("v2-train", flag.ContinueOnError)
 	seed := fs.Int64("seed", 2026, "deterministic RNG seed")
 	epochs := fs.Int("epochs", 200, "training epochs")
+	datasetPath := fs.String("dataset", "", "optional BYO labeled dataset (JSON, JSONL, or CSV, 64 features)")
+	format := fs.String("format", nn.DatasetFormatAuto, "dataset format: auto, json, jsonl, or csv")
+	scale := fs.String("scale", nn.ScaleAuto, "feature scaling mode: auto, none, maxabs, minmax, or zscore")
+	labelsSpec := fs.String("labels", "", "optional comma-separated class names for string labels")
+	splitRatio := fs.Float64("split", 0.8, "stratified train split ratio in (0, 1] when --dataset is set")
 	outWeights := fs.String("out-weights", "testdata/v2_weights_0.json", "output quantized v2 model JSON")
 	outSamples := fs.String("out-samples", "testdata/v2_samples.json", "output 8-class labeled samples JSON")
+	outScaler := fs.String("out-scaler", "", "optional output path for fitted feature Scaler JSON")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *epochs < 0 {
 		return errUsage("--epochs must be >= 0")
 	}
+	if *outScaler != "" && *datasetPath == "" {
+		return errUsage("--out-scaler requires --dataset")
+	}
 
-	rep, err := nn.TrainV2AndQuantize(*seed, *epochs)
+	var (
+		rep nn.V2TrainReport
+		sc  *nn.Scaler
+		err error
+	)
+	if *datasetPath != "" {
+		samples, fitted, lErr := nn.LoadV2Dataset(*datasetPath, nn.DatasetOptions{
+			Format: *format,
+			Scale:  *scale,
+			Labels: parseLabelList(*labelsSpec),
+		})
+		if lErr != nil {
+			return lErr
+		}
+		sc = &fitted
+		trainSet, testSet, sErr := nn.SplitV2Dataset(samples, *splitRatio, *seed)
+		if sErr != nil {
+			return errUsage("%v", sErr)
+		}
+		rep, err = nn.TrainV2OnDataset(*seed, *epochs, trainSet, testSet)
+	} else {
+		rep, err = nn.TrainV2AndQuantize(*seed, *epochs)
+	}
 	if err != nil {
 		return err
 	}
@@ -40,6 +71,11 @@ func cmdV2Train(args []string) error {
 	}
 	if *outSamples != "" {
 		if err := nn.SaveV2SamplesJSON(*outSamples, rep.EvalSubset); err != nil {
+			return err
+		}
+	}
+	if *outScaler != "" && sc != nil {
+		if err := sc.SaveJSON(*outScaler); err != nil {
 			return err
 		}
 	}
