@@ -160,7 +160,10 @@ type lockVote struct {
 // and quorum distributed lease-locking protocol ("SYNK") directly between swarm nodes.
 type KVMesh struct {
 	nodeID  string
+	keyMu   sync.RWMutex
 	k0, k1  uint64
+	prevK0  uint64
+	prevK1  uint64
 	peers   []PeerSyncEndpoint
 	peerIPs map[string]struct{}
 	conn    *net.UDPConn
@@ -542,11 +545,39 @@ func (m *KVMesh) Close() error {
 	return err
 }
 
+// RotateAuthKey updates the active 128-bit SipHash-2-4 key on a live SYNK mesh.
+// When keepPrev is true and the key changed, incoming packets signed with the previous
+// key continue to be accepted while all outbound packets are signed with the new key.
+func (m *KVMesh) RotateAuthKey(newK0, newK1 uint64, keepPrev bool) error {
+	if newK0 == 0 && newK1 == 0 {
+		return wire.ErrZeroAuthKey
+	}
+	m.keyMu.Lock()
+	defer m.keyMu.Unlock()
+	if keepPrev {
+		if m.k0 != newK0 || m.k1 != newK1 {
+			m.prevK0, m.prevK1 = m.k0, m.k1
+		}
+	} else {
+		m.prevK0, m.prevK1 = 0, 0
+	}
+	m.k0, m.k1 = newK0, newK1
+	return nil
+}
+
+func (m *KVMesh) authKeys() (k0, k1, prevK0, prevK1 uint64) {
+	m.keyMu.RLock()
+	k0, k1, prevK0, prevK1 = m.k0, m.k1, m.prevK0, m.prevK1
+	m.keyMu.RUnlock()
+	return k0, k1, prevK0, prevK1
+}
+
 func (m *KVMesh) sendTo(dst *net.UDPAddr, msg wire.KVSyncMsg) error {
 	if m.conn == nil || dst == nil {
 		return nil
 	}
-	raw, err := msg.MarshalSigned(m.k0, m.k1)
+	k0, k1, _, _ := m.authKeys()
+	raw, err := msg.MarshalSigned(k0, k1)
 	if err != nil {
 		return err
 	}
@@ -561,7 +592,8 @@ func (m *KVMesh) broadcast(msg wire.KVSyncMsg) {
 	if m.conn == nil || len(m.peers) == 0 {
 		return
 	}
-	raw, err := msg.MarshalSigned(m.k0, m.k1)
+	k0, k1, _, _ := m.authKeys()
+	raw, err := msg.MarshalSigned(k0, k1)
 	if err != nil {
 		return
 	}
@@ -591,7 +623,11 @@ func (m *KVMesh) recvLoop() {
 				continue
 			}
 		}
-		msg, err := wire.UnmarshalKVSyncVerified(buf[:n], m.k0, m.k1)
+		k0, k1, prevK0, prevK1 := m.authKeys()
+		msg, err := wire.UnmarshalKVSyncVerified(buf[:n], k0, k1)
+		if err != nil && (prevK0 != 0 || prevK1 != 0) {
+			msg, err = wire.UnmarshalKVSyncVerified(buf[:n], prevK0, prevK1)
+		}
 		if err != nil {
 			m.authRej.Add(1)
 			continue

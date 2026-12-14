@@ -2,6 +2,7 @@ package bpf
 
 import (
 	"encoding/binary"
+	"net"
 	"testing"
 
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
@@ -88,13 +89,29 @@ func TestDecodeSwarmEventAndFwdFallback(t *testing.T) {
 	binary.BigEndian.PutUint16(fraw[4:6], 9998)
 	fraw[6] = 1
 	fraw[7] = 7
-	fraw[8] = 0x53
+	fraw[8] = 0 // IPv4
+	fraw[28] = 0x53
 	fev, err := DecodeFwdFallback(fraw)
 	if err != nil {
-		t.Fatalf("DecodeFwdFallback: %v", err)
+		t.Fatalf("DecodeFwdFallback IPv4: %v", err)
 	}
 	if fev.DstIP.String() != "10.99.8.2" || fev.DstPort != 9998 || fev.Hop != 1 || len(fev.Frame) != wire.V2FrameSize || fev.Frame[0] != 0x53 {
-		t.Fatalf("unexpected fwd fallback: %+v", fev)
+		t.Fatalf("unexpected IPv4 fwd fallback: %+v", fev)
+	}
+
+	fraw6 := make([]byte, v2FwdFallbackSize)
+	binary.BigEndian.PutUint16(fraw6[4:6], 9998)
+	fraw6[6] = 2
+	fraw6[7] = 7
+	fraw6[8] = 1 // IPv6
+	copy(fraw6[12:28], net.ParseIP("fd00:5359:4e35::9").To16())
+	fraw6[28] = 0x59
+	fev6, err := DecodeFwdFallback(fraw6)
+	if err != nil {
+		t.Fatalf("DecodeFwdFallback IPv6: %v", err)
+	}
+	if !fev6.DstIP.Equal(net.ParseIP("fd00:5359:4e35::9")) || fev6.DstPort != 9998 || fev6.Hop != 2 || fev6.Frame[0] != 0x59 {
+		t.Fatalf("unexpected IPv6 fwd fallback: %+v", fev6)
 	}
 }
 

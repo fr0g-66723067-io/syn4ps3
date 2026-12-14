@@ -48,10 +48,11 @@
 #define V2_MAX_PLUGINS       8
 #define V2_MAX_PEERS         8
 #define V2_PLUGIN_NOT_LOADED 0xFE
-#define V2_FWD_MAC_MARKER    0xAA
-#define V2_FWD_COORD_MARKER  0x55
-#define V2_FWD_FALLBACK_SIZE 280
-#define V2_FWD_AUTH_OFF      84 /* 8-byte Hop-1 SipHash-2-4 MAC in body[84..91] */
+#define V2_FWD_MAC_MARKER      0xAA
+#define V2_FWD_COORD_MARKER    0x55
+#define V2_FWD_COORD_MARKER_V6 0x56
+#define V2_FWD_FALLBACK_SIZE   300
+#define V2_FWD_AUTH_OFF        84 /* 8-byte Hop-1 SipHash-2-4 MAC in body[84..91] */
 
 /* Domain separation tags for SipHash-2-4 (prepended as an 8-byte domain block). */
 #define V2_DOMAIN_CTRL  0x01ULL
@@ -116,7 +117,8 @@ struct v2_luts {
     __u16 exp_lut[256]; /* exp(-(delta)/16.0) * 1024 for delta = max_logit - logit in [0..255] */
 };
 
-/* Per-model control state with 128-bit SipHash-2-4 key and inline defense policy (shared with plugins). */
+/* Per-model control state with 128-bit SipHash-2-4 key, optional previous grace key
+ * for zero-downtime key rotation, and inline defense policy (shared with plugins). */
 struct v2_model_ctrl {
     __u32 active_slot;
     __u32 policy_mask;
@@ -127,6 +129,8 @@ struct v2_model_ctrl {
     __u8  inline_model_id;
     __u64 auth_k0;
     __u64 auth_k1;
+    __u64 prev_auth_k0;
+    __u64 prev_auth_k1;
 };
 
 #ifdef SYN4PS3_BPF_COMPAT_H
@@ -159,12 +163,13 @@ struct v2_plugin_cfg {
 /* Peer L2/L3 route entry for zero-copy XDP-to-XDP latent tensor forwarding (OP_SWARM_FORWARD). */
 struct v2_peer_route {
     __u32 active;
-    __u32 dst_ip;       /* target peer IPv4 address in network byte order */
+    __u32 dst_ip;       /* target peer IPv4 address in network byte order (when is_ipv6 == 0) */
     __u16 dst_port;     /* target peer UDP port in network byte order */
     __u8  dst_mac[6];   /* optional static fallback next-hop MAC (zeroed = pure bpf_fib_lookup) */
     __u8  src_mac[6];   /* optional static fallback egress MAC */
     __u8  use_fib;      /* 1 = live kernel bpf_fib_lookup() for same-L2 & cross-subnet L3 routing */
-    __u8  pad;
+    __u8  is_ipv6;      /* 0 = IPv4 (AF_INET), 1 = IPv6 (AF_INET6) */
+    __u8  dst_ip6[16];  /* target peer IPv6 address in network byte order (when is_ipv6 == 1) */
 };
 
 static __always_inline __s32 v2_clamp_s32(__s64 v) {

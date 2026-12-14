@@ -47,6 +47,21 @@
 #ifndef AF_INET
 #define AF_INET 2
 #endif
+#ifndef AF_INET6
+#define AF_INET6 10
+#endif
+
+static __always_inline int syn_is_invalid_unicast_ipv6(const struct in6_addr *a) {
+    __u32 w0 = a->in6_u.u6_addr32[0];
+    __u32 w1 = a->in6_u.u6_addr32[1];
+    __u32 w2 = a->in6_u.u6_addr32[2];
+    __u32 w3 = a->in6_u.u6_addr32[3];
+    if ((w0 | w1 | w2 | w3) == 0U)
+        return 1; /* :: unspecified */
+    if (a->in6_u.u6_addr8[0] == 0xFFU)
+        return 1; /* ff00::/8 multicast */
+    return 0;
+}
 
 /* CO-RE field relocation helper using clang's preserve_access_index builtin */
 #define BPF_CORE_READ(src, field) \

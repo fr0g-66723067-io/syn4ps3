@@ -478,3 +478,58 @@ func TestKVMeshSecurityInvariants(t *testing.T) {
 		t.Fatalf("mesh degraded after malformed frames")
 	}
 }
+
+func TestKVMeshZeroDowntimeKeyRotation(t *testing.T) {
+	k0Old, k1Old := uint64(0x0102030405060708), uint64(0x1112131415161718)
+	k0New, k1New := uint64(0xA1A2A3A4A5A6A7A8), uint64(0xB1B2B3B4B5B6B7B8)
+
+	addrs := allocDistinctUDPAddrs(t, 2)
+	a1, a2 := addrs[0], addrs[1]
+	peers := []PeerSyncEndpoint{{ID: "n1", Addr: a1}, {ID: "n2", Addr: a2}}
+
+	m1, err := NewKVMesh("n1", a1, peers, k0Old, k1Old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m1.Close()
+	m2, err := NewKVMesh("n2", a2, peers, k0Old, k1Old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+
+	// Rotate n1 first with grace window enabled; n2 is still on old key.
+	if err := m1.RotateAuthKey(k0New, k1New, true); err != nil {
+		t.Fatalf("m1.RotateAuthKey(keepPrev=true): %v", err)
+	}
+	m2.Put("during-rollout", []byte("from-old-key"))
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if v, _, _, ok := m1.Get("during-rollout"); ok && string(v) == "from-old-key" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if v, _, _, ok := m1.Get("during-rollout"); !ok || string(v) != "from-old-key" {
+		t.Fatalf("n1 failed to accept old-key replication during grace window")
+	}
+
+	// Rotate n2 to new key and clear grace on n1 -> new key replicates cleanly.
+	if err := m2.RotateAuthKey(k0New, k1New, false); err != nil {
+		t.Fatalf("m2.RotateAuthKey: %v", err)
+	}
+	if err := m1.RotateAuthKey(k0New, k1New, false); err != nil {
+		t.Fatalf("m1.RotateAuthKey(keepPrev=false): %v", err)
+	}
+	m1.Put("post-rollout", []byte("from-new-key"))
+	deadline = time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if v, _, _, ok := m2.Get("post-rollout"); ok && string(v) == "from-new-key" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if v, _, _, ok := m2.Get("post-rollout"); !ok || string(v) != "from-new-key" {
+		t.Fatalf("n2 failed to receive new-key replication after full rotation")
+	}
+}

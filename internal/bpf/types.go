@@ -28,7 +28,7 @@ const (
 
 	v2EventSize       = 32
 	v2SwarmEventSize  = 216
-	v2FwdFallbackSize = 280
+	v2FwdFallbackSize = 300
 
 	// V2ModelRawSize is the exact binary size of struct v2_model (2,928 bytes).
 	V2ModelRawSize = 2928
@@ -90,7 +90,7 @@ type Event struct {
 }
 
 // V2ModelCtrl configures per-model policy enforcement, autonomous inline defense,
-// and the 128-bit SipHash-2-4 secret key.
+// and the 128-bit SipHash-2-4 secret key (plus optional previous grace key for rotation).
 type V2ModelCtrl struct {
 	PolicyMask    uint32
 	InlineEnforce bool
@@ -99,6 +99,8 @@ type V2ModelCtrl struct {
 	InlineModelID uint8
 	AuthK0        uint64
 	AuthK1        uint64
+	PrevAuthK0    uint64
+	PrevAuthK1    uint64
 }
 
 // V2FlowEntry summarizes one live tracked flow and its autonomous ML verdict.
@@ -329,17 +331,23 @@ func DecodeSwarmEvent(raw []byte) (SwarmEvent, error) {
 	}, nil
 }
 
-// DecodeFwdFallback parses a raw 280-byte ringbuf sample matching struct v2_fwd_fallback.
+// DecodeFwdFallback parses a raw 300-byte ringbuf sample matching struct v2_fwd_fallback.
 func DecodeFwdFallback(raw []byte) (FwdFallbackEvent, error) {
 	if len(raw) < v2FwdFallbackSize {
 		return FwdFallbackEvent{}, fmt.Errorf("v2 fwd fallback too short: %d < %d", len(raw), v2FwdFallbackSize)
 	}
+	var dstIP net.IP
+	if raw[8] != 0 {
+		dstIP = net.IP(append([]byte(nil), raw[12:28]...))
+	} else {
+		dstIP = net.IPv4(raw[0], raw[1], raw[2], raw[3])
+	}
 	return FwdFallbackEvent{
-		DstIP:   net.IPv4(raw[0], raw[1], raw[2], raw[3]),
+		DstIP:   dstIP,
 		DstPort: binary.BigEndian.Uint16(raw[4:6]),
 		Hop:     raw[6],
 		FibRC:   raw[7],
-		Frame:   append([]byte(nil), raw[8:8+wire.V2FrameSize]...),
+		Frame:   append([]byte(nil), raw[28:28+wire.V2FrameSize]...),
 	}, nil
 }
 

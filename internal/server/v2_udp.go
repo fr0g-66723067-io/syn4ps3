@@ -67,11 +67,13 @@ type v2SlotCtrl struct {
 // V2UDPServer implements the 272-byte "SYN5" v2 inference and authenticated control protocol
 // in pure Go userspace with bit-exact parity to bpf/xdp_v2.c.
 type V2UDPServer struct {
-	conn   *net.UDPConn
-	start  time.Time
-	luts   nn.V2LUTs
-	authK0 uint64
-	authK1 uint64
+	conn       *net.UDPConn
+	start      time.Time
+	luts       nn.V2LUTs
+	authK0     uint64
+	authK1     uint64
+	prevAuthK0 uint64
+	prevAuthK1 uint64
 
 	closeOnce sync.Once
 	mu        sync.Mutex
@@ -152,6 +154,26 @@ func (s *V2UDPServer) Close() error {
 		}
 	})
 	return err
+}
+
+// RotateAuthKey updates the active 128-bit SipHash-2-4 key without restarting the UDP server.
+// When keepPrev is true and the key changed, the previous active key stays accepted in a grace
+// slot for incoming authenticated control frames while replies are signed with the new active key.
+func (s *V2UDPServer) RotateAuthKey(newK0, newK1 uint64, keepPrev bool) error {
+	if newK0 == 0 && newK1 == 0 {
+		return wire.ErrZeroAuthKey
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if keepPrev {
+		if s.authK0 != newK0 || s.authK1 != newK1 {
+			s.prevAuthK0, s.prevAuthK1 = s.authK0, s.authK1
+		}
+	} else {
+		s.prevAuthK0, s.prevAuthK1 = 0, 0
+	}
+	s.authK0, s.authK1 = newK0, newK1
+	return nil
 }
 
 // SwapModel atomically loads m into the inactive slot of modelID and flips active_slot.
@@ -318,7 +340,11 @@ func (s *V2UDPServer) handleFrame(req wire.V2Frame) (wire.V2Frame, bool) {
 
 	case wire.V2OpWeightDelta, wire.V2OpPolicySet, wire.V2OpFlowReset:
 		updateSeq := binary.BigEndian.Uint32(req.Body[8:12])
-		if !wire.VerifyV2ControlMAC(s.authK0, s.authK1, req) || !checkControlReplayLocked(ctrl, updateSeq) {
+		macOK := wire.VerifyV2ControlMAC(s.authK0, s.authK1, req)
+		if !macOK && (s.prevAuthK0 != 0 || s.prevAuthK1 != 0) {
+			macOK = wire.VerifyV2ControlMAC(s.prevAuthK0, s.prevAuthK1, req)
+		}
+		if !macOK || !checkControlReplayLocked(ctrl, updateSeq) {
 			s.stats.AuthFail++
 			return wire.V2Frame{}, false
 		}
