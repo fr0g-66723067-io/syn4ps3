@@ -78,7 +78,7 @@ struct v2_scratch {
     __u8  active_slot;
     __u8  batch_len;
     __u8  batch_idx;
-    __u8  pad;
+    __u8  is_ipv6;
     __u64 flow_pkts;
     __u64 flow_bytes;
     __u32 flow_ewma_iat_us;
@@ -602,6 +602,205 @@ static __always_inline void v2_swap_and_csum(struct xdp_md *ctx,
     udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
 }
 
+static __always_inline __u32 v2_ipv6_flow_key(const struct in6_addr *addr) {
+    __u32 k = addr->in6_u.u6_addr32[0] ^
+              addr->in6_u.u6_addr32[1] ^
+              addr->in6_u.u6_addr32[2] ^
+              addr->in6_u.u6_addr32[3];
+    return k ? k : 1U;
+}
+
+static __always_inline int v2_parse_packet_v6(struct xdp_md *ctx,
+                                              struct ethhdr **eth_out,
+                                              struct ipv6hdr **ip6_out,
+                                              struct udphdr **udp_out,
+                                              struct v2_msg **msg_out) {
+    void *data     = (void *)(long)BPF_CORE_READ(ctx, data);
+    void *data_end = (void *)(long)BPF_CORE_READ(ctx, data_end);
+
+    struct ethhdr *eth;
+    void *l3;
+    __be16 proto;
+    if (syn_parse_eth_l3(data, data_end, &eth, &l3, &proto) < 0)
+        return -1;
+    if (proto != bpf_htons(ETH_P_IPV6))
+        return -1;
+
+    struct ipv6hdr *ip6 = l3;
+    if ((void *)(ip6 + 1) > data_end)
+        return -1;
+    if (ip6->version != 6 || ip6->nexthdr != IPPROTO_UDP)
+        return -1;
+
+    struct udphdr *udp = (void *)(ip6 + 1);
+    if ((void *)(udp + 1) > data_end)
+        return -1;
+    if (udp->dest != bpf_htons(V2_PORT))
+        return -1;
+    __u16 ulen = bpf_ntohs(udp->len);
+    if (ulen != sizeof(*udp) + sizeof(struct v2_msg))
+        return -1;
+    if (bpf_ntohs(ip6->payload_len) != ulen)
+        return -1;
+
+    struct v2_msg *msg = (void *)(udp + 1);
+    if ((void *)(msg + 1) > data_end)
+        return -1;
+    if (msg->magic != bpf_htonl(V2_MAGIC) || msg->version != V2_VERSION)
+        return -1;
+
+    *eth_out = eth;
+    *ip6_out = ip6;
+    *udp_out = udp;
+    *msg_out = msg;
+    return 0;
+}
+
+static __always_inline void v2_swap_and_csum_v6(struct xdp_md *ctx,
+                                                struct ethhdr *eth,
+                                                struct ipv6hdr *ip6,
+                                                struct udphdr *udp,
+                                                struct v2_msg *msg) {
+    __u8 tmp_mac[ETH_ALEN];
+#pragma unroll
+    for (int i = 0; i < ETH_ALEN; i++) {
+        tmp_mac[i] = eth->h_dest[i];
+        eth->h_dest[i] = eth->h_source[i];
+        eth->h_source[i] = tmp_mac[i];
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        __be32 t = ip6->saddr.in6_u.u6_addr32[i];
+        ip6->saddr.in6_u.u6_addr32[i] = ip6->daddr.in6_u.u6_addr32[i];
+        ip6->daddr.in6_u.u6_addr32[i] = t;
+    }
+    ip6->hop_limit = 64;
+
+    __be16 tmp_port = udp->source;
+    udp->source     = udp->dest;
+    udp->dest       = tmp_port;
+    udp->check      = 0;
+
+    __u32 sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        sum += (__u32)ip6->saddr.in6_u.u6_addr16[i];
+        sum += (__u32)ip6->daddr.in6_u.u6_addr16[i];
+    }
+    sum += bpf_htons(IPPROTO_UDP);
+    sum += udp->len;
+    sum += udp->source;
+    sum += udp->dest;
+    sum += udp->len;
+
+    struct csum_loop_ctx lctx = {
+        .base     = (const __u8 *)msg,
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+        .sum      = sum,
+    };
+    bpf_loop(V2_FRAME_SIZE / 2, v2_csum_word_cb, &lctx, 0);
+
+    sum = lctx.sum;
+    sum = (sum & 0xFFFFU) + (sum >> 16);
+    sum = (sum & 0xFFFFU) + (sum >> 16);
+    __u16 res = (__u16)(~sum);
+    udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
+}
+
+static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md *ctx,
+                                                                   const struct ipv6hdr *ip6,
+                                                                   __u32 src_key) {
+    void *data_end = (void *)(long)BPF_CORE_READ(ctx, data_end);
+    __u64 now      = bpf_ktime_get_ns();
+    __u32 pkt_len  = 40U + (__u32)bpf_ntohs(ip6->payload_len);
+    __u64 max_len  = (__u64)((const __u8 *)data_end - (const __u8 *)ip6);
+    if (pkt_len > max_len)
+        pkt_len = (__u32)max_len;
+    __u16 dport = 0;
+    const __u8 *l4 = (const __u8 *)(ip6 + 1);
+    if (ip6->nexthdr == IPPROTO_UDP) {
+        const struct udphdr *u = (const void *)l4;
+        if ((const void *)(u + 1) <= data_end)
+            dport = bpf_ntohs(u->dest);
+    } else if (ip6->nexthdr == IPPROTO_TCP) {
+        const struct tcphdr *t = (const void *)l4;
+        if ((const void *)(t + 1) <= data_end)
+            dport = bpf_ntohs(t->dest);
+    }
+
+    __s32 len_feat = (__s32)(pkt_len >> 3) - 60;
+    if (len_feat < -120)
+        len_feat = -120;
+    else if (len_feat > 120)
+        len_feat = 120;
+
+    struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &src_key);
+    if (!fs) {
+        struct v2_flow_state init = {};
+        init.pkt_count      = 1;
+        init.byte_count     = pkt_len;
+        init.last_ts_ns     = now;
+        init.ewma_len       = pkt_len;
+        init.ewma_iat_us    = 10000;
+        init.last_dport     = dport;
+        init.hist_idx       = 1;
+        init.verdict        = V2_VERDICT_ALLOW;
+        init.recent_lens[0] = (__s8)len_feat;
+        init.recent_iats[0] = 0;
+        if (ip6->nexthdr == IPPROTO_TCP)
+            init.tcp_count = 1;
+        else if (ip6->nexthdr == IPPROTO_UDP)
+            init.udp_count = 1;
+        else if (ip6->nexthdr == IPPROTO_ICMPV6)
+            init.icmp_count = 1;
+        if (bpf_map_update_elem(&v2_flow_map, &src_key, &init, BPF_ANY) < 0) {
+            v2_inc_stat(V2_STAT_FLOW_ERR);
+            return (void *)0;
+        }
+        v2_inc_stat(V2_STAT_FLOW_PACKETS);
+        return bpf_map_lookup_elem(&v2_flow_map, &src_key);
+    }
+
+    __u64 delta_us = (now > fs->last_ts_ns) ? ((now - fs->last_ts_ns) / 1000ULL) : 0;
+    if (delta_us > 1000000ULL)
+        delta_us = 1000000ULL;
+
+    fs->pkt_count++;
+    fs->byte_count += pkt_len;
+    fs->last_ts_ns  = now;
+    fs->ewma_len    = (fs->ewma_len * 7U + pkt_len) >> 3;
+    fs->ewma_iat_us = (fs->ewma_iat_us * 7U + (__u32)delta_us) >> 3;
+
+    if (ip6->nexthdr == IPPROTO_TCP)
+        fs->tcp_count++;
+    else if (ip6->nexthdr == IPPROTO_UDP)
+        fs->udp_count++;
+    else if (ip6->nexthdr == IPPROTO_ICMPV6)
+        fs->icmp_count++;
+
+    if (dport != 0 && dport != fs->last_dport) {
+        if (fs->port_changes < 0xFFFFU)
+            fs->port_changes++;
+        fs->unique_port_xor ^= (__u32)dport;
+        fs->last_dport = dport;
+    }
+
+    __s32 iat_feat = 100 - (__s32)(delta_us >> 6);
+    if (iat_feat < -120)
+        iat_feat = -120;
+    else if (iat_feat > 120)
+        iat_feat = 120;
+
+    __u8 idx = fs->hist_idx & 15U;
+    fs->recent_lens[idx] = (__s8)len_feat;
+    fs->recent_iats[idx] = (__s8)iat_feat;
+    fs->hist_idx = (idx + 1U) & 15U;
+
+    v2_inc_stat(V2_STAT_FLOW_PACKETS);
+    return fs;
+}
+
 /* Update live per-flow temporal telemetry and return pointer to updated flow state. */
 static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *ctx,
                                                                 const struct iphdr *ip,
@@ -892,6 +1091,168 @@ int xdp_v2_entry(struct xdp_md *ctx) {
     __be16 proto;
     if (syn_parse_eth_l3(data, data_end, &eth, &l3, &proto) < 0)
         return XDP_PASS;
+
+    if (proto == bpf_htons(ETH_P_IPV6)) {
+        struct ipv6hdr *ip6 = l3;
+        if ((void *)(ip6 + 1) > data_end || ip6->version != 6)
+            return XDP_PASS;
+        __u32 src_key = v2_ipv6_flow_key(&ip6->saddr);
+        struct udphdr *udp6 = (void *)(ip6 + 1);
+        int is_v2_v6 = 0;
+        struct v2_msg *msg6 = (void *)0;
+        if (ip6->nexthdr == IPPROTO_UDP && (void *)(udp6 + 1) <= data_end &&
+            udp6->dest == bpf_htons(V2_PORT)) {
+            __u16 ulen = bpf_ntohs(udp6->len);
+            if (ulen == sizeof(*udp6) + sizeof(struct v2_msg) &&
+                bpf_ntohs(ip6->payload_len) == ulen) {
+                msg6 = (void *)(udp6 + 1);
+                if ((void *)(msg6 + 1) <= data_end &&
+                    msg6->magic == bpf_htonl(V2_MAGIC) &&
+                    msg6->version == V2_VERSION) {
+                    is_v2_v6 = 1;
+                }
+            }
+        }
+        if (!is_v2_v6) {
+            struct v2_flow_state *fs = v2_track_live_flow_v6(ctx, ip6, src_key);
+            if (!fs)
+                return XDP_PASS;
+            __u32 zero6 = 0;
+            struct v2_model_ctrl *gctrl = bpf_map_lookup_elem(&v2_ctrl_map, &zero6);
+            if (!gctrl || !gctrl->inline_enforce)
+                return XDP_PASS;
+            __u32 stride = gctrl->eval_stride ? gctrl->eval_stride : 8U;
+            if (fs->pkt_count >= stride && (fs->pkt_count % stride) == 0) {
+                struct v2_scratch *sc = bpf_map_lookup_elem(&v2_scratch_map, &zero6);
+                __u32 mid = (__u32)(gctrl->inline_model_id & (V2_MAX_MODELS - 1));
+                struct v2_model_ctrl *mctrl = bpf_map_lookup_elem(&v2_ctrl_map, &mid);
+                if (sc && mctrl) {
+                    sc->seq             = (__u32)fs->pkt_count;
+                    sc->src_ip          = src_key;
+                    sc->src_port        = 0;
+                    sc->ingress_ifindex = BPF_CORE_READ(ctx, ingress_ifindex);
+                    sc->opcode          = V2_OP_INLINE_AUTO;
+                    sc->model_id        = (__u8)mid;
+                    sc->active_slot     = (__u8)(mctrl->active_slot & 1U);
+                    sc->batch_len       = 1;
+                    sc->batch_idx       = 0;
+                    sc->is_ipv6         = 1;
+                    v2_flow_to_features(fs, sc->inputs[0]);
+                    v2_inc_stat(V2_STAT_TAIL_CALLS);
+                    bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
+                    v2_inc_stat(V2_STAT_ERR);
+                }
+            }
+            if (fs->verdict == V2_VERDICT_DROP) {
+                v2_inc_stat(V2_STAT_INLINE_DROP);
+                return XDP_DROP;
+            }
+            v2_inc_stat(V2_STAT_INLINE_ALLOW);
+            return XDP_PASS;
+        }
+        if (msg6->opcode & V2_OP_RESP_BIT)
+            return XDP_PASS;
+        __u32 mid6 = (__u32)(msg6->model_id & (V2_MAX_MODELS - 1));
+        struct v2_model_ctrl *ctrl6 = bpf_map_lookup_elem(&v2_ctrl_map, &mid6);
+        if (!ctrl6) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_PASS;
+        }
+        v2_inc_stat(V2_STAT_RX_VALID);
+        __u8 op6 = msg6->opcode;
+        if (op6 == V2_OP_PING) {
+            __u64 now = bpf_ktime_get_ns();
+            msg6->ack     = msg6->seq;
+            msg6->opcode  = op6 | V2_OP_RESP_BIT;
+            write_be64(&msg6->body[0], now);
+            msg6->body[8]  = (__u8)(ctrl6->active_slot & 1U);
+            msg6->body[9]  = V2_MAX_MODELS;
+            msg6->body[10] = ctrl6->inline_enforce;
+            msg6->body[11] = ctrl6->eval_stride;
+            msg6->body[12] = ctrl6->conf_threshold;
+            v2_swap_and_csum_v6(ctx, eth, ip6, udp6, msg6);
+            v2_inc_stat(V2_STAT_TX_OK);
+            return XDP_TX;
+        }
+        if (op6 == V2_OP_STATS) {
+            msg6->ack    = msg6->seq;
+            msg6->opcode = op6 | V2_OP_RESP_BIT;
+            write_be64(&msg6->body[0],  v2_read_cpu_stat(V2_STAT_RX_VALID));
+            write_be64(&msg6->body[8],  v2_read_cpu_stat(V2_STAT_TX_OK));
+            write_be64(&msg6->body[16], v2_read_cpu_stat(V2_STAT_POLICY_DROP));
+            write_be64(&msg6->body[24], v2_read_cpu_stat(V2_STAT_TAIL_CALLS));
+            write_be64(&msg6->body[32], v2_read_cpu_stat(V2_STAT_WEIGHT_UPDATE));
+            write_be64(&msg6->body[40], v2_read_cpu_stat(V2_STAT_FLOW_PACKETS));
+            write_be64(&msg6->body[48], v2_read_cpu_stat(V2_STAT_RING_EMIT));
+            write_be64(&msg6->body[56], v2_read_cpu_stat(V2_STAT_INLINE_ALLOW));
+            write_be64(&msg6->body[64], v2_read_cpu_stat(V2_STAT_INLINE_DROP));
+            v2_swap_and_csum_v6(ctx, eth, ip6, udp6, msg6);
+            v2_inc_stat(V2_STAT_TX_OK);
+            return XDP_TX;
+        }
+        if (op6 != V2_OP_INFER && op6 != V2_OP_BATCH_INFER &&
+            op6 != V2_OP_POLICY_ENFORCE && op6 != V2_OP_FLOW_INFER) {
+            return XDP_PASS;
+        }
+        __u32 zero6 = 0;
+        struct v2_scratch *sc = bpf_map_lookup_elem(&v2_scratch_map, &zero6);
+        if (!sc) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_PASS;
+        }
+        __u8 blen6 = 1;
+        if (op6 == V2_OP_BATCH_INFER) {
+            blen6 = msg6->batch_len;
+            if (blen6 < 1)
+                blen6 = 1;
+            else if (blen6 > V2_MAX_BATCH)
+                blen6 = V2_MAX_BATCH;
+        }
+        sc->seq             = bpf_ntohl(msg6->seq);
+        sc->src_ip          = src_key;
+        sc->src_port        = udp6->source;
+        sc->ingress_ifindex = BPF_CORE_READ(ctx, ingress_ifindex);
+        sc->opcode          = op6;
+        sc->model_id        = (__u8)mid6;
+        sc->active_slot     = (__u8)(ctrl6->active_slot & 1U);
+        sc->batch_len       = blen6;
+        sc->batch_idx       = 0;
+        sc->is_ipv6         = 1;
+        if (op6 == V2_OP_FLOW_INFER) {
+            struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &src_key);
+            if (fs) {
+                v2_flow_to_features(fs, sc->inputs[0]);
+                sc->flow_pkts         = fs->pkt_count;
+                sc->flow_bytes        = fs->byte_count;
+                sc->flow_ewma_iat_us  = fs->ewma_iat_us;
+                sc->flow_ewma_len     = fs->ewma_len;
+                sc->flow_port_changes = fs->port_changes;
+            } else {
+#pragma unroll
+                for (int i = 0; i < V2_IN_DIM; i++) {
+                    sc->inputs[0][i] = 0;
+                }
+                sc->flow_pkts         = 0;
+                sc->flow_bytes        = 0;
+                sc->flow_ewma_iat_us  = 0;
+                sc->flow_ewma_len     = 0;
+                sc->flow_port_changes = 0;
+            }
+        } else {
+            for (int b = 0; b < V2_MAX_BATCH; b++) {
+                if ((__u8)b >= blen6)
+                    break;
+                for (int i = 0; i < V2_IN_DIM; i++) {
+                    sc->inputs[b][i] = (__s8)msg6->body[b * V2_IN_DIM + i];
+                }
+            }
+        }
+        v2_inc_stat(V2_STAT_TAIL_CALLS);
+        bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
+        v2_inc_stat(V2_STAT_ERR);
+        return XDP_PASS;
+    }
+
     if (proto != bpf_htons(ETH_P_IP))
         return XDP_PASS;
 
@@ -953,6 +1314,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
                 sc->active_slot     = (__u8)(mctrl->active_slot & 1U);
                 sc->batch_len       = 1;
                 sc->batch_idx       = 0;
+                sc->is_ipv6         = 0;
                 v2_flow_to_features(fs, sc->inputs[0]);
                 v2_inc_stat(V2_STAT_TAIL_CALLS);
                 bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
@@ -1291,6 +1653,7 @@ dispatch_infer:
     sc->active_slot     = (__u8)(ctrl->active_slot & 1U);
     sc->batch_len       = blen;
     sc->batch_idx       = 0;
+    sc->is_ipv6         = 0;
 
     if (op == V2_OP_FLOW_INFER) {
         __be32 target_ip = bpf_htonl(read_be32(&msg->body[0]));
@@ -1727,6 +2090,60 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_POLICY_DROP,
                       sc->opcode, sc->model_id, sc->active_slot, pred, conf, out);
         return XDP_DROP;
+    }
+
+    if (sc->is_ipv6) {
+        struct ethhdr *eth6;
+        struct ipv6hdr *ip6;
+        struct udphdr *udp6;
+        struct v2_msg *msg6;
+        if (v2_parse_packet_v6(ctx, &eth6, &ip6, &udp6, &msg6) < 0) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_PASS;
+        }
+        __u8 act6 = (sc->opcode == V2_OP_FLOW_INFER) ? V2_ACT_FLOW_INFER : V2_ACT_INFER;
+        v2_emit_event(sc->src_ip, sc->src_port, sc->seq, act6,
+                      sc->opcode, sc->model_id, sc->active_slot, pred, conf, out);
+        msg6->ack       = msg6->seq;
+        msg6->opcode    = sc->opcode | V2_OP_RESP_BIT;
+        msg6->model_id  = sc->model_id;
+        msg6->batch_len = sc->batch_len;
+        for (int i = 0; i < V2_MAX_BATCH; i++) {
+            if ((__u8)i >= sc->batch_len)
+                break;
+            __u32 off = (__u32)i * 16U;
+#pragma unroll
+            for (int o = 0; o < V2_OUT_DIM; o++) {
+                msg6->body[off + o] = (__u8)sc->batch_outs[i][o];
+            }
+            msg6->body[off + 8]  = sc->batch_preds[i];
+            msg6->body[off + 9]  = sc->batch_confs[i];
+            msg6->body[off + 10] = sc->active_slot;
+            msg6->body[off + 11] = sc->model_id;
+            msg6->body[off + 12] = 0;
+            msg6->body[off + 13] = 0;
+            msg6->body[off + 14] = 0;
+            msg6->body[off + 15] = 0;
+        }
+        if (sc->opcode == V2_OP_FLOW_INFER) {
+            write_be64(&msg6->body[16], sc->flow_pkts);
+            write_be64(&msg6->body[24], sc->flow_bytes);
+            msg6->body[32] = (__u8)(sc->flow_ewma_iat_us >> 24);
+            msg6->body[33] = (__u8)(sc->flow_ewma_iat_us >> 16);
+            msg6->body[34] = (__u8)(sc->flow_ewma_iat_us >> 8);
+            msg6->body[35] = (__u8)(sc->flow_ewma_iat_us);
+            msg6->body[36] = (__u8)(sc->flow_ewma_len >> 24);
+            msg6->body[37] = (__u8)(sc->flow_ewma_len >> 16);
+            msg6->body[38] = (__u8)(sc->flow_ewma_len >> 8);
+            msg6->body[39] = (__u8)(sc->flow_ewma_len);
+            msg6->body[40] = (__u8)(sc->flow_port_changes >> 24);
+            msg6->body[41] = (__u8)(sc->flow_port_changes >> 16);
+            msg6->body[42] = (__u8)(sc->flow_port_changes >> 8);
+            msg6->body[43] = (__u8)(sc->flow_port_changes);
+        }
+        v2_swap_and_csum_v6(ctx, eth6, ip6, udp6, msg6);
+        v2_inc_stat(V2_STAT_TX_OK);
+        return XDP_TX;
     }
 
     struct ethhdr *eth;

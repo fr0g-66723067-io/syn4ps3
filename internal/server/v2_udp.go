@@ -123,13 +123,13 @@ func ListenV2UDP(listenAddr string, cfg V2UDPConfig) (*V2UDPServer, error) {
 		}
 	}
 
-	addr, err := net.ResolveUDPAddr("udp4", listenAddr)
+	addr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
-		return nil, fmt.Errorf("resolve v2 udp4 %q: %w", listenAddr, err)
+		return nil, fmt.Errorf("resolve v2 udp %q: %w", listenAddr, err)
 	}
-	conn, err := net.ListenUDP("udp4", addr)
+	conn, err := net.ListenUDP("udp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("listen v2 udp4 %q: %w", listenAddr, err)
+		return nil, fmt.Errorf("listen v2 udp %q: %w", listenAddr, err)
 	}
 	s.conn = conn
 	return s, nil

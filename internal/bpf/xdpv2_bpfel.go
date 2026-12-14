@@ -123,7 +123,7 @@ type xdpv2V2Scratch struct {
 	ActiveSlot      uint8
 	BatchLen        uint8
 	BatchIdx        uint8
-	Pad             uint8
+	IsIpv6          uint8
 	_               [4]byte
 	FlowPkts        uint64
 	FlowBytes       uint64
