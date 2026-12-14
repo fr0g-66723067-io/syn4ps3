@@ -14,6 +14,7 @@ import (
 
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/client"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/metrics"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/server"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
@@ -131,6 +132,7 @@ func cmdV2Serve(args []string) error {
 	inlineModelID := fs.Uint("inline-model-id", 0, "model_id (0..7) used for autonomous inline flow defense")
 	authFlags := bindAuthKeyFlags(fs)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory")
+	metricsListen := fs.String("metrics-listen", "", "optional Prometheus /metrics HTTP listen address (e.g. 127.0.0.1:9108)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -201,11 +203,29 @@ func cmdV2Serve(args []string) error {
 		}
 	}()
 
+	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	if *metricsListen != "" {
+		msrv, err := metrics.Start(ctx, *metricsListen, func() (metrics.Snapshot, error) {
+			st, err := runner.Stats()
+			if err != nil {
+				return metrics.Snapshot{}, err
+			}
+			plugs, _, _ := runner.PluginTelemetry(0)
+			return metrics.Snapshot{Node: *iface, Mode: "xdp-" + *mode, V2: st, Plugins: plugs}, nil
+		})
+		if err != nil {
+			return err
+		}
+		defer msrv.Close()
+		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
+	}
+
 	fmt.Printf("syn4ps3 v2 XDP attached iface=%s mode=%s port=%d models=%d policy_mask=0x%x inline=%v stride=%d conf_th=%d pin_dir=%s\n",
 		*iface, *mode, wire.V2DefaultPort, len(models), *policyMask, *inlineEnforce, *evalStride, *confThreshold, *pinDir)
 
-	sig := waitForSignal()
-	fmt.Printf("received %s, detaching v2 XDP...\n", sig)
+	<-ctx.Done()
+	fmt.Println("received signal, detaching v2 XDP...")
 	return nil
 }
 
@@ -221,6 +241,7 @@ func cmdV2ServeUDP(args []string) error {
 	confThreshold := fs.Uint("conf-threshold", 80, "initial conf_threshold (0..255) reported by OP_PING")
 	inlineModelID := fs.Uint("inline-model-id", 0, "initial inline_model_id (0..7)")
 	authFlags := bindAuthKeyFlags(fs)
+	metricsListen := fs.String("metrics-listen", "", "optional Prometheus /metrics HTTP listen address (e.g. 127.0.0.1:9108)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -285,6 +306,35 @@ func cmdV2ServeUDP(args []string) error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	if *metricsListen != "" {
+		msrv, err := metrics.Start(ctx, *metricsListen, func() (metrics.Snapshot, error) {
+			st := srv.Stats()
+			return metrics.Snapshot{
+				Node: srv.Addr(),
+				Mode: "v2-udp",
+				V2: synbpf.V2Stats{
+					RxValid:      st.RxValid,
+					TxOK:         st.TxOK,
+					PolicyDrop:   st.PolicyDrop,
+					TailCalls:    st.TailCalls,
+					WeightUpdate: st.WeightUpdate,
+					PolicySet:    st.PolicySet,
+					FlowReset:    st.FlowReset,
+					AuthFail:     st.AuthFail,
+					FlowPackets:  st.FlowPackets,
+					RingEmit:     st.RingEmit,
+					InlineAllow:  st.InlineAllow,
+					InlineDrop:   st.InlineDrop,
+					Err:          st.TxErr,
+				},
+			}, nil
+		})
+		if err != nil {
+			return err
+		}
+		defer msrv.Close()
+		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
+	}
 	fmt.Printf("syn4ps3 v2 userspace UDP server listening addr=%s models=%d policy_mask=0x%x\n",
 		srv.Addr(), len(models), *policyMask)
 	return srv.Serve(ctx)
