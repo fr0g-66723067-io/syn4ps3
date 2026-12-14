@@ -6,6 +6,8 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-14
+
 ### Added
 
 - **Bring-Your-Own-Dataset training pipeline (`internal/nn/dataset.go`, `train --dataset`, `v2-train --dataset`)**:

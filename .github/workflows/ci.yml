@@ -31,12 +31,17 @@ jobs:
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 \
               go build -trimpath -o /dev/null ./cmd/syn4ps3
+            GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 \
+              go build ./pkg/syn4ps3/... ./examples/...
           done
 
       - name: build native CLI and run artifact smoke test
         run: |
           make build
           sh tools/release/smoke.sh ./bin/syn4ps3
+          python3 -m unittest -v tools/test_export_weights.py
+          go run ./examples/02-adaptive-controller
+          go run ./examples/03-mcp-edge-swarm
 
       - name: C static analyzer and UBSan/ASan verification
         run: |
