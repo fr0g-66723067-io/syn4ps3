@@ -17,8 +17,10 @@ signed annotated tags (`vX.Y.Z`).
   Quantize externally trained float64 v1 (`16 -> 8 -> 4`) and v2 (`64 -> 32 -> 16 -> 8`,
   GELU+residual or ReLU-only) weights from PyTorch, NumPy, or JSON into bit-exact XDP
   `int8`/`int32` models with calibration parity metrics (`float_accuracy`, `quant_accuracy`,
-  `top1_agreement`, `max_abs_logit_err`) and a stdlib-only Python 3 export helper
-  (`tools/export_weights.py`).
+  `top1_agreement`, `max_abs_logit_err`), a stdlib-only Python 3 export helper
+  (`tools/export_weights.py`), optional CPU-only `torch`/`numpy` environment setup
+  (`tools/requirements-export.txt`, `make python-env`), and end-to-end export/quantize
+  verification tests (`tools/test_export_weights.py`).
 - **Importable cross-OS public Go SDK (`pkg/syn4ps3`)**: Pure-Go (`CGO_ENABLED=0`),
   5-target cross-OS public package exposing `"SYN4"`/`"SYN5"`/`"SWR1"`/`"SYNK"` wire
   framing, SipHash-2-4 key/MAC helpers (`GenerateKey128`, `LoadKeyFile`, `ParseHexKey128`,

@@ -13,7 +13,7 @@ RELEASE_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd
 DIST ?= dist
 RELEASE_LDFLAGS ?= -s -w $(LDFLAGS)
 
-.PHONY: all vmlinux generate build train v2-train check verify-static verify-kernel verify \
+.PHONY: all vmlinux generate build train v2-train python-env check verify-static verify-kernel verify \
 	test test-bpf test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
 	bench-e2e test-all release-gate release-binaries verify-release release clean
 
@@ -31,6 +31,17 @@ generate: vmlinux
 build:
 	mkdir -p bin
 	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN) ./cmd/syn4ps3
+
+# Creates .venv with CPU-only PyTorch + NumPy for tools/export_weights.py (.pt/.pth/.npz).
+python-env:
+	@if command -v uv >/dev/null 2>&1; then \
+	  uv venv .venv; \
+	  uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r tools/requirements-export.txt; \
+	else \
+	  python3 -m venv .venv; \
+	  .venv/bin/pip install --upgrade pip; \
+	  .venv/bin/pip install -r tools/requirements-export.txt; \
+	fi
 
 train: build
 	./$(BIN) train --out-weights testdata/weights_trained.json --out-samples testdata/samples_trained.json
