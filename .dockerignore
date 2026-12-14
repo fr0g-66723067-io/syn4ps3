@@ -1,0 +1,14 @@
+.git
+.github
+.venv
+bin
+dist
+deploy
+docs
+examples
+scripts
+verify
+tools
+*.pcap
+*.pcapng
+__pycache__

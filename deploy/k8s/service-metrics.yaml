@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: syn4ps3-v2-metrics
+  namespace: syn4ps3
+  labels:
+    app.kubernetes.io/name: syn4ps3-v2
+    app.kubernetes.io/component: metrics
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: syn4ps3-v2
+  ports:
+    - name: metrics
+      port: 9108
+      targetPort: metrics
+      protocol: TCP
