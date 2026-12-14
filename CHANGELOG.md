@@ -6,6 +6,26 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+### Added
+
+- **Inline-defense IPv4 & IPv6 LPM CIDR allowlist (`BPF_MAP_TYPE_LPM_TRIE`, `syn4ps3 v2-allowlist`, `--allowlist-cidrs`)**:
+  Added `v2_allow4_map` and `v2_allow6_map` (4,096 prefixes each, `BPF_F_NO_PREALLOC`) checked in
+  `bpf/xdp_v2.c` before autonomous inline ML drops so allowlisted management/infrastructure CIDRs
+  always `XDP_PASS` (including instant live rescue of previously dropped IPs without detaching XDP),
+  with live add/del/list APIs (`internal/bpf/v2_loader.go`), CLI management (`syn4ps3 v2-allowlist`),
+  and Prometheus metric `syn4ps3_v2_allowlist_pass_total` (`TestXDPV2LPMAllowlistIPv4AndIPv6`).
+- **Collision-free 128-bit IPv6 flow keys & IPv6 `OP_FLOW_RESET` (`bpf/v2_core.h`, `bpf/xdp_v2.c`, `internal/wire/v2.go`, `tools/syn4ps3_client.py`)**:
+  Replaced 32-bit XOR-folded `v2_flow_map` keys with 20-byte `struct v2_flow_key` (`{family, addr[16]}`)
+  so IPv4 and IPv6 flows are collision-free and rendered accurately by `syn4ps3 v2-flows`, added
+  explicit IPv6 target addressing to `OP_FLOW_INFER` (`body[4]=6`) and `OP_FLOW_RESET` (`body[16]=6`),
+  and wired SipHash-authenticated `OP_FLOW_RESET` directly over IPv6 (`TestXDPV2CollisionFreeIPv6FlowKeyAndReset`).
+- **Automated multi-arch GHCR container publish workflow with SLSA provenance (`.github/workflows/container.yml`)**:
+  SHA-pinned workflow publishing `linux/amd64` and `linux/arm64` `scratch` images to
+  `ghcr.io/fr0g-66723067-io/syn4ps3` on `v*` tags (`vX.Y.Z`, `vX.Y`, `latest`) with
+  `actions/attest-build-provenance` SLSA attestation.
+
 ## [0.4.0] - 2026-12-14
 
 ### Added
