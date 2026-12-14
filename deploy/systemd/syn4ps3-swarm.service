@@ -1,0 +1,50 @@
+[Unit]
+Description=syn4ps3 Sandboxed XDP Swarm Worker & KVMesh Node
+Documentation=https://github.com/fr0g-66723067-io/syn4ps3
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=syn4ps3
+Group=syn4ps3
+EnvironmentFile=-/etc/syn4ps3/swarm.env
+StateDirectory=syn4ps3
+StateDirectoryMode=0700
+ExecStart=/usr/local/bin/syn4ps3 swarm-node \
+  --id ${SYN4PS3_NODE_ID} \
+  --iface ${SYN4PS3_IFACE} \
+  --mode ${SYN4PS3_XDP_MODE} \
+  --swarm-model /etc/syn4ps3/v2_swarm_model.json \
+  --infer-model /etc/syn4ps3/v2_weights_0.json \
+  --root /var/lib/syn4ps3/sandbox \
+  --auth-key-file /etc/syn4ps3/swarm.key \
+  --pin-dir /sys/fs/bpf/syn4ps3_swarm \
+  --sync-listen ${SYN4PS3_SYNC_LISTEN} \
+  --peers ${SYN4PS3_PEERS} \
+  --metrics-listen 127.0.0.1:9109
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=10s
+
+# Least-privilege Linux capabilities required for CO-RE XDP attach & bpffs pinning
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN
+NoNewPrivileges=yes
+LimitMEMLOCK=infinity
+
+# Filesystem & kernel hardening (os.Root sandbox lives under /var/lib/syn4ps3)
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadOnlyPaths=/etc/syn4ps3
+ReadWritePaths=/sys/fs/bpf /var/lib/syn4ps3
+
+[Install]
+WantedBy=multi-user.target
