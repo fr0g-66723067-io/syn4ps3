@@ -55,7 +55,7 @@ python3 -m venv .venv
 | Target | Build & CLI Clients / `serve-udp` / `mcp-serve` / Static `verify` | Linux XDP / eBPF Runtime | Status |
 | --- | --- | --- | --- |
 | `linux/amd64` | Full | Full (v1: Linux `5.8+`; v2 & plugins: Linux `5.17+` with `CONFIG_DEBUG_INFO_BTF=y`) | Tested & benchmarked on Linux `7.0` |
-| `linux/arm64` | Full | CO-RE little-endian (`bpfel`) compatible | Cross-compiled in CI; not hardware-tested |
+| `linux/arm64` | Full | CO-RE little-endian (`bpfel`) compatible | Verified on Linux `6.8.0-147-generic` (`aarch64` QEMU: all 14 CO-RE programs + 9 `BPF_PROG_TEST_RUN` suites) |
 | `darwin/amd64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
 | `darwin/arm64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
 | `windows/amd64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
@@ -154,6 +154,7 @@ Four end-to-end applications built on `pkg/syn4ps3` run unprivileged on Linux, m
 ```bash
 make build          # build bin/syn4ps3 (uses committed CO-RE .o; run 'make generate' to recompile C)
 make verify         # Clang Static Analyzer + UBSan/ASan + Linux kernel verifier audit (14 progs)
+make verify-arm64   # Boot Linux aarch64 kernel in QEMU and run 14 verifier proofs + BPF_PROG_TEST_RUN
 make test           # unprivileged Go -race unit suite
 make test-bpf       # privileged kernel BPF_PROG_TEST_RUN suite (v1 + v2 + all 4 plugins)
 make test-v2        # 2-netns native XDPDriverMode v2 inline-defense + throughput suite
@@ -165,7 +166,7 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 ## Key Capabilities
 
 - **v1 Compact XDP Engine ([bpf/xdp_nn.c](bpf/xdp_nn.c), UDP `:9999`, `"SYN4"` 29B)**: 2-layer fixed-point ReLU MLP (`16 -> 8 -> 4`, 160 MACs), atomic double-buffered hot-swap, composite `(src_ip, src_port)` LRU hybrid dedup/replay, 2-node chained `bpf_redirect` inference, 256 KiB `events_rb` telemetry, and SmartNIC `xdp_nn_offload_prog` (`netdevsim` verified).
-- **v2 Scalable 4-Stage Tail-Call ML Engine ([bpf/xdp_v2.c](bpf/xdp_v2.c), UDP `:9998`, `"SYN5"` 272B)**: 3-layer residual quantized-GELU MLP (`64 -> 32 -> 16 -> 8`, 2,688 MACs; up to 4x batched = 10,752 MACs/pkt at `74k-90k infer/s`, `p50=38-47 us`), 8 concurrent double-buffered models, pure-integer Softmax confidence LUT, live per-flow LRU autonomous inline `XDP_DROP` defense, and closed-loop `v2-adapt`.
+- **v2 Scalable 4-Stage Tail-Call ML Engine ([bpf/xdp_v2.c](bpf/xdp_v2.c), UDP `:9998`, `"SYN5"` 272B, IPv4 & IPv6)**: 3-layer residual quantized-GELU MLP (`64 -> 32 -> 16 -> 8`, 2,688 MACs; up to 4x batched = 10,752 MACs/pkt at `74k-190k infer/s`, `p50=20-47 us`), 8 concurrent double-buffered models, pure-integer Softmax confidence LUT, IPv4 & IPv6 (`ETH_P_IPV6`, RFC 8200 UDP checksums) inference and live per-flow LRU autonomous inline `XDP_DROP` defense, and closed-loop `v2-adapt`.
 - **Dynamic Hot-Pluggable eBPF Kernel Modules ([bpf/xdp_plugins.c](bpf/xdp_plugins.c))**: 8 runtime slots (`v2_plugins[0..7]`) loading 4 independently verified CO-RE modules (`mod_entropy_probe`, `mod_xor_cipher`, dual-signature `mod_pattern_guard`, `mod_latency_beacon`) via `MapReplacements` with zero XDP detach, live Q8 EWMA telemetry, and autonomous in-kernel `conf_threshold` tightening.
 - **Zero-Copy XDP-to-XDP Forwarding & Cold-ARP Fallback (`OP_SWARM_FORWARD = 0x0C`)**: Source-IP-honest 2-node triangular forwarding across L2 bridges (`69-87 us` median, 8-13x faster than userspace relay) and strict `rp_filter=1` routed 3-subnet L3 networks (`93 us` median) via `bpf_fib_lookup()`, authenticated at both Hop 1 and Hop 2, and backed by `v2_fwd_rb` zero-drop cold-ARP fallback (`retries=0`).
 - **Self-Healing Binary Peer Mesh & MCP Bridge (`"SYNK"` UDP `:9997`, `mcp-serve`)**: End-to-end domain-separated SipHash-2-4 authenticated control/return/peer frames, kernel-enforced `os.Root` filesystem sandboxing, 16-bucket hierarchical anti-entropy (verified under 30% `tc netem` loss), replicated Lamport GC watermarks + snapshot replacement, quorum lease locks with monotonic fencing tokens, multi-KB chunked file & live 2,928-byte model hot-swap sync, and 14 MCP tools over stdio (read-only by default).
@@ -185,6 +186,7 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 | [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Byte-accurate wire layouts for `"SYN4"` (29B), `"SYN5"` (272B, 12 opcodes), `"SWR1"` (264B signed `SwarmResult`), `"SYNK"` (11 peer mesh opcodes), domain-separated SipHash-2-4 MACs, and all 4 kernel ring buffers |
 | [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 33 CLI subcommands & flags (`v2-extract-pcap`, `keygen`, `--metrics-listen`), BYO-dataset/QAT/quantize workflows, all 14 MCP JSON-RPC 2.0 tools, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix |
 | [deploy/systemd/README.md](deploy/systemd/README.md) | Hardened least-privilege Linux `systemd` units (`CAP_BPF` + `CAP_NET_ADMIN`, `ProtectSystem=strict`, local Prometheus `/metrics`) |
+| [deploy/observability/README.md](deploy/observability/README.md) | Grafana dashboard JSON (`syn4ps3-xdp-v2`) and Prometheus alert rules (`syn4ps3-alerts.yml`) |
 | [docs/USE_CASES.md](docs/USE_CASES.md) | 44 concrete use-cases across 10 domains, capability matrix, and honest architectural boundaries |
 | [docs/release.md](docs/release.md) | Signed tag release process, artifact verification, and provenance |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, security scope, and safe harbour |
