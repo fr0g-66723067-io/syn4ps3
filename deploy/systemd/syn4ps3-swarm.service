@@ -28,9 +28,9 @@ Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=10s
 
-# Least-privilege Linux capabilities required for CO-RE XDP attach & bpffs pinning
-CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN
-AmbientCapabilities=CAP_BPF CAP_NET_ADMIN
+# Least-privilege Linux capabilities required for CO-RE XDP attach, pointer verifier & bpffs pinning
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
 NoNewPrivileges=yes
 LimitMEMLOCK=infinity
 

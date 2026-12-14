@@ -1,0 +1,111 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: syn4ps3-v2
+  namespace: syn4ps3
+  labels:
+    app.kubernetes.io/name: syn4ps3-v2
+    app.kubernetes.io/component: xdp-dataplane
+    app.kubernetes.io/part-of: syn4ps3
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: syn4ps3-v2
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: syn4ps3-v2
+        app.kubernetes.io/component: xdp-dataplane
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9108"
+        prometheus.io/path: "/metrics"
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: syn4ps3
+          image: ghcr.io/fr0g-66723067-io/syn4ps3:v0.3.0
+          imagePullPolicy: IfNotPresent
+          args:
+            - v2-serve
+            - --iface=$(SYN4PS3_IFACE)
+            - --mode=$(SYN4PS3_XDP_MODE)
+            - --model0=/etc/syn4ps3/models/v2_weights_0.json
+            - --policy-mask=$(SYN4PS3_POLICY_MASK)
+            - --auth-key-file=/etc/syn4ps3/keys/swarm.key
+            - --pin-dir=/sys/fs/bpf/syn4ps3_v2
+            - --metrics-listen=0.0.0.0:9108
+          env:
+            - name: SYN4PS3_IFACE
+              value: "eth0"
+            - name: SYN4PS3_XDP_MODE
+              value: "auto"
+            - name: SYN4PS3_POLICY_MASK
+              value: "0x06"
+          ports:
+            - name: syn5-udp
+              containerPort: 9998
+              protocol: UDP
+            - name: metrics
+              containerPort: 9108
+              protocol: TCP
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - BPF
+                - NET_ADMIN
+                - PERFMON
+                - NET_RAW
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          volumeMounts:
+            - name: auth-key
+              mountPath: /etc/syn4ps3/keys
+              readOnly: true
+            - name: models
+              mountPath: /etc/syn4ps3/models
+              readOnly: true
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+      volumes:
+        - name: auth-key
+          secret:
+            secretName: syn4ps3-auth-key
+            defaultMode: 0400
+        - name: models
+          configMap:
+            name: syn4ps3-models
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
