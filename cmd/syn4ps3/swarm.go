@@ -16,6 +16,7 @@ import (
 
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/mcp"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/metrics"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/swarm"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
@@ -63,6 +64,7 @@ func cmdSwarmNode(args []string) error {
 	fwdPeersSpec := fs.String("fwd-peers", "", "optional comma-separated XDP forward routes: slot=ip:port[@fallback_mac],... (uses Linux bpf_fib_lookup)")
 	autoAdapt := fs.Bool("auto-adapt", false, "enable background plugin-telemetry-driven autonomous micro-updates")
 	allowHostMetrics := fs.Bool("allow-host-metrics", false, "expose host hostname, PID, and RSS in sys_metrics responses")
+	metricsListen := fs.String("metrics-listen", "", "optional Prometheus /metrics HTTP listen address (e.g. 127.0.0.1:9108)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -175,6 +177,22 @@ func cmdSwarmNode(args []string) error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+
+	if *metricsListen != "" {
+		msrv, err := metrics.Start(ctx, *metricsListen, func() (metrics.Snapshot, error) {
+			st, err := runner.Stats()
+			if err != nil {
+				return metrics.Snapshot{}, err
+			}
+			plugs, _, _ := runner.PluginTelemetry(0)
+			return metrics.Snapshot{Node: *nodeID, Mode: "swarm-" + *mode, V2: st, Plugins: plugs}, nil
+		})
+		if err != nil {
+			return err
+		}
+		defer msrv.Close()
+		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
+	}
 
 	fmt.Printf("syn4ps3 swarm-node ready id=%s iface=%s mode=%s root=%s conf_th=%d sync=%s peers=%d auto_adapt=%v pin_dir=%s\n",
 		*nodeID, *iface, *mode, rootDir, *confThreshold, *syncListen, len(peers), *autoAdapt, *pinDir)

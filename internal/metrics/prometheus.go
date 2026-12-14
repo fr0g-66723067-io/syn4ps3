@@ -1,0 +1,171 @@
+package metrics
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
+)
+
+// Snapshot captures a point-in-time view of syn4ps3 v2 and plugin telemetry for Prometheus scraping.
+type Snapshot struct {
+	Node    string
+	Mode    string
+	V2      synbpf.V2Stats
+	Plugins []synbpf.PluginSlotTelemetry
+}
+
+// Server serves Prometheus text exposition format (0.0.4) at /metrics and health at /healthz.
+type Server struct {
+	ln  net.Listener
+	srv *http.Server
+}
+
+// Start binds an HTTP listener on addr (e.g. "127.0.0.1:9108") and serves /metrics until ctx is cancelled.
+func Start(ctx context.Context, addr string, collect func() (Snapshot, error)) (*Server, error) {
+	if collect == nil {
+		return nil, fmt.Errorf("metrics collector cannot be nil")
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen metrics %q: %w", addr, err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, "ok\n")
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		snap, err := collect()
+		if err != nil {
+			http.Error(w, fmt.Sprintf("collect metrics: %v", err), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		WritePrometheus(w, snap)
+	})
+
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 3 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		IdleTimeout:       30 * time.Second,
+	}
+	s := &Server{ln: ln, srv: srv}
+
+	go func() {
+		<-ctx.Done()
+		shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shCtx)
+	}()
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return s, nil
+}
+
+// Addr returns the bound listener address.
+func (s *Server) Addr() string {
+	if s == nil || s.ln == nil {
+		return ""
+	}
+	return s.ln.Addr().String()
+}
+
+// Close stops the HTTP server immediately.
+func (s *Server) Close() error {
+	if s == nil || s.srv == nil {
+		return nil
+	}
+	return s.srv.Close()
+}
+
+func escapeLabel(v string) string {
+	v = strings.ReplaceAll(v, `\`, `\\`)
+	v = strings.ReplaceAll(v, `"`, `\"`)
+	v = strings.ReplaceAll(v, "\n", `\n`)
+	return v
+}
+
+// WritePrometheus encodes snap in Prometheus text exposition format (version 0.0.4).
+func WritePrometheus(w io.Writer, snap Snapshot) {
+	node := escapeLabel(snap.Node)
+	mode := escapeLabel(snap.Mode)
+	baseLabels := fmt.Sprintf(`node="%s",mode="%s"`, node, mode)
+
+	writeCounter := func(name, help string, val uint64) {
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s{%s} %d\n", name, help, name, name, baseLabels, val)
+	}
+
+	v := snap.V2
+	writeCounter("syn4ps3_v2_rx_valid_total", "Valid SYN5 v2 packets received", v.RxValid)
+	writeCounter("syn4ps3_v2_tx_ok_total", "Valid SYN5 v2 responses transmitted", v.TxOK)
+	writeCounter("syn4ps3_v2_policy_drop_total", "Packets dropped by OP_POLICY_ENFORCE", v.PolicyDrop)
+	writeCounter("syn4ps3_v2_inline_allow_total", "Live flow packets allowed by autonomous inline ML", v.InlineAllow)
+	writeCounter("syn4ps3_v2_inline_drop_total", "Live flow packets dropped by autonomous inline ML", v.InlineDrop)
+	writeCounter("syn4ps3_v2_tail_calls_total", "Total MLP stage tail-calls executed", v.TailCalls)
+	writeCounter("syn4ps3_v2_weight_updates_total", "Authenticated OP_WEIGHT_DELTA updates applied", v.WeightUpdate)
+	writeCounter("syn4ps3_v2_policy_sets_total", "Authenticated OP_POLICY_SET updates applied", v.PolicySet)
+	writeCounter("syn4ps3_v2_flow_resets_total", "Authenticated OP_FLOW_RESET commands applied", v.FlowReset)
+	writeCounter("syn4ps3_v2_auth_fail_total", "SipHash-2-4 authentication or replay-window rejections", v.AuthFail)
+	writeCounter("syn4ps3_v2_flow_packets_total", "Live passing flow packets tracked in v2_flow_map", v.FlowPackets)
+	writeCounter("syn4ps3_v2_ring_emit_total", "Ringbuf telemetry events emitted", v.RingEmit)
+	writeCounter("syn4ps3_v2_ring_drop_total", "Ringbuf events dropped due to full v2_events_rb", v.RingDrop)
+	writeCounter("syn4ps3_v2_ring_drop_swarm_total", "Swarm events dropped due to full v2_swarm_rb", v.RingDropSwarm)
+	writeCounter("syn4ps3_v2_ring_drop_fwd_total", "Forward fallback events dropped due to full v2_fwd_rb", v.RingDropFwd)
+	writeCounter("syn4ps3_v2_swarm_dispatch_total", "Authenticated OP_SWARM_INTENT dispatches", v.SwarmDispatch)
+	writeCounter("syn4ps3_v2_swarm_reject_total", "Low-confidence OP_SWARM_INTENT rejections", v.SwarmReject)
+	writeCounter("syn4ps3_v2_plugin_calls_total", "Dynamic eBPF plugin invocations", v.PluginCalls)
+	writeCounter("syn4ps3_v2_plugin_misses_total", "Dynamic eBPF plugin empty-slot misses", v.PluginMisses)
+	writeCounter("syn4ps3_v2_xdp_forward_total", "Zero-copy OP_SWARM_FORWARD hops executed", v.XDPForward)
+	writeCounter("syn4ps3_v2_fib_hits_total", "bpf_fib_lookup L2/L3 cache hits", v.FIBHits)
+	writeCounter("syn4ps3_v2_fib_fallback_total", "Cold-ARP v2_fwd_rb userspace fallbacks", v.FIBFallback)
+	writeCounter("syn4ps3_v2_flow_errors_total", "v2_flow_map update errors", v.FlowErr)
+	writeCounter("syn4ps3_v2_errors_total", "Internal datapath map/lookup errors", v.Err)
+
+	if len(snap.Plugins) > 0 {
+		fmt.Fprintln(w, "# HELP syn4ps3_v2_plugin_active Whether a dynamic eBPF plugin slot is loaded (1=active, 0=empty)")
+		fmt.Fprintln(w, "# TYPE syn4ps3_v2_plugin_active gauge")
+		for _, p := range snap.Plugins {
+			act := 0
+			if p.Active {
+				act = 1
+			}
+			fmt.Fprintf(w, "syn4ps3_v2_plugin_active{%s,slot=\"%d\"} %d\n", baseLabels, p.Slot, act)
+		}
+		fmt.Fprintln(w, "# HELP syn4ps3_v2_plugin_hits_total Cumulative executions per plugin slot")
+		fmt.Fprintln(w, "# TYPE syn4ps3_v2_plugin_hits_total counter")
+		for _, p := range snap.Plugins {
+			fmt.Fprintf(w, "syn4ps3_v2_plugin_hits_total{%s,slot=\"%d\"} %d\n", baseLabels, p.Slot, p.Hits)
+		}
+		fmt.Fprintln(w, "# HELP syn4ps3_v2_plugin_anomaly_hits_total Cumulative anomaly hits per plugin slot")
+		fmt.Fprintln(w, "# TYPE syn4ps3_v2_plugin_anomaly_hits_total counter")
+		for _, p := range snap.Plugins {
+			fmt.Fprintf(w, "syn4ps3_v2_plugin_anomaly_hits_total{%s,slot=\"%d\"} %d\n", baseLabels, p.Slot, p.AnomalyHits)
+		}
+		fmt.Fprintln(w, "# HELP syn4ps3_v2_plugin_ewma_score Q8 fixed-point EWMA score per plugin slot")
+		fmt.Fprintln(w, "# TYPE syn4ps3_v2_plugin_ewma_score gauge")
+		for _, p := range snap.Plugins {
+			fmt.Fprintf(w, "syn4ps3_v2_plugin_ewma_score{%s,slot=\"%d\"} %d\n", baseLabels, p.Slot, p.EWMAScore)
+		}
+		fmt.Fprintln(w, "# HELP syn4ps3_v2_plugin_adapt_events_total Autonomous in-kernel adaptation triggers per plugin slot")
+		fmt.Fprintln(w, "# TYPE syn4ps3_v2_plugin_adapt_events_total counter")
+		for _, p := range snap.Plugins {
+			fmt.Fprintf(w, "syn4ps3_v2_plugin_adapt_events_total{%s,slot=\"%d\"} %d\n", baseLabels, p.Slot, p.AdaptEvents)
+		}
+	}
+}
