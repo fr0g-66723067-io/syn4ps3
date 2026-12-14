@@ -9,7 +9,7 @@ CPU-only Linux eBPF CO-RE XDP + Go neural inference engine, hot-pluggable kernel
 Download the binary for your OS/architecture plus `SHA256SUMS` from the [GitHub Releases](https://github.com/fr0g-66723067-io/syn4ps3/releases) page:
 
 ```bash
-VERSION=v0.1.0
+VERSION=v0.2.0
 OS=linux   # linux | darwin | windows
 ARCH=amd64 # amd64 | arm64 (windows: amd64)
 BASE="https://github.com/fr0g-66723067-io/syn4ps3/releases/download/${VERSION}"
