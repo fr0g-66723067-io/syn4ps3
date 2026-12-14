@@ -156,14 +156,37 @@ func clampShift(s int) uint32 {
 	return uint32(s)
 }
 
-// TrainAndQuantize trains a float64 16->8->4 MLP on the telemetry dataset and performs
+// TrainAndQuantize trains a float64 16->8->4 MLP on the built-in telemetry dataset and performs
 // power-of-2 symmetric post-training quantization to produce an XDP-ready int8/int32 Model.
 func TrainAndQuantize(seed int64, epochs int) (TrainReport, error) {
+	trainSet := GenerateTelemetryDataset(seed, 200)
+	testSet := GenerateTelemetryDataset(seed+1, 50)
+	return TrainOnDataset(seed, epochs, trainSet, testSet)
+}
+
+// TrainOnDataset trains a float64 16->8->4 ReLU MLP on caller-supplied labeled samples
+// and performs exact symmetric INT8 + power-of-2 shift quantization for v1 XDP.
+func TrainOnDataset(seed int64, epochs int, trainSet, testSet []Sample) (TrainReport, error) {
+	if len(trainSet) == 0 {
+		return TrainReport{}, fmt.Errorf("trainSet must contain at least 1 sample")
+	}
+	for i, s := range trainSet {
+		if s.Label < 0 || s.Label >= OutDim {
+			return TrainReport{}, fmt.Errorf("trainSet[%d] label %d out of range [0..%d]", i, s.Label, OutDim-1)
+		}
+	}
+	for i, s := range testSet {
+		if s.Label < 0 || s.Label >= OutDim {
+			return TrainReport{}, fmt.Errorf("testSet[%d] label %d out of range [0..%d]", i, s.Label, OutDim-1)
+		}
+	}
 	if epochs <= 0 {
 		epochs = 250
 	}
-	trainSet := GenerateTelemetryDataset(seed, 200)
-	testSet := GenerateTelemetryDataset(seed+1, 50)
+	evalSet := testSet
+	if len(evalSet) == 0 {
+		evalSet = trainSet
+	}
 
 	rng := rand.New(rand.NewSource(seed + 42))
 	var fm floatMLP
@@ -235,76 +258,21 @@ func TrainAndQuantize(seed int64, epochs int) (TrainReport, error) {
 		}
 	}
 
-	// Calibrate activation ranges on training set for power-of-2 shift selection.
-	maxW1 := 1e-6
-	for h := 0; h < HidDim; h++ {
-		for i := 0; i < InDim; i++ {
-			if a := math.Abs(fm.w1[h][i]); a > maxW1 {
-				maxW1 = a
-			}
-		}
-	}
-	maxW2 := 1e-6
-	for o := 0; o < OutDim; o++ {
-		for h := 0; h < HidDim; h++ {
-			if a := math.Abs(fm.w2[o][h]); a > maxW2 {
-				maxW2 = a
-			}
-		}
-	}
-
-	maxH := 1e-6
-	maxY := 1e-6
-	for _, s := range trainSet {
-		h, logits := fm.forward(s.Features)
-		for j := 0; j < HidDim; j++ {
-			if h[j] > maxH {
-				maxH = h[j]
-			}
-		}
-		for o := 0; o < OutDim; o++ {
-			if a := math.Abs(logits[o]); a > maxY {
-				maxY = a
-			}
-		}
-	}
-
-	// Symmetric INT8 weight quantization + exact power-of-2 activation scaling.
-	// Layer 1: h_q ≈ ((sW1*W1_f)*x_int + B1_q) >> shift1 = ((sW1*127)/2^shift1) * h_f = sHEff * h_f
-	sW1 := 120.0 / maxW1
-	sHTarget := 96.0 / maxH
-	shift1 := clampShift(int(math.Ceil(math.Log2((sW1 * 127.0) / sHTarget))))
-	sHEff := (sW1 * 127.0) / float64(uint64(1)<<shift1)
-
-	// Layer 2: y_q ≈ ((sW2*W2_f)*h_q + B2_q) >> shift2 = ((sW2*sHEff)/2^shift2) * y_f
-	sW2 := 120.0 / maxW2
-	sYTarget := 96.0 / maxY
-	shift2 := clampShift(int(math.Ceil(math.Log2((sW2 * sHEff) / sYTarget))))
-
-	qm := Model{
-		Shift1: shift1,
-		Shift2: shift2,
-	}
-	for h := 0; h < HidDim; h++ {
-		for i := 0; i < InDim; i++ {
-			qm.W1[h][i] = int8(clampInt32(fm.w1[h][i]*sW1, -127, 127))
-		}
-		qm.B1[h] = clampInt32(fm.b1[h]*sW1*127.0, math.MinInt32/2, math.MaxInt32/2)
-	}
-	for o := 0; o < OutDim; o++ {
-		for h := 0; h < HidDim; h++ {
-			qm.W2[o][h] = int8(clampInt32(fm.w2[o][h]*sW2, -127, 127))
-		}
-		qm.B2[o] = clampInt32(fm.b2[o]*sW2*sHEff, math.MinInt32/2, math.MaxInt32/2)
-	}
-
-	if err := qm.Validate(); err != nil {
+	qRep, err := QuantizeV1(FloatV1Weights{
+		W1:         fm.w1,
+		B1:         fm.b1,
+		W2:         fm.w2,
+		B2:         fm.b2,
+		InputScale: 127.0,
+	}, trainSet)
+	if err != nil {
 		return TrainReport{}, err
 	}
+	qm := qRep.Model
 
 	floatCorrect := 0
 	quantCorrect := 0
-	for _, s := range testSet {
+	for _, s := range evalSet {
 		_, fl := fm.forward(s.Features)
 		bestF := 0
 		for o := 1; o < OutDim; o++ {
@@ -320,10 +288,10 @@ func TrainAndQuantize(seed int64, epochs int) (TrainReport, error) {
 		}
 	}
 
-	// Keep a balanced 16-sample evaluation subset (4 per class) for E2E verification.
+	// Keep a balanced 16-sample evaluation subset (up to 4 per class) for E2E verification.
 	evalSubset := make([]Sample, 0, 16)
 	counts := [OutDim]int{}
-	for _, s := range testSet {
+	for _, s := range evalSet {
 		if counts[s.Label] < 4 {
 			evalSubset = append(evalSubset, s)
 			counts[s.Label]++
@@ -333,9 +301,9 @@ func TrainAndQuantize(seed int64, epochs int) (TrainReport, error) {
 	return TrainReport{
 		Model:         qm,
 		TrainSamples:  len(trainSet),
-		TestSamples:   len(testSet),
-		FloatAccuracy: float64(floatCorrect) / float64(len(testSet)),
-		QuantAccuracy: float64(quantCorrect) / float64(len(testSet)),
+		TestSamples:   len(evalSet),
+		FloatAccuracy: float64(floatCorrect) / float64(len(evalSet)),
+		QuantAccuracy: float64(quantCorrect) / float64(len(evalSet)),
 		EvalSubset:    evalSubset,
 	}, nil
 }

@@ -370,7 +370,33 @@ func TrainV2AndQuantize(seed int64, epochs int) (V2TrainReport, error) {
 	return trainV2OnDataset(seed, epochs, trainSet, testSet)
 }
 
+// TrainV2OnDataset trains a 3-layer residual GELU MLP (64->32->16->8) on caller-supplied
+// labeled samples and quantizes it with exact power-of-2 scales aligned with the GELU LUT.
+func TrainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2TrainReport, error) {
+	return trainV2OnDataset(seed, epochs, trainSet, testSet)
+}
+
 func trainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2TrainReport, error) {
+	if len(trainSet) == 0 {
+		return V2TrainReport{}, fmt.Errorf("trainSet must contain at least 1 sample")
+	}
+	for i, s := range trainSet {
+		if s.Label < 0 || s.Label >= V2OutDim {
+			return V2TrainReport{}, fmt.Errorf("trainSet[%d] label %d out of range [0..%d]", i, s.Label, V2OutDim-1)
+		}
+	}
+	for i, s := range testSet {
+		if s.Label < 0 || s.Label >= V2OutDim {
+			return V2TrainReport{}, fmt.Errorf("testSet[%d] label %d out of range [0..%d]", i, s.Label, V2OutDim-1)
+		}
+	}
+	if epochs <= 0 {
+		epochs = 200
+	}
+	evalSet := testSet
+	if len(evalSet) == 0 {
+		evalSet = trainSet
+	}
 
 	rng := rand.New(rand.NewSource(seed + 99))
 	var fm floatV2MLP
@@ -467,88 +493,24 @@ func trainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2T
 		}
 	}
 
-	// Quantize aligning h1 and h2 scales to the GELU LUT domain (scale = 32.0, so residual add matches!).
-	maxW1, maxW2, maxW3 := 1e-6, 1e-6, 1e-6
-	for h := 0; h < V2H1Dim; h++ {
-		for i := 0; i < V2InDim; i++ {
-			if a := math.Abs(fm.w1[h][i]); a > maxW1 {
-				maxW1 = a
-			}
-		}
-	}
-	for j := 0; j < V2H2Dim; j++ {
-		for i := 0; i < V2H1Dim; i++ {
-			if a := math.Abs(fm.w2[j][i]); a > maxW2 {
-				maxW2 = a
-			}
-		}
-	}
-	for o := 0; o < V2OutDim; o++ {
-		for j := 0; j < V2H2Dim; j++ {
-			if a := math.Abs(fm.w3[o][j]); a > maxW3 {
-				maxW3 = a
-			}
-		}
-	}
-
-	maxY := 1e-6
-	for _, s := range trainSet {
-		_, _, _, _, logits := fm.forward(s.Features)
-		for o := 0; o < V2OutDim; o++ {
-			if a := math.Abs(logits[o]); a > maxY {
-				maxY = a
-			}
-		}
-	}
-
-	const sLUT = 32.0 // GELU LUT fixed scale: q_val = 32 * float_val
-	sW1 := 120.0 / maxW1
-	shift1 := clampShift(int(math.Round(math.Log2((sW1 * 127.0) / sLUT))))
-	sH1Eff := (sW1 * 127.0) / float64(uint64(1)<<shift1)
-
-	sW2 := 120.0 / maxW2
-	// Keep Layer 2 pre-residual scale aligned with sH1Eff so pooled residual add is scale-consistent:
-	// (sW2 * sH1Eff) / 2^shift2 == sH1Eff  ==>  2^shift2 == sW2.
-	shift2 := clampShift(int(math.Round(math.Log2(sW2))))
-	sH2Eff := (sW2 * sH1Eff) / float64(uint64(1)<<shift2)
-
-	sW3 := 120.0 / maxW3
-	sYTarget := 96.0 / maxY
-	shift3 := clampShift(int(math.Ceil(math.Log2((sW3 * sH2Eff) / sYTarget))))
-
-	qm := V2Model{
-		Shift1: shift1,
-		Shift2: shift2,
-		Shift3: shift3,
-		Flags:  V2FlagGELULUT | V2FlagResidual,
-	}
-	for h := 0; h < V2H1Dim; h++ {
-		for i := 0; i < V2InDim; i++ {
-			qm.W1[h][i] = int8(clampInt32(fm.w1[h][i]*sW1, -127, 127))
-		}
-		qm.B1[h] = clampInt32(fm.b1[h]*sW1*127.0, math.MinInt32/2, math.MaxInt32/2)
-	}
-	for j := 0; j < V2H2Dim; j++ {
-		for i := 0; i < V2H1Dim; i++ {
-			qm.W2[j][i] = int8(clampInt32(fm.w2[j][i]*sW2, -127, 127))
-		}
-		qm.B2[j] = clampInt32(fm.b2[j]*sW2*sH1Eff, math.MinInt32/2, math.MaxInt32/2)
-	}
-	for o := 0; o < V2OutDim; o++ {
-		for j := 0; j < V2H2Dim; j++ {
-			qm.W3[o][j] = int8(clampInt32(fm.w3[o][j]*sW3, -127, 127))
-		}
-		qm.B3[o] = clampInt32(fm.b3[o]*sW3*sH2Eff, math.MinInt32/2, math.MaxInt32/2)
-	}
-
-	if err := qm.Validate(); err != nil {
+	qRep, err := QuantizeV2(FloatV2Weights{
+		W1:         fm.w1,
+		B1:         fm.b1,
+		W2:         fm.w2,
+		B2:         fm.b2,
+		W3:         fm.w3,
+		B3:         fm.b3,
+		InputScale: 127.0,
+	}, trainSet)
+	if err != nil {
 		return V2TrainReport{}, err
 	}
+	qm := qRep.Model
 
 	luts := DefaultV2LUTs()
 	floatOK := 0
 	quantOK := 0
-	for _, s := range testSet {
+	for _, s := range evalSet {
 		_, _, _, _, fl := fm.forward(s.Features)
 		bestF := 0
 		for o := 1; o < V2OutDim; o++ {
@@ -565,10 +527,10 @@ func trainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2T
 		}
 	}
 
-	// Balanced 16-sample eval subset (2 per class across all 8 classes)
+	// Balanced 16-sample eval subset (up to 2 per class across all 8 classes)
 	evalSubset := make([]V2Sample, 0, 16)
 	counts := [V2OutDim]int{}
-	for _, s := range testSet {
+	for _, s := range evalSet {
 		if counts[s.Label] < 2 {
 			evalSubset = append(evalSubset, s)
 			counts[s.Label]++
@@ -578,9 +540,9 @@ func trainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2T
 	return V2TrainReport{
 		Model:         qm,
 		TrainSamples:  len(trainSet),
-		TestSamples:   len(testSet),
-		FloatAccuracy: float64(floatOK) / float64(len(testSet)),
-		QuantAccuracy: float64(quantOK) / float64(len(testSet)),
+		TestSamples:   len(evalSet),
+		FloatAccuracy: float64(floatOK) / float64(len(evalSet)),
+		QuantAccuracy: float64(quantOK) / float64(len(evalSet)),
 		EvalSubset:    evalSubset,
 	}, nil
 }
