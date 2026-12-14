@@ -160,6 +160,7 @@ make test-bpf       # privileged kernel BPF_PROG_TEST_RUN suite (v1 + v2 + all 4
 make test-v2        # 2-netns native XDPDriverMode v2 inline-defense + throughput suite
 make test-swarm     # 3-netns native XDPDriverMode 14-tool MCP + cold-ARP + 30% loss chaos + blob sync
 make test-swarm-l3  # 4-netns 3-subnet strict rp_filter=1 L3 routed bpf_fib_lookup + SYNK suite
+make bench-v2       # 2-netns v2 XDPDriverMode vs userspace UDP benchmark (IPv4 & IPv6, batch 1 & 4)
 make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 ```
 
@@ -168,7 +169,8 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 - **v1 Compact XDP Engine ([bpf/xdp_nn.c](bpf/xdp_nn.c), UDP `:9999`, `"SYN4"` 29B)**: 2-layer fixed-point ReLU MLP (`16 -> 8 -> 4`, 160 MACs), atomic double-buffered hot-swap, composite `(src_ip, src_port)` LRU hybrid dedup/replay, 2-node chained `bpf_redirect` inference, 256 KiB `events_rb` telemetry, and SmartNIC `xdp_nn_offload_prog` (`netdevsim` verified).
 - **v2 Scalable 4-Stage Tail-Call ML Engine ([bpf/xdp_v2.c](bpf/xdp_v2.c), UDP `:9998`, `"SYN5"` 272B, IPv4 & IPv6)**: 3-layer residual quantized-GELU MLP (`64 -> 32 -> 16 -> 8`, 2,688 MACs; up to 4x batched = 10,752 MACs/pkt at `74k-190k infer/s`, `p50=20-47 us`), 8 concurrent double-buffered models, pure-integer Softmax confidence LUT, IPv4 & IPv6 (`ETH_P_IPV6`, RFC 8200 UDP checksums) inference and live per-flow LRU autonomous inline `XDP_DROP` defense, and closed-loop `v2-adapt`.
 - **Dynamic Hot-Pluggable eBPF Kernel Modules ([bpf/xdp_plugins.c](bpf/xdp_plugins.c))**: 8 runtime slots (`v2_plugins[0..7]`) loading 4 independently verified CO-RE modules (`mod_entropy_probe`, `mod_xor_cipher`, dual-signature `mod_pattern_guard`, `mod_latency_beacon`) via `MapReplacements` with zero XDP detach, live Q8 EWMA telemetry, and autonomous in-kernel `conf_threshold` tightening.
-- **Zero-Copy XDP-to-XDP Forwarding & Cold-ARP Fallback (`OP_SWARM_FORWARD = 0x0C`)**: Source-IP-honest 2-node triangular forwarding across L2 bridges (`69-87 us` median, 8-13x faster than userspace relay) and strict `rp_filter=1` routed 3-subnet L3 networks (`93 us` median) via `bpf_fib_lookup()`, authenticated at both Hop 1 and Hop 2, and backed by `v2_fwd_rb` zero-drop cold-ARP fallback (`retries=0`).
+- **Zero-Copy XDP-to-XDP Forwarding & Cold-ARP/NDP Fallback (`OP_SWARM_FORWARD = 0x0C`)**: Source-IP-honest 2-node triangular forwarding over IPv4 (`AF_INET`) and IPv6 (`AF_INET6`) across L2 bridges (`69-87 us` median, 8-13x faster than userspace relay) and strict `rp_filter=1` routed L3 networks (`93 us` median) via `bpf_fib_lookup()`, authenticated at both Hop 1 and Hop 2, and backed by `v2_fwd_rb` zero-drop cold-neighbor fallback (`retries=0`).
+- **Zero-Downtime Key Rotation, Live Reload & Pure-Python Client**: Dual-key grace slot (`prev_auth_k0/k1`) in `v2_ctrl_map`, `v2-serve-udp`, and `"SYNK"` mesh enables rolling 128-bit key rotation via `SIGHUP` (`systemctl reload`) or `syn4ps3 v2-rotate-key` without detaching XDP or dropping packets. Pair with the zero-dependency pure-Python `"SYN5"` client ([tools/syn4ps3_client.py](tools/syn4ps3_client.py)) for direct ML-to-XDP scoring and policy control over IPv4/IPv6.
 - **Self-Healing Binary Peer Mesh & MCP Bridge (`"SYNK"` UDP `:9997`, `mcp-serve`)**: End-to-end domain-separated SipHash-2-4 authenticated control/return/peer frames, kernel-enforced `os.Root` filesystem sandboxing, 16-bucket hierarchical anti-entropy (verified under 30% `tc netem` loss), replicated Lamport GC watermarks + snapshot replacement, quorum lease locks with monotonic fencing tokens, multi-KB chunked file & live 2,928-byte model hot-swap sync, and 14 MCP tools over stdio (read-only by default).
 
 ## Security & Threat Model
@@ -184,9 +186,11 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology diagram, v1/v2/plugin internals, all 14 verified CO-RE eBPF programs, full BPF map inventory, cryptographic trust boundaries, bounded-memory GC |
 | [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Byte-accurate wire layouts for `"SYN4"` (29B), `"SYN5"` (272B, 12 opcodes), `"SWR1"` (264B signed `SwarmResult`), `"SYNK"` (11 peer mesh opcodes), domain-separated SipHash-2-4 MACs, and all 4 kernel ring buffers |
-| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 33 CLI subcommands & flags (`v2-extract-pcap`, `keygen`, `--metrics-listen`), BYO-dataset/QAT/quantize workflows, all 14 MCP JSON-RPC 2.0 tools, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix |
-| [deploy/systemd/README.md](deploy/systemd/README.md) | Hardened least-privilege Linux `systemd` units (`CAP_BPF` + `CAP_NET_ADMIN`, `ProtectSystem=strict`, local Prometheus `/metrics`) |
+| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 34 CLI subcommands & flags (`v2-extract-pcap`, `v2-rotate-key`, `keygen`, `--metrics-listen`), BYO-dataset/QAT/quantize workflows, all 14 MCP JSON-RPC 2.0 tools, 4 dynamic eBPF plugin parameter tables, `Makefile` test & `bench-v2` matrix |
+| [deploy/systemd/README.md](deploy/systemd/README.md) | Hardened least-privilege Linux `systemd` units (`CAP_BPF` + `CAP_NET_ADMIN` + `CAP_PERFMON`, `ExecReload` `SIGHUP`, `ProtectSystem=strict`, local Prometheus `/metrics`) |
+| [deploy/k8s/README.md](deploy/k8s/README.md) | Multi-arch `scratch` `Dockerfile` (4.2 MB) and hardened Kubernetes `DaemonSet` pack (`CAP_BPF`/`CAP_NET_ADMIN`/`CAP_PERFMON`/`CAP_NET_RAW`, Secret-backed keys, `/healthz`, Prometheus scrape) |
 | [deploy/observability/README.md](deploy/observability/README.md) | Grafana dashboard JSON (`syn4ps3-xdp-v2`) and Prometheus alert rules (`syn4ps3-alerts.yml`) |
+| [tools/syn4ps3_client.py](tools/syn4ps3_client.py) | Zero-dependency pure-Python 3 `"SYN5"` + SipHash-2-4 client for direct IPv4/IPv6 inference, batching, and authenticated control |
 | [docs/USE_CASES.md](docs/USE_CASES.md) | 44 concrete use-cases across 10 domains, capability matrix, and honest architectural boundaries |
 | [docs/release.md](docs/release.md) | Signed tag release process, artifact verification, and provenance |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, security scope, and safe harbour |

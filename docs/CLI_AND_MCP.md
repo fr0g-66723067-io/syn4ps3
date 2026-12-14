@@ -61,6 +61,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 | `v2-serve-udp` | `--listen` (`127.0.0.1:9998`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key-file` / `SYN4PS3_AUTH_KEY` / `--insecure-dev-key`, `--metrics-listen` | Run unprivileged cross-OS userspace v2 (`"SYN5"`) UDP server with bit-exact parity to `bpf/xdp_v2.c` and optional Prometheus `/metrics` endpoint |
 | `v2-send` | `--addr`, `--op` (`infer\|batch\|policy\|flow\|ping\|stats\|delta\|policy-set\|flow-reset`), `--model-id`, `--samples`, `--float-input` + `--scaler` (64 `float64`), `--sample-idx`, `--batch-len`, `--weights`, `--target-ip`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--update-seq`, `--neuron`, `--bias-delta`, `--weight-delta`, `--policy-mask`, `--inline-enforce`, `--eval-stride`, `--conf-threshold`, `--inline-model-id`, `--timeout`, `--retries` | Execute any v2 inference (`--samples` or `--float-input --scaler`), telemetry, or SipHash-2-4 authenticated control opcode |
 | `v2-swap` | `--pin-dir`, `--model-id`, `--weights` | Atomically hot-swap a full 2,928-byte v2 model into inactive slot and flip `v2_ctrl_map[model_id]` |
+| `v2-rotate-key` | `--pin-dir`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--clear-grace` | Rotate the pinned 128-bit SipHash-2-4 auth key in `v2_ctrl_map` with zero-downtime grace window (retaining previous key until `--clear-grace`); `v2-serve`, `v2-serve-udp`, and `swarm-node` also rotate keys & hot-swap models in place on `SIGHUP` |
 | `v2-stats` | `--pin-dir`, `--json` | Print aggregated per-CPU v2 counters (`rx_valid`, `tx_ok`, `policy_drop`, `inline_allow`, `inline_drop`, `tail_calls`, `weight_upd`, `policy_set`, `flow_reset`, `auth_fail`, `flow_pkts`, `ring_emit`, `ring_drop`, `ring_drop_swarm`, `ring_drop_fwd`, `flow_err`, `xdp_fwd`, `fib_hit`, `fib_fb`, `err`) |
 | `v2-flows` | `--pin-dir`, `--json` | Enumerate all live tracked flows in `v2_flow_map` with EWMA stats and cached `ALLOW`/`DROP` verdicts |
 | `v2-watch` | `--pin-dir`, `--count`, `--timeout`, `--json` | Stream 32-byte `v2_events_rb` events asynchronously |
@@ -155,6 +156,8 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
 | `make test-swarm` | `sudo` | [scripts/test_swarm.sh](../scripts/test_swarm.sh): native `XDPDriverMode` 3-netns 14-tool MCP bridge, cold-ARP zero-drop (`retries=0`), zero-copy XDP forward, unattended `--auto-adapt`, dual-sig DPI, 4 KiB file & 2,928B model sync, 30% `tc netem` chaos |
 | `make test-swarm-l3` | `sudo` | [scripts/test_swarm_l3_routed.sh](../scripts/test_swarm_l3_routed.sh): 4-netns 3-subnet **strict `rp_filter=1`** routed L3 `bpf_fib_lookup` forward + cross-subnet `SYNK` KV & quorum locking |
 | `make bench-e2e` | `sudo` | [scripts/bench_netns.sh](../scripts/bench_netns.sh): v1 driver/generic XDP (+/- ringbuf) vs userspace UDP server |
+| `make bench-v2` | `sudo` | [scripts/bench_v2_netns.sh](../scripts/bench_v2_netns.sh): v2 `64->32->16->8` native `XDPDriverMode` vs userspace UDP baseline across IPv4 & IPv6 (`batch=1` and `batch=4`) |
+| `make verify-arm64` | User (QEMU) | [scripts/verify_arm64_qemu.sh](../scripts/verify_arm64_qemu.sh): boot real Linux `6.8` `aarch64` kernel in QEMU and verify all 14 CO-RE eBPF programs + all `BPF_PROG_TEST_RUN` suites |
 | `make test-all` | `sudo` | Complete verification + unit + BPF + all E2E + benchmark pipeline |
 
 ### Measured Linux 7.0 Performance Summary (veth `XDPDriverMode`, single worker)
@@ -162,12 +165,14 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
 | Workload | Measured Throughput / Latency | Notes |
 | --- | --- | --- |
 | v1 `16->8->4` MLP (`XDPDriverMode`) | ~66,666 pps (>3× userspace UDP) | Single worker, `xdp_pass_prog` peer stub |
-| v2 `64->32->16->8` MLP (`batch=1`) | 42,300–46,700 infer/s (114–125 MMAC/s), `p50=18–20 µs` | 2,688 MACs / packet across 4 tail-called stages |
-| v2 `64->32->16->8` MLP (`batch=4`) | 73,900–90,173 infer/s (199–242 MMAC/s), `p50=38–47 µs` | 10,752 MACs / packet across 12 tail calls |
+| v2 `64->32->16->8` IPv4 (`XDPDriverMode`, `batch=1`) | 39,131 infer/s (105.2 MMAC/s), `p50=26 µs`, `p99=48 µs` | **2.13×** faster than userspace `v2-serve-udp` (`18,356 infer/s`, `p50=52 µs`) via `make bench-v2` |
+| v2 `64->32->16->8` IPv4 (`XDPDriverMode`, `batch=4`) | 82,254 infer/s (221.1 MMAC/s), `p50=41 µs`, `p99=85 µs` | **1.60×** faster than userspace `v2-serve-udp` (`51,438 infer/s`, `p50=72 µs`) |
+| v2 `64->32->16->8` IPv6 (`XDPDriverMode`, `batch=1`) | 39,876 infer/s (107.2 MMAC/s), `p50=21 µs`, `p99=47 µs` | **2.02×** faster than userspace IPv6 UDP (`19,772 infer/s`, `p50=49 µs`), zero IPv6 penalty |
+| v2 `64->32->16->8` IPv6 (`XDPDriverMode`, `batch=4`) | 78,379 infer/s (210.7 MMAC/s), `p50=49 µs`, `p99=80 µs` | Full RFC 8200 UDP checksums in XDP vs userspace (`51,749 infer/s`, `p50=72 µs`) |
 | `swarm_ping` (direct `XDP_TX`) | 34–57 µs RTT | Answered directly inside `xdp_v2_entry` |
 | `swarm_kernel_forward` (L2 bridge, FIB) | 69–87 µs median RTT | 2-node 6-layer neural hop; **8–13× faster** than userspace `swarm_latent_relay` (677–910 µs) |
-| `swarm_kernel_forward` (3-subnet L3, strict `rp_filter=1`) | 93–113 µs median RTT | Zero static MACs; live Linux 7.0 `bpf_fib_lookup()` |
-| Cold-ARP packet #1 (`v2_fwd_rb`, `retries=0`) | 370 µs (packet #1) -> 117 µs (packet #2+) | Zero packet drops; ARP auto-warmed on packet #1 |
+| `swarm_kernel_forward` (3-subnet L3, strict `rp_filter=1`) | 93–113 µs median RTT | Zero static MACs; live Linux 7.0 `bpf_fib_lookup()` (supports `AF_INET` and `AF_INET6`) |
+| Cold-ARP packet #1 (`v2_fwd_rb`, `retries=0`) | 370 µs (packet #1) -> 117 µs (packet #2+) | Zero packet drops; ARP/NDP auto-warmed on packet #1 |
 
 ### Operational Troubleshooting Notes
 - **`ip netns exec` and `bpffs`**: Entering a mount-namespaced `netns` can hide host `/sys/fs/bpf`. All E2E scripts mount a private `bpffs` under `/run/syn4ps3-*-bpffs-$$` and clean it up on exit.

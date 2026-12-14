@@ -43,6 +43,7 @@ jobs:
           make build
           sh tools/release/smoke.sh ./bin/syn4ps3
           python3 -m unittest -v tools/test_export_weights.py
+          python3 -W error -m unittest -v tools/test_syn4ps3_client.py
           go run ./examples/02-adaptive-controller
           go run ./examples/03-mcp-edge-swarm
 
@@ -51,3 +52,29 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang
           make verify-static
+
+      - name: container image build and CLI smoke test
+        run: |
+          docker build --build-arg VERSION=ci --build-arg COMMIT=${GITHUB_SHA::12} -t syn4ps3:ci .
+          docker run --rm syn4ps3:ci version
+
+  verify-arm64:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: go.mod
+
+      - name: build native linux/arm64 CLI and verify all 14 CO-RE eBPF programs in kernel
+        run: |
+          make build
+          ./bin/syn4ps3 version
+          sudo ./bin/syn4ps3 verify
+
+      - name: run BPF_PROG_TEST_RUN suite natively on linux/arm64 kernel
+        run: |
+          sudo env "PATH=$PATH" "GOPATH=$(go env GOPATH)" "GOMODCACHE=$(go env GOMODCACHE)" \
+            go test -v -count=1 ./internal/bpf/...
