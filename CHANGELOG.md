@@ -6,30 +6,6 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
-### Added
-
-- **Observability Pack (`deploy/observability/`)**: Ready-to-import Grafana dashboard JSON
-  (`syn4ps3-grafana-dashboard.json`, `uid: syn4ps3-xdp-v2`) and Prometheus alerting rules
-  (`syn4ps3-alerts.yml`) covering `auth_fail` spikes, ringbuf drops, inline `XDP_DROP` surges,
-  datapath errors, and autonomous plugin adaptation triggers.
-- **IPv6 v2 XDP & dual-stack UDP data plane (`bpf/xdp_v2.c`, `internal/client/v2.go`, `internal/server/v2_udp.go`)**:
-  Added `ETH_P_IPV6` (`0x86DD`) handling in `xdp_v2_entry` and `xdp_v2_layer3` for `"SYN5"`
-  inference/batch/policy/flow/ping/stats with mandatory RFC 8200 IPv6 UDP checksums
-  (`v2_swap_and_csum_v6`) and live IPv6 flow tracking (`v2_track_live_flow_v6`), plus dual-stack
-  IPv4/IPv6 UDP support in `V2Client` and `V2UDPServer` (`TestXDPV2IPv6InferBatchPolicyAndFlow`,
-  `TestV2UDPServerIPv6Loopback`).
-- **Live `linux/arm64` QEMU kernel verification (`scripts/verify_arm64_qemu.sh`, `make verify-arm64`)**:
-  Boots an official Ubuntu 24.04 `linux/arm64` BTF-enabled kernel (`6.8.0-147-generic`) under
-  `qemu-system-aarch64` to verify all 14 CO-RE eBPF programs and all 9 `BPF_PROG_TEST_RUN` tests
-  natively on `aarch64`.
-
-### Fixed
-
-- **Linux `<= 6.8` eBPF verifier compatibility (`bpf/xdp_v2.c`)**: Re-parse packet pointers
-  on the `OP_PLUGIN_EXEC` `bpf_tail_call` empty-slot fallthrough path so Linux `5.17`–`6.8`
-  eBPF verifiers (caught during live `linux/arm64` 6.8 kernel testing) accept `xdp_v2_entry`
-  cleanly alongside Linux `7.0`.
-
 ## [0.3.0] - 2026-12-14
 
 ### Added
@@ -43,13 +19,20 @@ signed annotated tags (`vX.Y.Z`).
   Ethernet+VLAN/Raw/Linux SLL/SLL2, IPv4 & IPv6) captures and emits labeled 64-D v2 flow datasets
   (`.csv`, `.jsonl`, `.json`, with `--append` and per-source-IP `--ip-labels`) matching
   `bpf/xdp_v2.c` `v2_track_live_flow()` + `v2_flow_to_features()`.
+- **IPv6 v2 XDP & dual-stack UDP data plane (`bpf/xdp_v2.c`, `internal/client/v2.go`, `internal/server/v2_udp.go`)**:
+  Added `ETH_P_IPV6` (`0x86DD`) handling in `xdp_v2_entry` and `xdp_v2_layer3` for `"SYN5"`
+  inference/batch/policy/flow/ping/stats with mandatory RFC 8200 IPv6 UDP checksums
+  (`v2_swap_and_csum_v6`) and live IPv6 flow tracking (`v2_track_live_flow_v6`), plus dual-stack
+  IPv4/IPv6 UDP support in `V2Client` and `V2UDPServer` (`TestXDPV2IPv6InferBatchPolicyAndFlow`,
+  `TestV2UDPServerIPv6Loopback`).
 - **Key generation CLI (`syn4ps3 keygen`)**: generates cryptographically random non-zero
   128-bit SipHash-2-4 keys atomically into `0600` files (`--out`, refusing overwrite without
   `--force`) or `--stdout`.
-- **Prometheus / OpenMetrics exporter (`internal/metrics/prometheus.go`, `--metrics-listen`)**:
+- **Prometheus / OpenMetrics exporter (`internal/metrics/prometheus.go`, `--metrics-listen`) & Observability Pack (`deploy/observability/`)**:
   Zero-dependency `/metrics` (`0.0.4`) and `/healthz` HTTP server wired into `v2-serve`,
-  `v2-serve-udp`, and `swarm-node`, exporting all v2 datapath counters and per-slot dynamic
-  eBPF plugin telemetry (`active`, `hits`, `anomaly_hits`, `ewma_score`, `adapt_events`).
+  `v2-serve-udp`, and `swarm-node`, paired with a ready-to-import Grafana dashboard JSON
+  (`syn4ps3-grafana-dashboard.json`, `uid: syn4ps3-xdp-v2`) and Prometheus alerting rules
+  (`syn4ps3-alerts.yml`).
 - **Hardened `systemd` deployment templates (`deploy/systemd/`) & Example 03 live XDP runner**:
   Least-privilege `CAP_BPF` + `CAP_NET_ADMIN` service units (`syn4ps3-v2.service`,
   `syn4ps3-swarm.service`) and `examples/03-mcp-edge-swarm/run_live_xdp.sh` verifying all 6
@@ -58,6 +41,17 @@ signed annotated tags (`vX.Y.Z`).
   Straight-Through Estimator (STE) symmetric `int8` QAT module (`Syn4ps3V2QATMLP`) matching
   `bpf/v2_core.h` plus a full runnable PCAPNG -> `v2-extract-pcap` -> QAT -> `v2-quantize`
   -> `v2-serve-udp --metrics-listen` -> Go SDK scoring + `/metrics` example.
+- **Live `linux/arm64` QEMU kernel verification (`scripts/verify_arm64_qemu.sh`, `make verify-arm64`)**:
+  Boots an official Ubuntu 24.04 `linux/arm64` BTF-enabled kernel (`6.8.0-147-generic`) under
+  `qemu-system-aarch64` to verify all 14 CO-RE eBPF programs and all 9 `BPF_PROG_TEST_RUN` tests
+  natively on `aarch64`.
+
+### Fixed
+
+- **Linux `<= 6.8` eBPF verifier compatibility (`bpf/xdp_v2.c`)**: Re-parse packet pointers
+  on the `OP_PLUGIN_EXEC` `bpf_tail_call` empty-slot fallthrough path so Linux `5.17`–`6.8`
+  eBPF verifiers (caught during live `linux/arm64` 6.8 kernel testing) accept `xdp_v2_entry`
+  cleanly alongside Linux `7.0`.
 
 ## [0.2.0] - 2026-12-14
 
