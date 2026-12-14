@@ -6,6 +6,28 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+### Added
+
+- **Pure-Go PCAP-to-flow feature extractor (`internal/nn/pcap.go`, `syn4ps3 v2-extract-pcap`, `pkg/syn4ps3.ExtractPcapFile`)**:
+  Reads classic libpcap (`.pcap`, LE/BE, us/ns, Ethernet+VLAN/Raw/Linux SLL/SLL2) captures
+  and emits labeled 64-D v2 flow datasets (`.csv`, `.jsonl`, `.json`, with `--append` and
+  per-source-IP `--ip-labels`) matching `bpf/xdp_v2.c` `v2_track_live_flow()` + `v2_flow_to_features()`.
+- **Key generation CLI (`syn4ps3 keygen`)**: generates cryptographically random non-zero
+  128-bit SipHash-2-4 keys atomically into `0600` files (`--out`, refusing overwrite without
+  `--force`) or `--stdout`.
+- **Prometheus / OpenMetrics exporter (`internal/metrics/prometheus.go`, `--metrics-listen`)**:
+  Zero-dependency `/metrics` (`0.0.4`) and `/healthz` HTTP server wired into `v2-serve`,
+  `v2-serve-udp`, and `swarm-node`, exporting all v2 datapath counters and per-slot dynamic
+  eBPF plugin telemetry (`active`, `hits`, `anomaly_hits`, `ewma_score`, `adapt_events`).
+- **Hardened `systemd` deployment templates (`deploy/systemd/`) & Example 03 live XDP runner**:
+  Least-privilege `CAP_BPF` + `CAP_NET_ADMIN` service units (`syn4ps3-v2.service`,
+  `syn4ps3-swarm.service`) and `examples/03-mcp-edge-swarm/run_live_xdp.sh` verifying all 6
+  live MCP swarm tools plus `/metrics` scraping against 2 native `XDPDriverMode` nodes.
+- **PyTorch Quantization-Aware Training helper (`tools/qat_v2.py`)**: Straight-Through
+  Estimator (STE) symmetric `int8` QAT module (`Syn4ps3V2QATMLP`) matching `bpf/v2_core.h`
+  with direct `export_weights.py` -> `v2-quantize` compatibility and test coverage in
+  `tools/test_export_weights.py`.
+
 ## [0.2.0] - 2026-12-14
 
 ### Added

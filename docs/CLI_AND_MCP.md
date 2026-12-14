@@ -1,6 +1,6 @@
 # syn4ps3 CLI, MCP & Operations Reference
 
-This guide documents all **31 CLI subcommands**, all **14 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, the BYO-dataset/external-quantization helpers (`tools/export_weights.py`), the public Go SDK (`pkg/syn4ps3`), and the verification/benchmark harnesses.
+This guide documents all **33 CLI subcommands**, all **14 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, the BYO-dataset/QAT/external-quantization helpers (`tools/export_weights.py`, `tools/qat_v2.py`), the public Go SDK (`pkg/syn4ps3`), Prometheus `/metrics`, least-privilege `systemd` units (`deploy/systemd/`), and the verification/benchmark harnesses.
 
 ---
 
@@ -25,7 +25,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 
 ---
 
-## 2. Complete CLI Subcommand Reference (31 Subcommands)
+## 2. Complete CLI Subcommand Reference (33 Subcommands)
 
 ### v1 Compact XDP Engine (UDP `:9999`, `"SYN4"`)
 
@@ -44,6 +44,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 | `stats` | `--pin-dir`, `--json` | Read per-CPU v1 counters and composite `(src_ip, src_port)` peer dedup cache |
 | `watch` | `--pin-dir`, `--count`, `--timeout`, `--json` | Stream 32-byte `events_rb` telemetry events asynchronously (text or NDJSON) |
 | `probe` | `--iface`, `--json` | Probe NIC drivers for `XDP_FLAGS_HW_MODE` SmartNIC offload support |
+| `keygen` | `--out` (mode `0600`) or `--stdout`, `--force` | Generate a cryptographically random non-zero 128-bit SipHash-2-4 secret key |
 | `verify` | `--json` | Audit `.BTF`/`.BTF.ext` metadata, zero float ops, and (on Linux with `CAP_BPF`/root) kernel verifier proofs across all **14 eBPF programs** |
 | `version` | `--json` | Print build version, VCS commit, Go version, and OS/arch metadata (also `-v` / `--version`) |
 
@@ -54,9 +55,10 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 | `v2-train` | `--seed` (`2026`), `--epochs` (`200`), `--out-weights`, `--out-samples`, `--dataset`, `--format` (`auto\|json\|jsonl\|csv`), `--scale` (`auto\|none\|maxabs\|minmax\|zscore`), `--labels`, `--split` (`0.8`), `--out-scaler` | Train & INT8-quantize a v2 8-class residual GELU MLP on the built-in 8-class dataset or a user-supplied CSV/JSON/JSONL `--dataset` |
 | `v2-train-flow` | `--seed` (`4242`), `--epochs` (`220`), `--out-weights` | Train flow-calibrated v2 model matched to `v2_flow_to_features` live extractor |
 | `v2-train-swarm` | `--seed` (`7777`), `--epochs` (`200`), `--out-weights` | Train 8-action swarm latent-intent router (`testdata/v2_swarm_model.json`) |
+| `v2-extract-pcap` | `--in` (required), `--out` (required), `--format` (`auto\|csv\|jsonl\|json`), `--label`, `--ip-labels`, `--stride`, `--min-packets` (`4`), `--max-samples`, `--include-syn5`, `--append`, `--json` | Extract bit-exact 64-D v2 flow features from classic `.pcap` captures (matching `bpf/xdp_v2.c` `v2_track_live_flow`) for `v2-train --dataset` or PyTorch QAT |
 | `v2-quantize` | `--in` (required), `--out-weights` (required), `--calib`, `--format`, `--scale`, `--scaler`, `--labels`, `--json` | Quantize externally trained float64 v2 weights (`64->32->16->8`, GELU+residual or ReLU-only, e.g. from `tools/export_weights.py`) into XDP `int8`/`int32` format with optional calibration parity metrics |
-| `v2-serve` | `--iface`, `--mode` (`driver`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key-file` / `SYN4PS3_AUTH_KEY` / `--insecure-dev-key`, `--pin-dir` | Attach 4-stage tail-called v2 XDP engine with up to 3 initial models and inline defense policy |
-| `v2-serve-udp` | `--listen` (`127.0.0.1:9998`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key-file` / `SYN4PS3_AUTH_KEY` / `--insecure-dev-key` | Run unprivileged cross-OS userspace v2 (`"SYN5"`) UDP server with bit-exact parity to `bpf/xdp_v2.c` (inference, 4x batching, policy drop, SipHash-authenticated control) |
+| `v2-serve` | `--iface`, `--mode` (`driver`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key-file` / `SYN4PS3_AUTH_KEY` / `--insecure-dev-key`, `--pin-dir`, `--metrics-listen` | Attach 4-stage tail-called v2 XDP engine with up to 3 initial models, inline defense policy, and optional Prometheus `/metrics` endpoint |
+| `v2-serve-udp` | `--listen` (`127.0.0.1:9998`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key-file` / `SYN4PS3_AUTH_KEY` / `--insecure-dev-key`, `--metrics-listen` | Run unprivileged cross-OS userspace v2 (`"SYN5"`) UDP server with bit-exact parity to `bpf/xdp_v2.c` and optional Prometheus `/metrics` endpoint |
 | `v2-send` | `--addr`, `--op` (`infer\|batch\|policy\|flow\|ping\|stats\|delta\|policy-set\|flow-reset`), `--model-id`, `--samples`, `--float-input` + `--scaler` (64 `float64`), `--sample-idx`, `--batch-len`, `--weights`, `--target-ip`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--update-seq`, `--neuron`, `--bias-delta`, `--weight-delta`, `--policy-mask`, `--inline-enforce`, `--eval-stride`, `--conf-threshold`, `--inline-model-id`, `--timeout`, `--retries` | Execute any v2 inference (`--samples` or `--float-input --scaler`), telemetry, or SipHash-2-4 authenticated control opcode |
 | `v2-swap` | `--pin-dir`, `--model-id`, `--weights` | Atomically hot-swap a full 2,928-byte v2 model into inactive slot and flip `v2_ctrl_map[model_id]` |
 | `v2-stats` | `--pin-dir`, `--json` | Print aggregated per-CPU v2 counters (`rx_valid`, `tx_ok`, `policy_drop`, `inline_allow`, `inline_drop`, `tail_calls`, `weight_upd`, `policy_set`, `flow_reset`, `auth_fail`, `flow_pkts`, `ring_emit`, `ring_drop`, `ring_drop_swarm`, `ring_drop_fwd`, `flow_err`, `xdp_fwd`, `fib_hit`, `fib_fb`, `err`) |
@@ -69,7 +71,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 
 | Subcommand | Key Flags | Purpose |
 | --- | --- | --- |
-| `swarm-node` | `--id`, `--iface`, `--mode` (`driver`), `--swarm-model`, `--infer-model`, `--root` (`$XDG_STATE_HOME/syn4ps3/sandbox`, `0700` `os.Root`), `--conf-threshold` (`60`), `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--pin-dir`, `--sync-listen` (`ip:9997`), `--peers` (`id=ip:port,...`), `--fwd-peers` (`slot=ip:port[@fallback_mac],...`), `--auto-adapt`, `--allow-host-metrics` | Run a full XDP neural swarm worker node: XDP router + dynamic plugins + `v2_swarm_rb` actuator + `v2_fwd_rb` cold-ARP fallback + `SYNK` KV/lock/blob peer mesh + optional unattended `--auto-adapt` |
+| `swarm-node` | `--id`, `--iface`, `--mode` (`driver`), `--swarm-model`, `--infer-model`, `--root` (`$XDG_STATE_HOME/syn4ps3/sandbox`, `0700` `os.Root`), `--conf-threshold` (`60`), `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--pin-dir`, `--sync-listen` (`ip:9997`), `--peers` (`id=ip:port,...`), `--fwd-peers` (`slot=ip:port[@fallback_mac],...`), `--auto-adapt`, `--allow-host-metrics`, `--metrics-listen` | Run a full XDP neural swarm worker node: XDP router + dynamic plugins + `v2_swarm_rb` actuator + `v2_fwd_rb` cold-ARP fallback + `SYNK` KV/lock/blob peer mesh + optional `--auto-adapt` & Prometheus `/metrics` |
 | `swarm-exec` | `--nodes` (`name=ip:port,...`), `--action`, `--key`, `--value`, `--subop`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--timeout` | One-shot CLI fan-out of a SipHash-authenticated binary `OP_SWARM_INTENT` across swarm nodes |
 | `mcp-serve` | `--nodes` (`name=ip:port,...`), `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--allow-mutations` (`false`), `--tools`, `--require-init` (`false`), `--audit-log` (`true`), `--timeout` (`500ms`), `--retries` (`2`) | Run the **MCP JSON-RPC 2.0 stdio server** exposing swarm tools to any MCP-compatible LLM (read-only by default) |
 

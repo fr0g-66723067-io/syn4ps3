@@ -82,10 +82,21 @@ kill "${SRV_PID}"
 Train v1 (`16 -> 8 -> 4`) or v2 (`64 -> 32 -> 16 -> 8`) XDP models on your own labeled CSV, JSON, or JSONL/NDJSON datasets with automatic feature normalization (`auto|none|maxabs|minmax|zscore`), string label mapping, and stratified splits—or quantize externally trained PyTorch/NumPy float64 weights directly into bit-exact XDP `int8`/`int32` models:
 
 ```bash
+# Extract 64-D v2 flow features from a classic .pcap capture (matching bpf/xdp_v2.c) and train directly
+./bin/syn4ps3 v2-extract-pcap \
+  --in ./capture.pcap --out ./pcap_flows.csv \
+  --ip-labels 10.0.0.5=benign_web,10.0.0.9=port_scan --stride 4 --min-packets 4
+./bin/syn4ps3 v2-train --dataset ./pcap_flows.csv --out-weights ./pcap_xdp.json --out-samples ""
+
 # Train a v2 8-class XDP model on a custom CSV dataset and persist the feature Scaler
 ./bin/syn4ps3 v2-train \
   --dataset ./my_flows.csv --scale zscore --split 0.8 \
   --out-weights ./my_v2_xdp.json --out-scaler ./my_scaler.json
+
+# Or run Quantization-Aware Training (QAT) in PyTorch (.venv) for noisy real-world datasets
+.venv/bin/python tools/qat_v2.py --dataset ./my_flows.csv --out /tmp/qat_v2.pt --out-scaler /tmp/qat_scaler.json
+.venv/bin/python tools/export_weights.py --arch v2 --in /tmp/qat_v2.pt --out /tmp/qat_float.json
+./bin/syn4ps3 v2-quantize --in /tmp/qat_float.json --calib ./my_flows.csv --scaler /tmp/qat_scaler.json --out-weights /tmp/qat_xdp.json
 
 # Export float64 weights via the built-in --demo (stdlib only) and quantize for XDP
 python3 tools/export_weights.py --demo --arch v2 --out /tmp/v2_float.json --demo-calib /tmp/v2_calib.csv
@@ -171,7 +182,8 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology diagram, v1/v2/plugin internals, all 14 verified CO-RE eBPF programs, full BPF map inventory, cryptographic trust boundaries, bounded-memory GC |
 | [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Byte-accurate wire layouts for `"SYN4"` (29B), `"SYN5"` (272B, 12 opcodes), `"SWR1"` (264B signed `SwarmResult`), `"SYNK"` (11 peer mesh opcodes), domain-separated SipHash-2-4 MACs, and all 4 kernel ring buffers |
-| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 31 CLI subcommands & flags, BYO-dataset/quantize workflows, all 14 MCP JSON-RPC 2.0 tools with schemas & policy flags, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix, measured Linux 7.0 benchmarks |
+| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 33 CLI subcommands & flags (`v2-extract-pcap`, `keygen`, `--metrics-listen`), BYO-dataset/QAT/quantize workflows, all 14 MCP JSON-RPC 2.0 tools, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix |
+| [deploy/systemd/README.md](deploy/systemd/README.md) | Hardened least-privilege Linux `systemd` units (`CAP_BPF` + `CAP_NET_ADMIN`, `ProtectSystem=strict`, local Prometheus `/metrics`) |
 | [docs/USE_CASES.md](docs/USE_CASES.md) | 44 concrete use-cases across 10 domains, capability matrix, and honest architectural boundaries |
 | [docs/release.md](docs/release.md) | Signed tag release process, artifact verification, and provenance |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, security scope, and safe harbour |
