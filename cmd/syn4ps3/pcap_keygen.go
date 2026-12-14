@@ -134,14 +134,14 @@ func cmdV2ExtractPcap(args []string) error {
 				return errUsage("invalid --ip-labels entry %q (expected ip=label)", item)
 			}
 			ip := net.ParseIP(strings.TrimSpace(k))
-			if ip == nil || ip.To4() == nil {
-				return errUsage("invalid IPv4 in --ip-labels: %q", k)
+			if ip == nil {
+				return errUsage("invalid IP in --ip-labels: %q", k)
 			}
 			lbl, err := parseV2LabelSpec(v)
 			if err != nil {
 				return errUsage("--ip-labels %q: %v", item, err)
 			}
-			ipLabels[ip.To4().String()] = lbl
+			ipLabels[ip.String()] = lbl
 		}
 	}
 
