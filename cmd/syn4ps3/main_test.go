@@ -95,3 +95,87 @@ func TestAuthKeyResolutionPrecedence(t *testing.T) {
 		t.Fatalf("expected all-zero key to be rejected")
 	}
 }
+
+func TestCLIBYODatasetTrainAndQuantize(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Build a small v1 CSV dataset and run `syn4ps3 train --dataset ... --out-scaler ...`.
+	v1CSV := filepath.Join(tmp, "v1.csv")
+	var b1 []byte
+	for c := 0; c < 4; c++ {
+		for n := 0; n < 6; n++ {
+			for i := 0; i < 16; i++ {
+				if i >= c*4 && i < (c+1)*4 {
+					b1 = append(b1, []byte("200.0,")...)
+				} else {
+					b1 = append(b1, []byte("-50.0,")...)
+				}
+			}
+			b1 = append(b1, byte('0'+c), '\n')
+		}
+	}
+	if err := os.WriteFile(v1CSV, b1, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v1Weights := filepath.Join(tmp, "v1_w.json")
+	v1Samples := filepath.Join(tmp, "v1_s.json")
+	v1Scaler := filepath.Join(tmp, "v1_sc.json")
+	if rc := run([]string{"train", "--dataset", v1CSV, "--epochs", "20", "--out-weights", v1Weights, "--out-samples", v1Samples, "--out-scaler", v1Scaler}); rc != 0 {
+		t.Fatalf("train --dataset failed with rc=%d", rc)
+	}
+	if rc := run([]string{"train", "--out-scaler", v1Scaler}); rc != 2 {
+		t.Fatalf("expected exit 2 when --out-scaler used without --dataset, got %d", rc)
+	}
+
+	// 2. Run `syn4ps3 quantize` and `syn4ps3 v2-quantize`.
+	fw1Path := filepath.Join(tmp, "fw1.json")
+	if err := os.WriteFile(fw1Path, []byte(`{"w1":[[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]],"b1":[0,0,0,0,0,0,0,0],"w2":[[1,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0]],"b2":[0,0,0,0]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q1Out := filepath.Join(tmp, "q1.json")
+	if rc := run([]string{"quantize", "--in", fw1Path, "--calib", v1CSV, "--scaler", v1Scaler, "--out-weights", q1Out, "--json"}); rc != 0 {
+		t.Fatalf("quantize failed with rc=%d", rc)
+	}
+	if rc := run([]string{"quantize"}); rc != 2 {
+		t.Fatalf("expected exit 2 on missing quantize flags, got %d", rc)
+	}
+
+	// 3. Build a v2 JSONL dataset + float v2 weights and exercise `v2-train --dataset` & `v2-quantize`.
+	v2JL := filepath.Join(tmp, "v2.jsonl")
+	var b2 []byte
+	for c := 0; c < 8; c++ {
+		for n := 0; n < 4; n++ {
+			b2 = append(b2, []byte(`{"features":[`)...)
+			for i := 0; i < 64; i++ {
+				if i > 0 {
+					b2 = append(b2, ',')
+				}
+				if i >= c*8 && i < (c+1)*8 {
+					b2 = append(b2, []byte("100")...)
+				} else {
+					b2 = append(b2, []byte("-30")...)
+				}
+			}
+			b2 = append(b2, []byte(`],"label":`)...)
+			b2 = append(b2, byte('0'+c))
+			b2 = append(b2, '}', '\n')
+		}
+	}
+	if err := os.WriteFile(v2JL, b2, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	v2Weights := filepath.Join(tmp, "v2_w.json")
+	v2Samples := filepath.Join(tmp, "v2_s.json")
+	v2Scaler := filepath.Join(tmp, "v2_sc.json")
+	if rc := run([]string{"v2-train", "--dataset", v2JL, "--epochs", "15", "--out-weights", v2Weights, "--out-samples", v2Samples, "--out-scaler", v2Scaler}); rc != 0 {
+		t.Fatalf("v2-train --dataset failed with rc=%d", rc)
+	}
+	fw2Path := filepath.Join(tmp, "fw2.json")
+	if err := os.WriteFile(fw2Path, []byte(`{"input_scale":127}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	q2Out := filepath.Join(tmp, "q2.json")
+	if rc := run([]string{"v2-quantize", "--in", fw2Path, "--calib", v2JL, "--out-weights", q2Out, "--json"}); rc != 0 {
+		t.Fatalf("v2-quantize failed with rc=%d", rc)
+	}
+}
