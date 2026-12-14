@@ -605,3 +605,214 @@ func TestXDPV2BYODatasetAndQuantizedParity(t *testing.T) {
 		}
 	}
 }
+
+func buildEthIPv6UDPPacket(srcMAC, dstMAC [6]byte, srcIP, dstIP net.IP, srcPort, dstPort uint16, payload []byte) []byte {
+	udpLen := 8 + len(payload)
+	pkt := make([]byte, 14+40+udpLen)
+	copy(pkt[0:6], dstMAC[:])
+	copy(pkt[6:12], srcMAC[:])
+	binary.BigEndian.PutUint16(pkt[12:14], 0x86DD)
+
+	ip6 := pkt[14:54]
+	ip6[0] = 0x60 // version 6
+	binary.BigEndian.PutUint16(ip6[4:6], uint16(udpLen))
+	ip6[6] = 17 // IPPROTO_UDP
+	ip6[7] = 64 // hop limit
+	copy(ip6[8:24], srcIP.To16())
+	copy(ip6[24:40], dstIP.To16())
+
+	udp := pkt[54 : 54+udpLen]
+	binary.BigEndian.PutUint16(udp[0:2], srcPort)
+	binary.BigEndian.PutUint16(udp[2:4], dstPort)
+	binary.BigEndian.PutUint16(udp[4:6], uint16(udpLen))
+	copy(udp[8:], payload)
+	return pkt
+}
+
+func verifyIPv6UDPChecksum(pkt []byte) bool {
+	if len(pkt) < 62 {
+		return false
+	}
+	ip6 := pkt[14:54]
+	udp := pkt[54:]
+	var sum uint32
+	for i := 8; i < 40; i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(ip6[i : i+2]))
+	}
+	sum += uint32(len(udp))
+	sum += 17 // IPPROTO_UDP
+	for i := 0; i+1 < len(udp); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(udp[i : i+2]))
+	}
+	if len(udp)%2 == 1 {
+		sum += uint32(udp[len(udp)-1]) << 8
+	}
+	for sum > 0xFFFF {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	return uint16(sum) == 0xFFFF
+}
+
+func TestXDPV2IPv6InferBatchPolicyAndFlow(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF for BPF_PROG_TEST_RUN")
+	}
+	_ = rlimit.RemoveMemlock()
+
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	l1Idx, l2Idx, l3Idx := uint32(0), uint32(1), uint32(2)
+	if err := objs.V2Progs.Update(&l1Idx, uint32(objs.XdpV2Layer1.FD()), ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.V2Progs.Update(&l2Idx, uint32(objs.XdpV2Layer2.FD()), ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	if err := objs.V2Progs.Update(&l3Idx, uint32(objs.XdpV2Layer3.FD()), ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	luts := nn.DefaultV2LUTs()
+	z := uint32(0)
+	var blut xdpv2V2Luts
+	blut.ActLut = luts.ActLUT
+	blut.ExpLut = luts.ExpLUT
+	if err := objs.V2LutMap.Update(&z, &blut, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	var fw nn.FloatV2Weights
+	for c := 0; c < nn.V2OutDim; c++ {
+		for k := 0; k < 8; k++ {
+			fw.W1[c*4][c*8+k] = 0.8
+		}
+		fw.W2[c*2][c*4] = 0.9
+		fw.W3[c][c*2] = 1.6
+	}
+	qRep, err := nn.QuantizeV2(fw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm := v2ModelToBPF(qRep.Model)
+	if err := objs.V2ModelMap.Update(&z, &bm, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	ctrl := xdpv2V2ModelCtrl{
+		ActiveSlot:    0,
+		PolicyMask:    1 << 1, // drop class 1
+		EvalStride:    8,
+		ConfThreshold: 80,
+	}
+	if err := objs.V2CtrlMap.Update(&z, &ctrl, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	srcMAC := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dstMAC := [6]byte{0x02, 0, 0, 0, 0, 2}
+	srcIP := net.ParseIP("fd00:5359:4e35::1")
+	dstIP := net.ParseIP("fd00:5359:4e35::2")
+	const (
+		xdpDrop = 1
+		xdpPass = 2
+		xdpTx   = 3
+	)
+
+	// 1. OP_PING over IPv6 -> XDP_TX + swapped addresses + valid RFC 8200 UDP checksum
+	pingPkt := buildEthIPv6UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, wire.NewV2Ping(1, 0).MarshalBinary())
+	ret, out, err := objs.XdpV2Entry.Test(pingPkt)
+	if err != nil || ret != xdpTx {
+		t.Fatalf("IPv6 OP_PING failed: ret=%d err=%v", ret, err)
+	}
+	if !verifyIPv6UDPChecksum(out) {
+		t.Fatal("IPv6 OP_PING reply has invalid RFC 8200 UDP checksum")
+	}
+	if !net.IP(out[22:38]).Equal(dstIP) || !net.IP(out[38:54]).Equal(srcIP) {
+		t.Fatalf("IPv6 addresses not swapped: src=%s dst=%s", net.IP(out[22:38]), net.IP(out[38:54]))
+	}
+	pingResp, err := wire.UnmarshalV2(out[62:])
+	if err != nil || pingResp.Ack != 1 || pingResp.Opcode != (wire.V2OpPing|wire.V2OpRespBit) {
+		t.Fatalf("IPv6 OP_PING decode failed: resp=%+v err=%v", pingResp, err)
+	}
+
+	// 2. OP_INFER and 4x OP_BATCH_INFER over IPv6 -> bit-exact parity + valid UDP checksum
+	makeVec := func(c int) [wire.V2InDim]int8 {
+		var x [wire.V2InDim]int8
+		for i := range x {
+			x[i] = -10
+		}
+		for k := 0; k < 8; k++ {
+			x[c*8+k] = 100
+		}
+		return x
+	}
+	x0, x1, x2, x3 := makeVec(0), makeVec(1), makeVec(2), makeVec(3)
+	infPkt := buildEthIPv6UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, wire.NewV2Infer(2, 0, x2).MarshalBinary())
+	ret, out, err = objs.XdpV2Entry.Test(infPkt)
+	if err != nil || ret != xdpTx || !verifyIPv6UDPChecksum(out) {
+		t.Fatalf("IPv6 OP_INFER failed: ret=%d csum=%v err=%v", ret, verifyIPv6UDPChecksum(out), err)
+	}
+	infResp, err := wire.UnmarshalV2(out[62:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := infResp.DecodeInferResults()[0]
+	wl, wp, wc := qRep.Model.Forward(x2, luts)
+	if got.Logits != wl || got.PredClass != wp || got.Confidence != wc || got.PredClass != 2 {
+		t.Fatalf("IPv6 OP_INFER parity mismatch: got=%+v want=(%v,%d,%d)", got, wl, wp, wc)
+	}
+
+	batchPkt := buildEthIPv6UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, wire.NewV2BatchInfer(3, 0, [][wire.V2InDim]int8{x0, x1, x2, x3}).MarshalBinary())
+	ret, out, err = objs.XdpV2Entry.Test(batchPkt)
+	if err != nil || ret != xdpTx || !verifyIPv6UDPChecksum(out) {
+		t.Fatalf("IPv6 OP_BATCH_INFER failed: ret=%d csum=%v err=%v", ret, verifyIPv6UDPChecksum(out), err)
+	}
+	batchResp, err := wire.UnmarshalV2(out[62:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := batchResp.DecodeInferResults()
+	if len(items) != 4 {
+		t.Fatalf("expected 4 IPv6 batch items, got %d", len(items))
+	}
+	for i, vec := range [][wire.V2InDim]int8{x0, x1, x2, x3} {
+		wl, wp, wc := qRep.Model.Forward(vec, luts)
+		if items[i].Logits != wl || items[i].PredClass != wp || items[i].Confidence != wc {
+			t.Fatalf("IPv6 batch[%d] mismatch", i)
+		}
+	}
+
+	// 3. OP_POLICY_ENFORCE over IPv6: class 0 allowed (XDP_TX), class 1 dropped (XDP_DROP)
+	polAllow := buildEthIPv6UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, wire.NewV2PolicyEnforce(4, 0, x0).MarshalBinary())
+	if ret, _, err := objs.XdpV2Entry.Test(polAllow); err != nil || ret != xdpTx {
+		t.Fatalf("IPv6 policy allow failed: ret=%d err=%v", ret, err)
+	}
+	polDrop := buildEthIPv6UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, wire.NewV2PolicyEnforce(5, 0, x1).MarshalBinary())
+	if ret, _, err := objs.XdpV2Entry.Test(polDrop); err != nil || ret != xdpDrop {
+		t.Fatalf("IPv6 policy drop failed: ret=%d want=%d err=%v", ret, xdpDrop, err)
+	}
+
+	// 4. Non-SYN5 IPv6 flow tracking + OP_FLOW_INFER over IPv6
+	for i := 0; i < 4; i++ {
+		passPkt := buildEthIPv6UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 50000, uint16(8000+i), make([]byte, 64))
+		if ret, _, err := objs.XdpV2Entry.Test(passPkt); err != nil || ret != xdpPass {
+			t.Fatalf("IPv6 non-SYN5 flow packet %d failed: ret=%d err=%v", i, ret, err)
+		}
+	}
+	flowReq := buildEthIPv6UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 45000, wire.V2DefaultPort, wire.NewV2FlowInfer(6, 0, nil).MarshalBinary())
+	ret, out, err = objs.XdpV2Entry.Test(flowReq)
+	if err != nil || ret != xdpTx || !verifyIPv6UDPChecksum(out) {
+		t.Fatalf("IPv6 OP_FLOW_INFER failed: ret=%d err=%v", ret, err)
+	}
+	flowResp, err := wire.UnmarshalV2(out[62:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	fsumm := flowResp.DecodeFlowSummary()
+	if fsumm.Packets != 4 || fsumm.PortChanges != 3 {
+		t.Fatalf("IPv6 flow summary mismatch: got pkts=%d port_changes=%d want 4, 3", fsumm.Packets, fsumm.PortChanges)
+	}
+}

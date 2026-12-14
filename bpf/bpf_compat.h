@@ -20,6 +20,14 @@
 #define ETH_P_IP 0x0800
 #endif
 
+#ifndef ETH_P_IPV6
+#define ETH_P_IPV6 0x86DD
+#endif
+
+#ifndef IPPROTO_ICMPV6
+#define IPPROTO_ICMPV6 58
+#endif
+
 #ifndef ETH_P_8021Q
 #define ETH_P_8021Q 0x8100
 #endif

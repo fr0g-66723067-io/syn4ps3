@@ -196,3 +196,32 @@ func TestV2UDPServerFullProtocolAndAuth(t *testing.T) {
 		t.Fatalf("Serve exit: %v", err)
 	}
 }
+
+func TestV2UDPServerIPv6Loopback(t *testing.T) {
+	m0 := makeSeparableV2Model(t)
+	srv, err := ListenV2UDP("[::1]:0", V2UDPConfig{
+		Models: map[uint8]nn.V2Model{0: m0},
+	})
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable on host: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	cl, err := client.DialV2(srv.Addr(), 150*time.Millisecond, 1, 1)
+	if err != nil {
+		t.Fatalf("DialV2([::1]): %v", err)
+	}
+	defer cl.Close()
+
+	x3 := makeClassVec(3)
+	rep, err := cl.ExchangeContext(ctx, wire.NewV2Infer(cl.NextSeq(), 0, x3))
+	if err != nil {
+		t.Fatalf("IPv6 OP_INFER: %v", err)
+	}
+	item := rep.Frame.DecodeInferResults()[0]
+	if item.PredClass != 3 {
+		t.Fatalf("expected pred=3 over IPv6, got %d", item.PredClass)
+	}
+}

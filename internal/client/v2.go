@@ -38,13 +38,13 @@ func DialV2(remoteAddr string, timeout time.Duration, maxRetries int, startSeq u
 	if startSeq == 0 {
 		startSeq = 1
 	}
-	raddr, err := net.ResolveUDPAddr("udp4", remoteAddr)
+	raddr, err := net.ResolveUDPAddr("udp", remoteAddr)
 	if err != nil {
-		return nil, fmt.Errorf("resolve v2 udp4 %q: %w", remoteAddr, err)
+		return nil, fmt.Errorf("resolve v2 udp %q: %w", remoteAddr, err)
 	}
-	conn, err := net.DialUDP("udp4", nil, raddr)
+	conn, err := net.DialUDP("udp", nil, raddr)
 	if err != nil {
-		return nil, fmt.Errorf("dial v2 udp4 %q: %w", remoteAddr, err)
+		return nil, fmt.Errorf("dial v2 udp %q: %w", remoteAddr, err)
 	}
 	return &V2Client{
 		conn:       conn,
