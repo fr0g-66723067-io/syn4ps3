@@ -57,8 +57,10 @@ type (
 	QuantizeV2Report = nn.QuantizeV2Report
 	FlowSampleState  = nn.FlowSampleState
 
-	DatasetOptions = nn.DatasetOptions
-	Scaler         = nn.Scaler
+	DatasetOptions     = nn.DatasetOptions
+	Scaler             = nn.Scaler
+	PcapExtractOptions = nn.PcapExtractOptions
+	PcapExtractReport  = nn.PcapExtractReport
 )
 
 // DefaultV2LUTs returns the exact 256-entry quantized GELU and Softmax exp lookup tables
@@ -164,4 +166,10 @@ func EncodeLatentIntent(action uint8, seed int64, jitterStd float64) [V2InDim]in
 // produced by bpf/xdp_v2.c v2_flow_to_features().
 func FlowStateToFeatures(fs FlowSampleState) [V2InDim]int8 {
 	return nn.FlowStateToFeatures(fs)
+}
+
+// ExtractPcapFile extracts labeled 64-D v2 flow samples from a classic libpcap (.pcap) file
+// using the exact EWMA and rolling-window math of bpf/xdp_v2.c.
+func ExtractPcapFile(path string, opts PcapExtractOptions) (PcapExtractReport, error) {
+	return nn.ExtractPcapFile(path, opts)
 }

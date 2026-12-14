@@ -68,12 +68,16 @@ func run(args []string) int {
 		err = cmdProbe(args[1:])
 	case "verify":
 		err = cmdVerify(args[1:])
+	case "keygen":
+		err = cmdKeygen(args[1:])
 	case "v2-train":
 		err = cmdV2Train(args[1:])
 	case "v2-train-flow":
 		err = cmdV2TrainFlow(args[1:])
 	case "v2-train-swarm":
 		err = cmdV2TrainSwarm(args[1:])
+	case "v2-extract-pcap":
+		err = cmdV2ExtractPcap(args[1:])
 	case "v2-quantize":
 		err = cmdV2Quantize(args[1:])
 	case "v2-serve":
@@ -142,6 +146,7 @@ v2 Tail-Call ML Engine (64->32->16->8 residual GELU MLP):
   v2-train       Train and quantize a v2 8-class MLP (built-in or --dataset CSV/JSON/JSONL)
   v2-train-flow  Train a flow-calibrated v2 model for inline L3/L4 defense
   v2-train-swarm Train an 8-action latent-intent swarm router model
+  v2-extract-pcap Extract 64-D v2 flow features from a .pcap capture into CSV/JSONL/JSON
   v2-quantize    Quantize external float64 v2 weights JSON (e.g. PyTorch/NumPy) for XDP
   v2-serve       Attach the 4-stage tail-called v2 XDP engine
   v2-serve-udp   Run unprivileged cross-OS userspace v2 ("SYN5") UDP server
@@ -159,6 +164,7 @@ Swarm & MCP:
   mcp-serve      Serve MCP JSON-RPC 2.0 over stdio (read-only by default)
 
 Audit & Diagnostics:
+  keygen         Generate a 128-bit SipHash-2-4 secret key (mode 0600 file or stdout)
   verify         Audit embedded CO-RE BTF ELFs (and kernel verifier if privileged)
   probe          Probe Linux NICs for XDP hardware offload support
   version        Print build version and platform metadata
