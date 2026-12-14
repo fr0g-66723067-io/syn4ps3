@@ -1,0 +1,62 @@
+groups:
+  - name: syn4ps3-xdp-dataplane
+    interval: 15s
+    rules:
+      - alert: Syn4ps3TargetDown
+        expr: up{job="syn4ps3"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "syn4ps3 metrics endpoint down on {{ $labels.instance }}"
+          description: "Prometheus has been unable to scrape syn4ps3 /metrics on {{ $labels.instance }} for 1 minute."
+
+      - alert: Syn4ps3AuthFailSpike
+        expr: increase(syn4ps3_v2_auth_fail_total[5m]) > 5
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "SipHash-2-4 auth/replay failures on {{ $labels.node }}"
+          description: "{{ $value | printf \"%.0f\" }} authenticated control frames were rejected in the last 5m on {{ $labels.node }} ({{ $labels.mode }})."
+
+      - alert: Syn4ps3RingbufDrop
+        expr: |
+          increase(syn4ps3_v2_ring_drop_total[5m]) > 0
+          or increase(syn4ps3_v2_ring_drop_swarm_total[5m]) > 0
+          or increase(syn4ps3_v2_ring_drop_fwd_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "XDP ring buffer drops detected on {{ $labels.node }}"
+          description: "Userspace consumer is falling behind XDP ringbuf emission on {{ $labels.node }} ({{ $labels.mode }})."
+
+      - alert: Syn4ps3InlineDropSurge
+        expr: rate(syn4ps3_v2_inline_drop_total[1m]) > 100
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "High autonomous inline XDP_DROP rate on {{ $labels.node }}"
+          description: "Autonomous ML inline defense is dropping {{ $value | printf \"%.1f\" }} pkt/s on {{ $labels.node }}."
+
+      - alert: Syn4ps3DatapathErrors
+        expr: |
+          increase(syn4ps3_v2_errors_total[5m]) > 0
+          or increase(syn4ps3_v2_flow_errors_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "eBPF datapath map or flow errors on {{ $labels.node }}"
+          description: "Non-zero internal XDP datapath errors recorded on {{ $labels.node }} ({{ $labels.mode }})."
+
+      - alert: Syn4ps3PluginAdaptTriggered
+        expr: increase(syn4ps3_v2_plugin_adapt_events_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "In-kernel plugin adaptation tightened threshold on {{ $labels.node }} slot {{ $labels.slot }}"
+          description: "Plugin slot {{ $labels.slot }} on {{ $labels.node }} triggered autonomous in-kernel confidence threshold tightening."
