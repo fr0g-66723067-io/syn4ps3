@@ -237,17 +237,16 @@ func (r *V2Runner) ApplyMicroUpdate(modelID, neuron uint8, w3Delta [nn.V2H2Dim]i
 	return nextSlot, ctrl.ConfThreshold, nil
 }
 
-// SetForwardPeer installs an L2/L3 peer forwarding entry in v2_peer_map[slot] for zero-copy
-// XDP-to-XDP neural forwarding (OP_SWARM_FORWARD). When useFIB is true, XDP calls Linux 7.0
-// bpf_fib_lookup() to resolve same-L2 or cross-subnet L3 gateway MACs dynamically; optional
-// dstMAC/srcMAC serve as a static fallback if the neighbor cache is cold.
+// SetForwardPeer installs an IPv4 or IPv6 L2/L3 peer forwarding entry in v2_peer_map[slot] for
+// zero-copy XDP-to-XDP neural forwarding (OP_SWARM_FORWARD). When useFIB is true, XDP calls
+// bpf_fib_lookup() (AF_INET or AF_INET6) to resolve same-L2 or cross-subnet L3 gateway MACs
+// dynamically; optional dstMAC/srcMAC serve as a static fallback if the neighbor cache is cold.
 func (r *V2Runner) SetForwardPeer(slot uint32, dstIP net.IP, dstPort uint16, dstMAC, srcMAC net.HardwareAddr, useFIB bool) error {
 	if slot >= 8 {
 		return fmt.Errorf("peer slot %d out of range [0..7]", slot)
 	}
-	ip4 := dstIP.To4()
-	if ip4 == nil {
-		return fmt.Errorf("peer dst IP must be IPv4: %v", dstIP)
+	if dstIP == nil {
+		return fmt.Errorf("peer dst IP must not be nil")
 	}
 	if !useFIB && (len(dstMAC) != 6 || len(srcMAC) != 6) {
 		return fmt.Errorf("static peer route (useFIB=false) requires 6-byte dstMAC and srcMAC")
@@ -263,9 +262,17 @@ func (r *V2Runner) SetForwardPeer(slot uint32, dstIP net.IP, dstPort uint16, dst
 	}
 	route := xdpv2V2PeerRoute{
 		Active:  1,
-		DstIp:   binary.NativeEndian.Uint32(ip4),
 		DstPort: binary.NativeEndian.Uint16(pbe[:]),
 		UseFib:  fibFlag,
+	}
+	if ip4 := dstIP.To4(); ip4 != nil {
+		route.DstIp = binary.NativeEndian.Uint32(ip4)
+		route.IsIpv6 = 0
+	} else if ip16 := dstIP.To16(); ip16 != nil {
+		route.IsIpv6 = 1
+		copy(route.DstIp6[:], ip16)
+	} else {
+		return fmt.Errorf("peer dst IP invalid: %v", dstIP)
 	}
 	if len(dstMAC) == 6 {
 		copy(route.DstMac[:], dstMAC)

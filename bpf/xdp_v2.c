@@ -115,14 +115,17 @@ _Static_assert(sizeof(struct v2_swarm_event) == 216, "v2_swarm_event must be 216
 
 /* Zero-drop cold-neighbor fallback event carrying a complete 272B v2_msg to swarm-node UDP sender. */
 struct v2_fwd_fallback {
-    __u32 dst_ip;   /* IPv4 in network byte order */
-    __u16 dst_port; /* UDP port in network byte order */
-    __u8  hop;      /* 1 = Hop-1 forward to peer, 2 = Hop-2 signed reply to coordinator */
-    __u8  fib_rc;   /* bpf_fib_lookup() return code (e.g. BPF_FIB_LKUP_RET_NO_NEIGH = 7) */
+    __u32 dst_ip;       /* IPv4 in network byte order (when is_ipv6 == 0) */
+    __u16 dst_port;     /* UDP port in network byte order */
+    __u8  hop;          /* 1 = Hop-1 forward to peer, 2 = Hop-2 signed reply to coordinator */
+    __u8  fib_rc;       /* bpf_fib_lookup() return code (e.g. BPF_FIB_LKUP_RET_NO_NEIGH = 7) */
+    __u8  is_ipv6;      /* 0 = IPv4, 1 = IPv6 */
+    __u8  pad[3];
+    __u8  dst_ip6[16];  /* IPv6 in network byte order (when is_ipv6 == 1) */
     __u8  frame[V2_FRAME_SIZE];
 };
 
-_Static_assert(sizeof(struct v2_fwd_fallback) == V2_FWD_FALLBACK_SIZE, "v2_fwd_fallback must be 280 bytes");
+_Static_assert(sizeof(struct v2_fwd_fallback) == V2_FWD_FALLBACK_SIZE, "v2_fwd_fallback must be 300 bytes");
 
 struct v2_event {
     __u64 ts_ns;
@@ -395,10 +398,12 @@ static __always_inline void v2_sign_reply(struct xdp_md *ctx,
     write_be64(&msg->body[24], mac);
 }
 
-/* Compute Hop-1 -> Hop-2 forwarding MAC (V2_DOMAIN_FWD || hdr || body[0..79] || body[80..83] || 0..0). */
-static __always_inline __u64 v2_compute_fwd_mac(struct xdp_md *ctx,
-                                                const struct v2_model_ctrl *ctrl,
-                                                const struct v2_msg *msg) {
+/* Compute Hop-1 -> Hop-2 forwarding MAC using explicit key (k0, k1).
+ * IPv4 (body[83]==0x55): V2_DOMAIN_FWD || hdr || body[0..79] || body[80..83] || 0..0 (104B).
+ * IPv6 (body[83]==0x56): appends body[92..107] (16B IPv6 coordinator address) (120B). */
+static __always_inline __u64 v2_compute_fwd_mac_key(struct xdp_md *ctx,
+                                                    __u64 k0, __u64 k1,
+                                                    const struct v2_msg *msg) {
     __u8 hdr_blk[8];
     __u32 seq_host = bpf_ntohl(msg->seq);
     hdr_blk[0] = (__u8)(seq_host >> 24);
@@ -420,26 +425,44 @@ static __always_inline __u64 v2_compute_fwd_mac(struct xdp_md *ctx,
         .data_end   = (const void *)(long)BPF_CORE_READ(ctx, data_end),
         .max_blocks = 10,
     };
-    v2_sip_init_domain(&lctx.st, ctrl->auth_k0, ctrl->auth_k1, V2_DOMAIN_FWD);
+    v2_sip_init_domain(&lctx.st, k0, k1, V2_DOMAIN_FWD);
     v2_sip_compress(&lctx.st, v2_load_le64(hdr_blk));
     (void)bpf_loop(10, v2_sip_block_cb, &lctx, 0);
     v2_sip_compress(&lctx.st, v2_load_le64(tail_blk));
+    if (msg->body[83] == V2_FWD_COORD_MARKER_V6) {
+        v2_sip_compress(&lctx.st, v2_load_le64(&msg->body[92]));
+        v2_sip_compress(&lctx.st, v2_load_le64(&msg->body[100]));
+        return v2_sip_finish(&lctx.st, 120ULL);
+    }
     return v2_sip_finish(&lctx.st, 104ULL);
 }
 
-/* Verify domain-separated full-frame SipHash-2-4 MAC + atomic 64-entry sliding replay window. */
-static __always_inline int v2_verify_control_mac(struct xdp_md *ctx,
-                                                 __u32 model_id,
-                                                 const struct v2_model_ctrl *ctrl,
-                                                 const struct v2_msg *msg,
-                                                 __u32 *upd_seq_out) {
+static __always_inline __u64 v2_compute_fwd_mac(struct xdp_md *ctx,
+                                                const struct v2_model_ctrl *ctrl,
+                                                const struct v2_msg *msg) {
+    return v2_compute_fwd_mac_key(ctx, ctrl->auth_k0, ctrl->auth_k1, msg);
+}
+
+static __always_inline int v2_verify_fwd_mac(struct xdp_md *ctx,
+                                             const struct v2_model_ctrl *ctrl,
+                                             const struct v2_msg *msg) {
     if (ctrl->auth_k0 == 0 && ctrl->auth_k1 == 0)
         return 0;
+    __u64 got = read_be64(&msg->body[V2_FWD_AUTH_OFF]);
+    __u64 want = v2_compute_fwd_mac_key(ctx, ctrl->auth_k0, ctrl->auth_k1, msg);
+    if ((want ^ got) == 0ULL)
+        return 1;
+    if (ctrl->prev_auth_k0 != 0 || ctrl->prev_auth_k1 != 0) {
+        __u64 want_prev = v2_compute_fwd_mac_key(ctx, ctrl->prev_auth_k0, ctrl->prev_auth_k1, msg);
+        if ((want_prev ^ got) == 0ULL)
+            return 1;
+    }
+    return 0;
+}
 
-    __u32 upd_seq = read_be32(&msg->body[8]);
-    if (upd_seq == 0)
-        return 0;
-
+static __always_inline __u64 v2_compute_control_mac_key(struct xdp_md *ctx,
+                                                        __u64 k0, __u64 k1,
+                                                        const struct v2_msg *msg) {
     __u8 hdr_blk[8];
     __u32 seq_host = bpf_ntohl(msg->seq);
     hdr_blk[0] = (__u8)(seq_host >> 24);
@@ -456,14 +479,34 @@ static __always_inline int v2_verify_control_mac(struct xdp_md *ctx,
         .data_end   = (const void *)(long)BPF_CORE_READ(ctx, data_end),
         .max_blocks = 31,
     };
-    v2_sip_init_domain(&lctx.st, ctrl->auth_k0, ctrl->auth_k1, V2_DOMAIN_CTRL);
+    v2_sip_init_domain(&lctx.st, k0, k1, V2_DOMAIN_CTRL);
     v2_sip_compress(&lctx.st, v2_load_le64(hdr_blk));
     (void)bpf_loop(31, v2_sip_block_cb, &lctx, 0);
+    return v2_sip_finish(&lctx.st, 264ULL);
+}
 
-    __u64 expected = v2_sip_finish(&lctx.st, 264ULL);
-    __u64 provided = read_be64(&msg->body[0]);
-    if ((expected ^ provided) != 0ULL)
+/* Verify domain-separated full-frame SipHash-2-4 MAC (active or previous grace key) + replay window. */
+static __always_inline int v2_verify_control_mac(struct xdp_md *ctx,
+                                                 __u32 model_id,
+                                                 const struct v2_model_ctrl *ctrl,
+                                                 const struct v2_msg *msg,
+                                                 __u32 *upd_seq_out) {
+    if (ctrl->auth_k0 == 0 && ctrl->auth_k1 == 0)
         return 0;
+
+    __u32 upd_seq = read_be32(&msg->body[8]);
+    if (upd_seq == 0)
+        return 0;
+
+    __u64 provided = read_be64(&msg->body[0]);
+    __u64 expected = v2_compute_control_mac_key(ctx, ctrl->auth_k0, ctrl->auth_k1, msg);
+    if ((expected ^ provided) != 0ULL) {
+        if (ctrl->prev_auth_k0 == 0 && ctrl->prev_auth_k1 == 0)
+            return 0;
+        __u64 prev_exp = v2_compute_control_mac_key(ctx, ctrl->prev_auth_k0, ctrl->prev_auth_k1, msg);
+        if ((prev_exp ^ provided) != 0ULL)
+            return 0;
+    }
 
     __u32 mid = model_id & (V2_MAX_MODELS - 1);
     struct v2_runtime_state *rt = bpf_map_lookup_elem(&v2_runtime_map, &mid);
@@ -656,31 +699,12 @@ static __always_inline int v2_parse_packet_v6(struct xdp_md *ctx,
     return 0;
 }
 
-static __always_inline void v2_swap_and_csum_v6(struct xdp_md *ctx,
-                                                struct ethhdr *eth,
-                                                struct ipv6hdr *ip6,
-                                                struct udphdr *udp,
-                                                struct v2_msg *msg) {
-    __u8 tmp_mac[ETH_ALEN];
-#pragma unroll
-    for (int i = 0; i < ETH_ALEN; i++) {
-        tmp_mac[i] = eth->h_dest[i];
-        eth->h_dest[i] = eth->h_source[i];
-        eth->h_source[i] = tmp_mac[i];
-    }
-
-#pragma unroll
-    for (int i = 0; i < 4; i++) {
-        __be32 t = ip6->saddr.in6_u.u6_addr32[i];
-        ip6->saddr.in6_u.u6_addr32[i] = ip6->daddr.in6_u.u6_addr32[i];
-        ip6->daddr.in6_u.u6_addr32[i] = t;
-    }
+static __always_inline void v2_recompute_v6_udp_csum(struct xdp_md *ctx,
+                                                     struct ipv6hdr *ip6,
+                                                     struct udphdr *udp,
+                                                     const struct v2_msg *msg) {
     ip6->hop_limit = 64;
-
-    __be16 tmp_port = udp->source;
-    udp->source     = udp->dest;
-    udp->dest       = tmp_port;
-    udp->check      = 0;
+    udp->check     = 0;
 
     __u32 sum = 0;
 #pragma unroll
@@ -706,6 +730,32 @@ static __always_inline void v2_swap_and_csum_v6(struct xdp_md *ctx,
     sum = (sum & 0xFFFFU) + (sum >> 16);
     __u16 res = (__u16)(~sum);
     udp->check = res == 0 ? (__sum16)0xFFFF : (__sum16)res;
+}
+
+static __always_inline void v2_swap_and_csum_v6(struct xdp_md *ctx,
+                                                struct ethhdr *eth,
+                                                struct ipv6hdr *ip6,
+                                                struct udphdr *udp,
+                                                struct v2_msg *msg) {
+    __u8 tmp_mac[ETH_ALEN];
+#pragma unroll
+    for (int i = 0; i < ETH_ALEN; i++) {
+        tmp_mac[i] = eth->h_dest[i];
+        eth->h_dest[i] = eth->h_source[i];
+        eth->h_source[i] = tmp_mac[i];
+    }
+
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+        __be32 t = ip6->saddr.in6_u.u6_addr32[i];
+        ip6->saddr.in6_u.u6_addr32[i] = ip6->daddr.in6_u.u6_addr32[i];
+        ip6->daddr.in6_u.u6_addr32[i] = t;
+    }
+
+    __be16 tmp_port = udp->source;
+    udp->source     = udp->dest;
+    udp->dest       = tmp_port;
+    v2_recompute_v6_udp_csum(ctx, ip6, udp, msg);
 }
 
 static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md *ctx,
@@ -1037,6 +1087,48 @@ static __always_inline int v2_emit_fwd_fallback(struct xdp_md *ctx,
     fb->dst_port = dst_port;
     fb->hop      = hop;
     fb->fib_rc   = fib_rc;
+    fb->is_ipv6  = 0;
+    fb->pad[0]   = 0;
+    fb->pad[1]   = 0;
+    fb->pad[2]   = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        fb->dst_ip6[i] = 0;
+    }
+    struct operand_copy_ctx fctx = {
+        .src      = (const __u8 *)msg,
+        .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+        .dst      = fb->frame,
+    };
+    (void)bpf_loop(V2_FRAME_SIZE / 8, v2_copy_msg272_cb, &fctx, 0);
+    bpf_ringbuf_submit(fb, 0);
+    v2_inc_stat(V2_STAT_FIB_FALLBACK);
+    return 1;
+}
+
+static __always_inline int v2_emit_fwd_fallback_v6(struct xdp_md *ctx,
+                                                   const struct v2_msg *msg,
+                                                   const __u8 dst_ip6[16],
+                                                   __u16 dst_port,
+                                                   __u8 hop,
+                                                   __u8 fib_rc) {
+    struct v2_fwd_fallback *fb = bpf_ringbuf_reserve(&v2_fwd_rb, sizeof(*fb), 0);
+    if (!fb) {
+        v2_inc_stat(V2_STAT_RING_DROP_FWD);
+        return 0;
+    }
+    fb->dst_ip   = 0;
+    fb->dst_port = dst_port;
+    fb->hop      = hop;
+    fb->fib_rc   = fib_rc;
+    fb->is_ipv6  = 1;
+    fb->pad[0]   = 0;
+    fb->pad[1]   = 0;
+    fb->pad[2]   = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++) {
+        fb->dst_ip6[i] = dst_ip6[i];
+    }
     struct operand_copy_ctx fctx = {
         .src      = (const __u8 *)msg,
         .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
@@ -1189,6 +1281,42 @@ int xdp_v2_entry(struct xdp_md *ctx) {
             v2_swap_and_csum_v6(ctx, eth, ip6, udp6, msg6);
             v2_inc_stat(V2_STAT_TX_OK);
             return XDP_TX;
+        }
+        if (op6 == V2_OP_SWARM_FORWARD) {
+            __u32 ctrl_seq6 = 0;
+            if (!v2_verify_control_mac(ctx, mid6, ctrl6, msg6, &ctrl_seq6)) {
+                v2_inc_stat(V2_STAT_AUTH_FAIL);
+                __s8 zout6[V2_OUT_DIM] = {};
+                v2_emit_auth_fail(mid6, src_key, udp6->source, bpf_ntohl(msg6->seq), op6,
+                                  (__u8)(ctrl6->active_slot & 1U), 0, zout6);
+                return XDP_DROP;
+            }
+            __u32 zero6 = 0;
+            struct v2_scratch *sc6 = bpf_map_lookup_elem(&v2_scratch_map, &zero6);
+            if (!sc6) {
+                v2_inc_stat(V2_STAT_ERR);
+                return XDP_PASS;
+            }
+            sc6->seq             = bpf_ntohl(msg6->seq);
+            sc6->task_seq        = ctrl_seq6;
+            sc6->src_ip          = src_key;
+            sc6->src_port        = udp6->source;
+            sc6->ingress_ifindex = BPF_CORE_READ(ctx, ingress_ifindex);
+            sc6->opcode          = V2_OP_SWARM_FORWARD;
+            sc6->model_id        = (__u8)mid6;
+            sc6->active_slot     = (__u8)(ctrl6->active_slot & 1U);
+            sc6->subop           = msg6->body[12] & (V2_MAX_MODELS - 1);
+            sc6->swarm_flags     = msg6->batch_len & (V2_MAX_PEERS - 1);
+            sc6->batch_len       = 1;
+            sc6->batch_idx       = 0;
+            sc6->is_ipv6         = 1;
+            for (int i = 0; i < V2_IN_DIM; i++) {
+                sc6->inputs[0][i] = (__s8)msg6->body[16 + i];
+            }
+            v2_inc_stat(V2_STAT_TAIL_CALLS);
+            bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_PASS;
         }
         if (op6 != V2_OP_INFER && op6 != V2_OP_BATCH_INFER &&
             op6 != V2_OP_POLICY_ENFORCE && op6 != V2_OP_FLOW_INFER) {
@@ -1549,6 +1677,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         sc->active_slot     = (__u8)(ctrl->active_slot & 1U);
         sc->batch_len       = 1;
         sc->batch_idx       = 0;
+        sc->is_ipv6         = 0;
 
         /* Copy 64-byte quantized latent vector from body[16..79] into scratchpad */
         for (int i = 0; i < V2_IN_DIM; i++) {
@@ -1604,6 +1733,7 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         sc->swarm_flags     = msg->batch_len & (V2_MAX_PEERS - 1); /* peer_slot in v2_peer_map */
         sc->batch_len       = 1;
         sc->batch_idx       = 0;
+        sc->is_ipv6         = 0;
 
         for (int i = 0; i < V2_IN_DIM; i++) {
             sc->inputs[0][i] = (__s8)msg->body[16 + i];
@@ -1944,6 +2074,163 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
 
     /* Zero-copy XDP-to-XDP 2-node neural forward: pack 64-D tensor + authenticated Hop-1 MAC, XDP_TX/redirect to peer */
     if (sc->opcode == V2_OP_SWARM_FORWARD) {
+        __u32 pslot = (__u32)(sc->swarm_flags & (V2_MAX_PEERS - 1));
+        struct v2_peer_route *peer = bpf_map_lookup_elem(&v2_peer_map, &pslot);
+        if (!peer || !peer->active) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_DROP;
+        }
+
+        if (sc->is_ipv6) {
+            if (!peer->is_ipv6) {
+                v2_inc_stat(V2_STAT_ERR);
+                return XDP_DROP;
+            }
+            struct ethhdr *eth6;
+            struct ipv6hdr *ip6;
+            struct udphdr *udp6;
+            struct v2_msg *msg6;
+            if (v2_parse_packet_v6(ctx, &eth6, &ip6, &udp6, &msg6) < 0) {
+                v2_inc_stat(V2_STAT_ERR);
+                return XDP_PASS;
+            }
+
+            /* Save original client MAC + IPv6:port in body[64..83] + body[92..107]. */
+#pragma unroll
+            for (int i = 0; i < ETH_ALEN; i++) {
+                msg6->body[64 + i] = eth6->h_source[i];
+            }
+            msg6->body[70] = V2_FWD_MAC_MARKER;
+            msg6->body[71] = pred;
+            msg6->body[72] = conf;
+            msg6->body[73] = sc->active_slot;
+            msg6->body[74] = sc->model_id;
+            msg6->body[75] = (__u8)pslot;
+            msg6->body[77] = 0;
+            msg6->body[78] = 0;
+            msg6->body[79] = 0;
+            msg6->body[80] = 0;
+
+            __u16 orig_spt6 = bpf_ntohs(udp6->source);
+            msg6->body[81] = (__u8)((orig_spt6 >> 8) & 0xFFU);
+            msg6->body[82] = (__u8)(orig_spt6 & 0xFFU);
+            msg6->body[83] = V2_FWD_COORD_MARKER_V6;
+
+            struct in6_addr local_ip6 = ip6->daddr;
+#pragma unroll
+            for (int i = 0; i < 16; i++) {
+                msg6->body[92 + i] = ip6->saddr.in6_u.u6_addr8[i];
+            }
+
+            /* Pack Node 1's 64-D quantized neural representation */
+#pragma unroll
+            for (int i = 0; i < V2_H1_DIM; i++) {
+                msg6->body[i] = (__u8)sc->h1[i];
+            }
+#pragma unroll
+            for (int i = 0; i < V2_H2_DIM; i++) {
+                msg6->body[32 + i] = (__u8)sc->h2[i];
+            }
+#pragma unroll
+            for (int i = 0; i < V2_OUT_DIM; i++) {
+                msg6->body[48 + i] = (__u8)out[i];
+            }
+            msg6->body[56] = pred;
+            msg6->body[57] = conf;
+            msg6->body[58] = sc->active_slot;
+            msg6->body[59] = sc->model_id;
+            msg6->body[60] = (__u8)pslot;
+            msg6->body[61] = 1;
+            msg6->body[62] = 0;
+            msg6->body[63] = 0;
+
+            msg6->opcode    = V2_OP_INFER;
+            msg6->model_id  = sc->subop & (V2_MAX_MODELS - 1);
+            msg6->batch_len = 1;
+
+            __u32 ingress_if = BPF_CORE_READ(ctx, ingress_ifindex);
+            __u32 fib_ifidx  = ingress_if;
+            __u8 resolved_fib = 0;
+            long frc = -1;
+            if (peer->use_fib) {
+                struct bpf_fib_lookup fib = {};
+                fib.family      = AF_INET6;
+                fib.l4_protocol = IPPROTO_UDP;
+                fib.sport       = bpf_htons(V2_PORT);
+                fib.dport       = peer->dst_port;
+                fib.tot_len     = sizeof(*ip6) + bpf_ntohs(ip6->payload_len);
+                fib.ifindex     = ingress_if;
+#pragma unroll
+                for (int i = 0; i < 4; i++) {
+                    fib.ipv6_src[i] = local_ip6.in6_u.u6_addr32[i];
+                }
+                __builtin_memcpy(fib.ipv6_dst, peer->dst_ip6, 16);
+
+                frc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+                if (frc == BPF_FIB_LKUP_RET_SUCCESS) {
+#pragma unroll
+                    for (int i = 0; i < ETH_ALEN; i++) {
+                        eth6->h_dest[i]   = fib.dmac[i];
+                        eth6->h_source[i] = fib.smac[i];
+                    }
+                    fib_ifidx    = fib.ifindex;
+                    resolved_fib = 1;
+                    v2_inc_stat(V2_STAT_FIB_HIT);
+                }
+            }
+            msg6->body[76] = resolved_fib;
+
+            __u64 fwd_mac6 = v2_compute_fwd_mac(ctx, ctrl, msg6);
+            write_be64(&msg6->body[V2_FWD_AUTH_OFF], fwd_mac6);
+            struct zero_ctx zctx6 = {
+                .base     = &msg6->body[108],
+                .data_end = (const void *)(long)BPF_CORE_READ(ctx, data_end),
+            };
+            (void)bpf_loop(148, v2_zero_fwd_tail_cb, &zctx6, 0);
+
+            if (!resolved_fib) {
+                __u8 has_static = peer->dst_mac[0] | peer->dst_mac[1] | peer->dst_mac[2] |
+                                  peer->dst_mac[3] | peer->dst_mac[4] | peer->dst_mac[5];
+                if (!has_static) {
+                    v2_emit_fwd_fallback_v6(ctx, msg6, peer->dst_ip6, peer->dst_port, 1, (__u8)(frc & 0xFF));
+                    v2_inc_stat(V2_STAT_XDP_FWD);
+                    v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_XDP_FORWARD,
+                                  V2_OP_SWARM_FORWARD, sc->model_id, sc->active_slot, pred, conf, out);
+                    return XDP_DROP;
+                }
+#pragma unroll
+                for (int i = 0; i < ETH_ALEN; i++) {
+                    eth6->h_dest[i]   = peer->dst_mac[i];
+                    eth6->h_source[i] = peer->src_mac[i];
+                }
+            }
+
+            ip6->saddr = local_ip6;
+            __builtin_memcpy(ip6->daddr.in6_u.u6_addr8, peer->dst_ip6, 16);
+            udp6->source = bpf_htons(V2_PORT);
+            udp6->dest   = peer->dst_port;
+            v2_recompute_v6_udp_csum(ctx, ip6, udp6, msg6);
+
+            v2_inc_stat(V2_STAT_XDP_FWD);
+            v2_emit_event(sc->src_ip, sc->src_port, sc->seq, V2_ACT_XDP_FORWARD,
+                          V2_OP_SWARM_FORWARD, sc->model_id, sc->active_slot, pred, conf, out);
+            if (resolved_fib && fib_ifidx != 0 && fib_ifidx != ingress_if) {
+                long rrc = bpf_redirect(fib_ifidx, 0);
+                if (rrc == XDP_REDIRECT) {
+                    v2_inc_stat(V2_STAT_TX_OK);
+                    return XDP_REDIRECT;
+                }
+                v2_inc_stat(V2_STAT_ERR);
+                return XDP_DROP;
+            }
+            v2_inc_stat(V2_STAT_TX_OK);
+            return XDP_TX;
+        }
+
+        if (peer->is_ipv6) {
+            v2_inc_stat(V2_STAT_ERR);
+            return XDP_DROP;
+        }
         struct ethhdr *eth;
         struct iphdr *ip;
         struct udphdr *udp;
@@ -1951,13 +2238,6 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
         if (v2_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0) {
             v2_inc_stat(V2_STAT_ERR);
             return XDP_PASS;
-        }
-
-        __u32 pslot = (__u32)(sc->swarm_flags & (V2_MAX_PEERS - 1));
-        struct v2_peer_route *peer = bpf_map_lookup_elem(&v2_peer_map, &pslot);
-        if (!peer || !peer->active) {
-            v2_inc_stat(V2_STAT_ERR);
-            return XDP_DROP;
         }
 
         /* Save original client MAC + IPv4:port (big-endian) in body[64..83] (rp_filter=1 safe!) */
@@ -2104,6 +2384,40 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
             v2_inc_stat(V2_STAT_ERR);
             return XDP_PASS;
         }
+
+        /* Detect & verify IPv6 triangular XDP-to-XDP forwarded OP_INFER. */
+        __u8 has_fwd6 = (sc->opcode == V2_OP_INFER && sc->batch_len == 1 &&
+                         msg6->body[70] == V2_FWD_MAC_MARKER &&
+                         msg6->body[83] == V2_FWD_COORD_MARKER_V6) ? 1 : 0;
+        __u8 is_tri6 = 0;
+        __u8 hop1_meta6[5] = {};
+        struct in6_addr coord_ip6 = ip6->saddr;
+        __be16 coord_port6 = udp6->source;
+        if (has_fwd6) {
+            if (!v2_verify_fwd_mac(ctx, ctrl, msg6)) {
+                v2_inc_stat(V2_STAT_AUTH_FAIL);
+                v2_emit_auth_fail(model_id, sc->src_ip, udp6->source, sc->seq, sc->opcode,
+                                  sc->active_slot, pred, out);
+                return XDP_DROP;
+            }
+            is_tri6 = 1;
+            hop1_meta6[0] = msg6->body[71];
+            hop1_meta6[1] = msg6->body[72];
+            hop1_meta6[2] = msg6->body[73];
+            hop1_meta6[3] = msg6->body[74];
+            hop1_meta6[4] = msg6->body[75];
+#pragma unroll
+            for (int i = 0; i < 16; i++) {
+                coord_ip6.in6_u.u6_addr8[i] = msg6->body[92 + i];
+            }
+            __u16 cpt6 = ((__u16)msg6->body[81] << 8) | ((__u16)msg6->body[82]);
+            coord_port6 = bpf_htons(cpt6);
+            if (syn_is_invalid_unicast_ipv6(&coord_ip6) || cpt6 == 0) {
+                v2_inc_stat(V2_STAT_ERR);
+                return XDP_DROP;
+            }
+        }
+
         __u8 act6 = (sc->opcode == V2_OP_FLOW_INFER) ? V2_ACT_FLOW_INFER : V2_ACT_INFER;
         v2_emit_event(sc->src_ip, sc->src_port, sc->seq, act6,
                       sc->opcode, sc->model_id, sc->active_slot, pred, conf, out);
@@ -2123,10 +2437,64 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
             msg6->body[off + 9]  = sc->batch_confs[i];
             msg6->body[off + 10] = sc->active_slot;
             msg6->body[off + 11] = sc->model_id;
-            msg6->body[off + 12] = 0;
+            msg6->body[off + 12] = is_tri6;
             msg6->body[off + 13] = 0;
             msg6->body[off + 14] = 0;
             msg6->body[off + 15] = 0;
+        }
+        if (is_tri6) {
+            __u32 ingress_if = BPF_CORE_READ(ctx, ingress_ifindex);
+            struct in6_addr local_ip6 = ip6->daddr;
+            struct bpf_fib_lookup fib = {};
+            fib.family      = AF_INET6;
+            fib.l4_protocol = IPPROTO_UDP;
+            fib.sport       = bpf_htons(V2_PORT);
+            fib.dport       = coord_port6;
+            fib.tot_len     = sizeof(*ip6) + bpf_ntohs(ip6->payload_len);
+            fib.ifindex     = ingress_if;
+#pragma unroll
+            for (int i = 0; i < 4; i++) {
+                fib.ipv6_src[i] = local_ip6.in6_u.u6_addr32[i];
+                fib.ipv6_dst[i] = coord_ip6.in6_u.u6_addr32[i];
+            }
+            long frc = bpf_fib_lookup(ctx, &fib, sizeof(fib), 0);
+
+            msg6->body[16] = hop1_meta6[0];
+            msg6->body[17] = hop1_meta6[1];
+            msg6->body[18] = hop1_meta6[2];
+            msg6->body[19] = hop1_meta6[3];
+            msg6->body[20] = hop1_meta6[4];
+            msg6->body[21] = 1;
+            msg6->body[22] = (frc == BPF_FIB_LKUP_RET_SUCCESS) ? 1 : 2;
+            msg6->body[23] = 0;
+            v2_sign_reply(ctx, ctrl, msg6);
+
+            if (frc == BPF_FIB_LKUP_RET_SUCCESS) {
+#pragma unroll
+                for (int i = 0; i < ETH_ALEN; i++) {
+                    eth6->h_dest[i]   = fib.dmac[i];
+                    eth6->h_source[i] = fib.smac[i];
+                }
+                ip6->saddr   = local_ip6;
+                ip6->daddr   = coord_ip6;
+                udp6->source = bpf_htons(V2_PORT);
+                udp6->dest   = coord_port6;
+                v2_recompute_v6_udp_csum(ctx, ip6, udp6, msg6);
+                v2_inc_stat(V2_STAT_FIB_HIT);
+                if (fib.ifindex != 0 && fib.ifindex != ingress_if) {
+                    long rrc = bpf_redirect(fib.ifindex, 0);
+                    if (rrc == XDP_REDIRECT) {
+                        v2_inc_stat(V2_STAT_TX_OK);
+                        return XDP_REDIRECT;
+                    }
+                    v2_inc_stat(V2_STAT_ERR);
+                    return XDP_DROP;
+                }
+                v2_inc_stat(V2_STAT_TX_OK);
+                return XDP_TX;
+            }
+            v2_emit_fwd_fallback_v6(ctx, msg6, coord_ip6.in6_u.u6_addr8, coord_port6, 2, (__u8)(frc & 0xFF));
+            return XDP_DROP;
         }
         if (sc->opcode == V2_OP_FLOW_INFER) {
             write_be64(&msg6->body[16], sc->flow_pkts);
@@ -2169,13 +2537,7 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
     __be16 coord_port = udp->source;
     __u8 has_coord_addr = 0;
     if (has_fwd_markers) {
-        if (ctrl->auth_k0 == 0 && ctrl->auth_k1 == 0) {
-            v2_inc_stat(V2_STAT_AUTH_FAIL);
-            return XDP_DROP;
-        }
-        __u64 want_fwd_mac = v2_compute_fwd_mac(ctx, ctrl, msg);
-        __u64 got_fwd_mac  = read_be64(&msg->body[V2_FWD_AUTH_OFF]);
-        if ((want_fwd_mac ^ got_fwd_mac) != 0ULL) {
+        if (!v2_verify_fwd_mac(ctx, ctrl, msg)) {
             v2_inc_stat(V2_STAT_AUTH_FAIL);
             v2_emit_auth_fail(model_id, ip->saddr, udp->source, sc->seq, sc->opcode,
                               sc->active_slot, pred, out);

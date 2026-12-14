@@ -59,7 +59,11 @@ func LoadAndAttachV2(ifaceName, mode, pinDir string, models map[uint8]nn.V2Model
 }
 
 func (r *V2Runner) Stats() (V2Stats, error) { return V2Stats{}, ErrLinuxOnly }
-func (r *V2Runner) Close() error            { return nil }
+func (r *V2Runner) HotSwapModel(modelID uint8, model nn.V2Model) (uint32, error) {
+	return 0, ErrLinuxOnly
+}
+func (r *V2Runner) RotateAuthKey(newK0, newK1 uint64, keepPrev bool) error { return ErrLinuxOnly }
+func (r *V2Runner) Close() error                                           { return nil }
 func (r *V2Runner) WatchSwarmEvents(ctx context.Context, handler func(SwarmEvent) bool) error {
 	return ErrLinuxOnly
 }
@@ -92,6 +96,9 @@ func (r *V2Runner) HotSwapModelRaw(modelID uint8, raw []byte) (uint32, error) {
 
 func HotSwapV2Pinned(pinDir string, modelID uint8, model nn.V2Model) (uint32, error) {
 	return 0, ErrLinuxOnly
+}
+func RotateAuthKeyPinned(pinDir string, newK0, newK1 uint64, keepPrev bool) error {
+	return ErrLinuxOnly
 }
 func ReadV2StatsPinned(pinDir string) (V2Stats, error)       { return V2Stats{}, ErrLinuxOnly }
 func ReadV2FlowsPinned(pinDir string) ([]V2FlowEntry, error) { return nil, ErrLinuxOnly }

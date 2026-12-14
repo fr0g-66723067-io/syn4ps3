@@ -65,6 +65,8 @@ type xdpv2V2ModelCtrl struct {
 	InlineModelId uint8
 	AuthK0        uint64
 	AuthK1        uint64
+	PrevAuthK0    uint64
+	PrevAuthK1    uint64
 }
 
 type xdpv2V2PeerRoute struct {
@@ -75,7 +77,8 @@ type xdpv2V2PeerRoute struct {
 	DstMac  [6]uint8
 	SrcMac  [6]uint8
 	UseFib  uint8
-	Pad     uint8
+	IsIpv6  uint8
+	DstIp6  [16]uint8
 }
 
 type xdpv2V2PluginCfg struct {

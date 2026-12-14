@@ -224,6 +224,34 @@ func cmdV2Serve(args []string) error {
 	fmt.Printf("syn4ps3 v2 XDP attached iface=%s mode=%s port=%d models=%d policy_mask=0x%x inline=%v stride=%d conf_th=%d pin_dir=%s\n",
 		*iface, *mode, wire.V2DefaultPort, len(models), *policyMask, *inlineEnforce, *evalStride, *confThreshold, *pinDir)
 
+	watchReloadSignal(ctx, func() {
+		if *authFlags.keyFile != "" {
+			nk0, nk1, rerr := authFlags.resolve()
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP auth-key reload failed: %v\n", rerr)
+			} else if rerr := runner.RotateAuthKey(nk0, nk1, true); rerr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP auth-key rotate failed: %v\n", rerr)
+			} else {
+				fmt.Println("SIGHUP: rotated SipHash-2-4 auth key in v2_ctrl_map (previous key retained in grace slot)")
+			}
+		}
+		for id, path := range map[uint8]string{0: *model0, 1: *model1, 2: *model2} {
+			if path == "" {
+				continue
+			}
+			m, merr := nn.LoadV2JSON(path)
+			if merr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP model%d reload failed: %v\n", id, merr)
+				continue
+			}
+			if slot, serr := runner.HotSwapModel(id, m); serr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP model%d hot-swap failed: %v\n", id, serr)
+			} else {
+				fmt.Printf("SIGHUP: atomically hot-swapped model%d -> active_slot=%d\n", id, slot)
+			}
+		}
+	})
+
 	<-ctx.Done()
 	fmt.Println("received signal, detaching v2 XDP...")
 	return nil
@@ -335,9 +363,61 @@ func cmdV2ServeUDP(args []string) error {
 		defer msrv.Close()
 		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
 	}
+	watchReloadSignal(ctx, func() {
+		if *authFlags.keyFile != "" {
+			nk0, nk1, rerr := authFlags.resolve()
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP auth-key reload failed: %v\n", rerr)
+			} else if rerr := srv.RotateAuthKey(nk0, nk1, true); rerr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP auth-key rotate failed: %v\n", rerr)
+			} else {
+				fmt.Println("SIGHUP: rotated SipHash-2-4 auth key in v2-serve-udp (previous key retained in grace slot)")
+			}
+		}
+		for id, path := range map[uint8]string{0: *model0, 1: *model1, 2: *model2} {
+			if path == "" {
+				continue
+			}
+			m, merr := nn.LoadV2JSON(path)
+			if merr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP model%d reload failed: %v\n", id, merr)
+				continue
+			}
+			if slot, serr := srv.SwapModel(id, m); serr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP model%d swap failed: %v\n", id, serr)
+			} else {
+				fmt.Printf("SIGHUP: atomically swapped model%d -> active_slot=%d\n", id, slot)
+			}
+		}
+	})
+
 	fmt.Printf("syn4ps3 v2 userspace UDP server listening addr=%s models=%d policy_mask=0x%x\n",
 		srv.Addr(), len(models), *policyMask)
 	return srv.Serve(ctx)
+}
+
+func cmdV2RotateKey(args []string) error {
+	fs := flag.NewFlagSet("v2-rotate-key", flag.ContinueOnError)
+	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory containing v2_ctrl_map")
+	clearGrace := fs.Bool("clear-grace", false, "clear previous grace key slot instead of retaining old active key")
+	authFlags := bindAuthKeyFlags(fs)
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	k0, k1, err := authFlags.resolve()
+	if err != nil {
+		return err
+	}
+	keepPrev := !*clearGrace
+	if err := synbpf.RotateAuthKeyPinned(*pinDir, k0, k1, keepPrev); err != nil {
+		return err
+	}
+	if keepPrev {
+		fmt.Printf("rotated SipHash-2-4 key on %s (previous key retained in grace slot)\n", *pinDir)
+	} else {
+		fmt.Printf("rotated SipHash-2-4 key on %s (previous grace key cleared)\n", *pinDir)
+	}
+	return nil
 }
 
 func cmdV2Send(args []string) error {

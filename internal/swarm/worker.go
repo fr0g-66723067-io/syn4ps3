@@ -39,6 +39,7 @@ type Worker struct {
 	rootDir         string
 	root            *os.Root
 	runner          Runner
+	keyMu           sync.RWMutex
 	k0, k1          uint64
 	mesh            *KVMesh
 	autoAdapt       bool
@@ -84,7 +85,7 @@ func NewWorkerWithMesh(nodeID, rootDir string, runner Runner, k0, k1 uint64, syn
 		_ = root.Close()
 		return nil, fmt.Errorf("init binary KV/lock mesh: %w", err)
 	}
-	resSock, _ := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	resSock, _ := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
 	w := &Worker{
 		nodeID:          nodeID,
 		rootDir:         absRoot,
@@ -160,6 +161,21 @@ func shortKVKey(k string) string {
 // Mesh exposes the worker's binary KV/lock replication mesh for diagnostics or tests.
 func (w *Worker) Mesh() *KVMesh {
 	return w.mesh
+}
+
+// RotateAuthKey updates the active 128-bit SipHash-2-4 key used by the worker to sign
+// SwarmResult frames and propagates the rotation (with optional grace key) to the SYNK mesh.
+func (w *Worker) RotateAuthKey(newK0, newK1 uint64, keepPrev bool) error {
+	if newK0 == 0 && newK1 == 0 {
+		return wire.ErrZeroAuthKey
+	}
+	w.keyMu.Lock()
+	w.k0, w.k1 = newK0, newK1
+	w.keyMu.Unlock()
+	if w.mesh != nil {
+		return w.mesh.RotateAuthKey(newK0, newK1, keepPrev)
+	}
+	return nil
 }
 
 // Close shuts down the worker's peer replication mesh, reply socket, and os.Root handle.
@@ -255,7 +271,7 @@ func (w *Worker) Run(ctx context.Context) error {
 // runFwdFallbackLoop drains complete 272B frames handed off by XDP on BPF_FIB_LKUP_RET_NO_NEIGH
 // and sends them through a normal Linux UDP socket—forcing kernel ARP resolution with zero drops.
 func (w *Worker) runFwdFallbackLoop(ctx context.Context) {
-	sock, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
+	sock, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "syn4ps3 worker: open fwd fallback UDP socket: %v\n", err)
 		return
@@ -347,7 +363,10 @@ func (w *Worker) applyCoordinatedMicroUpdate(ctx context.Context, targetClass ui
 }
 
 func (w *Worker) sendResult(dstIP net.IP, replyPort uint16, res wire.SwarmResult) {
-	payload := res.MarshalSigned(w.k0, w.k1)
+	w.keyMu.RLock()
+	k0, k1 := w.k0, w.k1
+	w.keyMu.RUnlock()
+	payload := res.MarshalSigned(k0, k1)
 	dst := &net.UDPAddr{IP: dstIP, Port: int(replyPort)}
 	w.resMu.Lock()
 	sock := w.resSock
@@ -361,7 +380,7 @@ func (w *Worker) sendResult(dstIP net.IP, replyPort uint16, res wire.SwarmResult
 		return
 	}
 	w.resMu.Unlock()
-	conn, err := net.DialUDP("udp4", nil, dst)
+	conn, err := net.DialUDP("udp", nil, dst)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "syn4ps3 worker: dial SwarmResult %s: %v\n", dst, err)
 		return

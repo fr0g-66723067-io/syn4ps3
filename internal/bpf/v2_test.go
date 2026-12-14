@@ -816,3 +816,214 @@ func TestXDPV2IPv6InferBatchPolicyAndFlow(t *testing.T) {
 		t.Fatalf("IPv6 flow summary mismatch: got pkts=%d port_changes=%d want 4, 3", fsumm.Packets, fsumm.PortChanges)
 	}
 }
+
+func TestXDPV2DualKeyRotationGrace(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF for BPF_PROG_TEST_RUN")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("remove memlock: %v", err)
+	}
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	z := uint32(0)
+	luts := nn.DefaultV2LUTs()
+	bluts := v2LutsToBPF(luts)
+	if err := objs.V2LutMap.Update(&z, &bluts, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	k0Old, k1Old := uint64(0x0102030405060708), uint64(0x1112131415161718)
+	k0New, k1New := uint64(0x9988776655443322), uint64(0xFFEEDDCCBBAA0011)
+	ctrl := xdpv2V2ModelCtrl{
+		ActiveSlot:    0,
+		PolicyMask:    0x06,
+		EvalStride:    8,
+		ConfThreshold: 80,
+		AuthK0:        k0New,
+		AuthK1:        k1New,
+		PrevAuthK0:    k0Old,
+		PrevAuthK1:    k1Old,
+	}
+	if err := objs.V2CtrlMap.Update(&z, &ctrl, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	const (
+		xdpDrop = 1
+		xdpTx   = 3
+	)
+	sm := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dm := [6]byte{0x02, 0, 0, 0, 0, 2}
+	sip := net.IPv4(10, 99, 4, 1)
+	dip := net.IPv4(10, 99, 4, 2)
+	// 1. Frame signed with previous grace key MUST be accepted and replied with NEW key MAC
+	oldReq := wire.NewV2PolicySet(1, 0, k0Old, k1Old, 1, 0x04, true, 4, 90, 0)
+	ret, out, err := objs.XdpV2Entry.Test(buildEthIPv4UDPPacket(sm, dm, sip, dip, 45000, wire.V2DefaultPort, oldReq.MarshalBinary()))
+	if err != nil || ret != xdpTx {
+		t.Fatalf("grace-key OP_POLICY_SET failed: ret=%d err=%v", ret, err)
+	}
+	repOld, err := wire.UnmarshalV2(out[42:])
+	if err != nil || !wire.VerifyV2ReplyMAC32(k0New, k1New, repOld) {
+		t.Fatalf("expected grace-key reply to carry NEW key MAC: err=%v", err)
+	}
+	// 2. Frame signed with new active key MUST be accepted
+	newReq := wire.NewV2PolicySet(2, 0, k0New, k1New, 2, 0x02, false, 8, 80, 0)
+	ret, out, err = objs.XdpV2Entry.Test(buildEthIPv4UDPPacket(sm, dm, sip, dip, 45000, wire.V2DefaultPort, newReq.MarshalBinary()))
+	if err != nil || ret != xdpTx {
+		t.Fatalf("new-key OP_POLICY_SET failed: ret=%d err=%v", ret, err)
+	}
+	repNew, err := wire.UnmarshalV2(out[42:])
+	if err != nil || !wire.VerifyV2ReplyMAC32(k0New, k1New, repNew) {
+		t.Fatalf("expected new-key reply MAC verification to pass: err=%v", err)
+	}
+	// 3. Clear previous grace key -> old key MUST now be dropped
+	if err := rotateAuthKeyMap(objs.V2CtrlMap, k0New, k1New, false); err != nil {
+		t.Fatalf("rotateAuthKeyMap(keepPrev=false): %v", err)
+	}
+	oldReq2 := wire.NewV2PolicySet(3, 0, k0Old, k1Old, 3, 0x06, true, 4, 90, 0)
+	ret, _, err = objs.XdpV2Entry.Test(buildEthIPv4UDPPacket(sm, dm, sip, dip, 45000, wire.V2DefaultPort, oldReq2.MarshalBinary()))
+	if err != nil || ret != xdpDrop {
+		t.Fatalf("expected old key to be dropped after grace clear: ret=%d err=%v", ret, err)
+	}
+}
+
+func TestXDPV2IPv6SwarmForwardHop1AndHop2(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF for BPF_PROG_TEST_RUN")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("remove memlock: %v", err)
+	}
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	z := uint32(0)
+	luts := nn.DefaultV2LUTs()
+	bluts := v2LutsToBPF(luts)
+	if err := objs.V2LutMap.Update(&z, &bluts, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	for idx, prog := range map[uint32]*ebpf.Program{
+		v2StageL1: objs.XdpV2Layer1,
+		v2StageL2: objs.XdpV2Layer2,
+		v2StageL3: objs.XdpV2Layer3,
+	} {
+		fd := uint32(prog.FD())
+		if err := objs.V2Progs.Update(&idx, &fd, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var fw nn.FloatV2Weights
+	for c := 0; c < 4; c++ {
+		for k := 0; k < 8; k++ {
+			fw.W1[c*4][c*8+k] = 0.8
+		}
+		fw.W2[c*2][c*4] = 0.9
+		fw.W3[c][c*2] = 1.6
+	}
+	qRep, err := nn.QuantizeV2(fw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm := v2ModelToBPF(qRep.Model)
+	if err := objs.V2ModelMap.Update(&z, &bm, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	k0, k1 := uint64(0x1020304050607080), uint64(0x8877665544332211)
+	ctrl := xdpv2V2ModelCtrl{
+		ActiveSlot:    0,
+		EvalStride:    8,
+		ConfThreshold: 60,
+		AuthK0:        k0,
+		AuthK1:        k1,
+	}
+	if err := objs.V2CtrlMap.Update(&z, &ctrl, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	coordMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	node1MAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	node2MAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x03}
+	coordIP := net.ParseIP("fd00:5359:4e35::1")
+	node1IP := net.ParseIP("fd00:5359:4e35::2")
+	node2IP := net.ParseIP("fd00:5359:4e35::3")
+
+	var pbe [2]byte
+	binary.BigEndian.PutUint16(pbe[:], wire.V2DefaultPort)
+	route := xdpv2V2PeerRoute{
+		Active:  1,
+		DstPort: binary.NativeEndian.Uint16(pbe[:]),
+		UseFib:  0, // static MAC path so BPF_PROG_TEST_RUN returns XDP_TX directly
+		IsIpv6:  1,
+		DstMac:  node2MAC,
+		SrcMac:  node1MAC,
+	}
+	copy(route.DstIp6[:], node2IP.To16())
+	if err := objs.V2PeerMap.Update(&z, &route, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	var x [wire.V2InDim]int8
+	for k := 0; k < 8; k++ {
+		x[16+k] = 100
+	}
+	fwdReq := wire.NewV2SwarmForward(10, 0, k0, k1, 1, 0, 0, x)
+	hop1In := buildEthIPv6UDPPacket(coordMAC, node1MAC, coordIP, node1IP, 45123, wire.V2DefaultPort, fwdReq.MarshalBinary())
+	const (
+		xdpDrop = 1
+		xdpTx   = 3
+	)
+	ret, hop1Out, err := objs.XdpV2Entry.Test(hop1In)
+	if err != nil || ret != xdpTx {
+		t.Fatalf("IPv6 Hop-1 OP_SWARM_FORWARD failed: ret=%d err=%v", ret, err)
+	}
+	if !verifyIPv6UDPChecksum(hop1Out) {
+		t.Fatal("IPv6 Hop-1 forwarded packet has invalid RFC 8200 UDP checksum")
+	}
+	if !net.IP(hop1Out[22:38]).Equal(node1IP) || !net.IP(hop1Out[38:54]).Equal(node2IP) {
+		t.Fatalf("IPv6 Hop-1 L3 rewrite mismatch: src=%s dst=%s", net.IP(hop1Out[22:38]), net.IP(hop1Out[38:54]))
+	}
+	hop1Frame, err := wire.UnmarshalV2(hop1Out[62:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hop1Frame.Opcode != wire.V2OpInfer || hop1Frame.Body[70] != 0xAA || hop1Frame.Body[83] != 0x56 {
+		t.Fatalf("unexpected IPv6 Hop-1 markers: op=0x%x m70=0x%x m83=0x%x", hop1Frame.Opcode, hop1Frame.Body[70], hop1Frame.Body[83])
+	}
+	if !net.IP(hop1Frame.Body[92:108]).Equal(coordIP) {
+		t.Fatalf("IPv6 Hop-1 coordinator IP mismatch: got %s want %s", net.IP(hop1Frame.Body[92:108]), coordIP)
+	}
+
+	// Tampering body[92] (the embedded IPv6 coordinator return address) MUST fail Hop-2 MAC auth!
+	tampered := append([]byte(nil), hop1Out...)
+	tampered[62+16+92] ^= 0xFF
+	stBefore, _ := readV2Stats(objs.V2StatsMap)
+	ret, _, err = objs.XdpV2Entry.Test(tampered)
+	if err != nil || ret != xdpDrop {
+		t.Fatalf("expected tampered IPv6 Hop-2 coord_ip6 to be dropped: ret=%d err=%v", ret, err)
+	}
+	stAfter, _ := readV2Stats(objs.V2StatsMap)
+	if stAfter.AuthFail <= stBefore.AuthFail {
+		t.Fatalf("expected AuthFail increment on tampered IPv6 Hop-2 MAC")
+	}
+
+	// Authentic Hop-1 output fed to Hop-2 verifies MAC cleanly (cold FIB in TEST_RUN emits to v2_fwd_rb -> FIBFallback++)
+	stBefore2, _ := readV2Stats(objs.V2StatsMap)
+	ret, _, err = objs.XdpV2Entry.Test(hop1Out)
+	if err != nil {
+		t.Fatalf("IPv6 Hop-2 test run failed: %v", err)
+	}
+	stAfter2, _ := readV2Stats(objs.V2StatsMap)
+	if stAfter2.AuthFail != stBefore2.AuthFail {
+		t.Fatalf("authentic IPv6 Hop-2 frame triggered AuthFail")
+	}
+	if ret == xdpDrop && stAfter2.FIBFallback <= stBefore2.FIBFallback {
+		t.Fatalf("IPv6 Hop-2 dropped without emitting cold-neighbor fallback: ret=%d before=%+v after=%+v", ret, stBefore2, stAfter2)
+	}
+}

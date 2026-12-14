@@ -23,6 +23,7 @@ ExecStart=/usr/local/bin/syn4ps3 swarm-node \
   --sync-listen ${SYN4PS3_SYNC_LISTEN} \
   --peers ${SYN4PS3_PEERS} \
   --metrics-listen 127.0.0.1:9109
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=3s
 TimeoutStopSec=10s

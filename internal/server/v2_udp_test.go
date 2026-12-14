@@ -225,3 +225,58 @@ func TestV2UDPServerIPv6Loopback(t *testing.T) {
 		t.Fatalf("expected pred=3 over IPv6, got %d", item.PredClass)
 	}
 }
+
+func TestV2UDPServerZeroDowntimeKeyRotation(t *testing.T) {
+	m0 := makeSeparableV2Model(t)
+	k0Old, k1Old := uint64(0x1111222233334444), uint64(0x5555666677778888)
+	k0New, k1New := uint64(0xAAAABBBBCCCCDDDD), uint64(0x123456789ABCDEF0)
+
+	srv, err := ListenV2UDP("127.0.0.1:0", V2UDPConfig{
+		Models: map[uint8]nn.V2Model{0: m0},
+		AuthK0: k0Old,
+		AuthK1: k1Old,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	cl, err := client.DialV2(srv.Addr(), 150*time.Millisecond, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cl.Close()
+
+	// Rotate to new key while preserving old key in grace slot
+	if err := srv.RotateAuthKey(k0New, k1New, true); err != nil {
+		t.Fatalf("RotateAuthKey(keepPrev=true): %v", err)
+	}
+	// Old-key control frame MUST succeed during grace window, with reply signed by NEW key
+	repOld, err := cl.ExchangeContext(ctx, wire.NewV2PolicySet(cl.NextSeq(), 0, k0Old, k1Old, 1, 0x06, true, 4, 90, 0))
+	if err != nil {
+		t.Fatalf("old key rejected during grace window: %v", err)
+	}
+	if !wire.VerifyV2ReplyMAC32(k0New, k1New, repOld.Frame) {
+		t.Fatal("expected reply during grace window to be signed with new active key")
+	}
+	// New-key control frame MUST succeed
+	repNew, err := cl.ExchangeContext(ctx, wire.NewV2PolicySet(cl.NextSeq(), 0, k0New, k1New, 2, 0x04, false, 8, 80, 0))
+	if err != nil {
+		t.Fatalf("new key rejected after rotation: %v", err)
+	}
+	if !wire.VerifyV2ReplyMAC32(k0New, k1New, repNew.Frame) {
+		t.Fatal("expected new-key reply MAC to verify")
+	}
+	// Clear grace slot -> old key MUST now be rejected
+	if err := srv.RotateAuthKey(k0New, k1New, false); err != nil {
+		t.Fatalf("RotateAuthKey(keepPrev=false): %v", err)
+	}
+	if _, err := cl.ExchangeContext(ctx, wire.NewV2PolicySet(cl.NextSeq(), 0, k0Old, k1Old, 3, 0x02, true, 4, 90, 0)); err == nil {
+		t.Fatal("expected old key to be rejected after clearing grace slot")
+	}
+	if srv.Stats().AuthFail == 0 {
+		t.Fatal("expected AuthFail > 0 after old key rejected post-grace")
+	}
+}

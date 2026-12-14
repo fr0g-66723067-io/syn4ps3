@@ -24,6 +24,8 @@ type xdpplugV2ModelCtrl struct {
 	InlineModelId uint8
 	AuthK0        uint64
 	AuthK1        uint64
+	PrevAuthK0    uint64
+	PrevAuthK1    uint64
 }
 
 type xdpplugV2PluginCfg struct {

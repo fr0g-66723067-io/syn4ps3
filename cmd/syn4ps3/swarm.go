@@ -148,7 +148,7 @@ func cmdSwarmNode(args []string) error {
 				}
 				addrPart = addrPart[:at]
 			}
-			ua, err := net.ResolveUDPAddr("udp4", addrPart)
+			ua, err := net.ResolveUDPAddr("udp", addrPart)
 			if err != nil {
 				return fmt.Errorf("parse fwd peer addr in %q: %w", entry, err)
 			}
@@ -193,6 +193,38 @@ func cmdSwarmNode(args []string) error {
 		defer msrv.Close()
 		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
 	}
+
+	watchReloadSignal(ctx, func() {
+		if *authFlags.keyFile != "" {
+			nk0, nk1, rerr := authFlags.resolve()
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP auth-key reload failed: %v\n", rerr)
+			} else {
+				if rerr := runner.RotateAuthKey(nk0, nk1, true); rerr != nil {
+					fmt.Fprintf(os.Stderr, "SIGHUP XDP auth-key rotate failed: %v\n", rerr)
+				}
+				if rerr := worker.RotateAuthKey(nk0, nk1, true); rerr != nil {
+					fmt.Fprintf(os.Stderr, "SIGHUP worker/mesh auth-key rotate failed: %v\n", rerr)
+				} else {
+					fmt.Println("SIGHUP: rotated SipHash-2-4 auth key across XDP, worker, and SYNK mesh (previous key retained in grace slot)")
+				}
+			}
+		}
+		if *swarmModel != "" {
+			if m, merr := nn.LoadV2JSON(*swarmModel); merr == nil {
+				if slot, serr := runner.HotSwapModel(0, m); serr == nil {
+					fmt.Printf("SIGHUP: hot-swapped swarm-model (model0) -> active_slot=%d\n", slot)
+				}
+			}
+		}
+		if *inferModel != "" {
+			if m, merr := nn.LoadV2JSON(*inferModel); merr == nil {
+				if slot, serr := runner.HotSwapModel(1, m); serr == nil {
+					fmt.Printf("SIGHUP: hot-swapped infer-model (model1) -> active_slot=%d\n", slot)
+				}
+			}
+		}
+	})
 
 	fmt.Printf("syn4ps3 swarm-node ready id=%s iface=%s mode=%s root=%s conf_th=%d sync=%s peers=%d auto_adapt=%v pin_dir=%s\n",
 		*nodeID, *iface, *mode, rootDir, *confThreshold, *syncListen, len(peers), *autoAdapt, *pinDir)

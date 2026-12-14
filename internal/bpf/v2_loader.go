@@ -183,6 +183,8 @@ func LoadAndAttachV2(ifaceName, mode, pinDir string, models map[uint8]nn.V2Model
 			InlineModelId: mc.InlineModelID,
 			AuthK0:        mc.AuthK0,
 			AuthK1:        mc.AuthK1,
+			PrevAuthK0:    mc.PrevAuthK0,
+			PrevAuthK1:    mc.PrevAuthK1,
 		}
 		if err := objs.V2CtrlMap.Update(&key, &bc, ebpf.UpdateAny); err != nil {
 			objs.Close()
@@ -219,6 +221,87 @@ func LoadAndAttachV2(ifaceName, mode, pinDir string, models map[uint8]nn.V2Model
 
 func (r *V2Runner) Stats() (V2Stats, error) {
 	return readV2Stats(r.objs.V2StatsMap)
+}
+
+// HotSwapModel atomically hot-swaps modelID (0..7) on a live V2Runner without detaching XDP.
+func (r *V2Runner) HotSwapModel(modelID uint8, model nn.V2Model) (uint32, error) {
+	if modelID >= wire.V2MaxModels {
+		return 0, fmt.Errorf("model_id %d out of range [0..7]", modelID)
+	}
+	if err := model.Validate(); err != nil {
+		return 0, err
+	}
+	r.plugMu.Lock()
+	defer r.plugMu.Unlock()
+	mid := uint32(modelID)
+	var ctrl xdpv2V2ModelCtrl
+	if err := r.objs.V2CtrlMap.Lookup(&mid, &ctrl); err != nil {
+		return 0, fmt.Errorf("lookup v2_ctrl_map[%d]: %w", modelID, err)
+	}
+	nextSlot := (ctrl.ActiveSlot & 1) ^ 1
+	mapIdx := mid*2 + nextSlot
+	bm := v2ModelToBPF(model)
+	if err := r.objs.V2ModelMap.Update(&mapIdx, &bm, ebpf.UpdateAny); err != nil {
+		return 0, fmt.Errorf("write v2_model_map[%d]: %w", mapIdx, err)
+	}
+	ctrl.ActiveSlot = nextSlot
+	if err := r.objs.V2CtrlMap.Update(&mid, &ctrl, ebpf.UpdateAny); err != nil {
+		return 0, fmt.Errorf("flip v2_ctrl_map[%d]: %w", modelID, err)
+	}
+	return nextSlot, nil
+}
+
+// RotateAuthKey updates the 128-bit SipHash-2-4 key across all model slots in v2_ctrl_map
+// without detaching XDP. When keepPrev is true and the key actually changed, the previous
+// active key is preserved in prev_auth_k0/k1 so in-flight peers finish cleanly; when keepPrev
+// is false, prev_auth_k0/k1 are cleared to complete the rotation.
+func (r *V2Runner) RotateAuthKey(newK0, newK1 uint64, keepPrev bool) error {
+	if newK0 == 0 && newK1 == 0 {
+		return wire.ErrZeroAuthKey
+	}
+	r.plugMu.Lock()
+	defer r.plugMu.Unlock()
+	return rotateAuthKeyMap(r.objs.V2CtrlMap, newK0, newK1, keepPrev)
+}
+
+// RotateAuthKeyPinned rotates the SipHash-2-4 auth key on a live pinned v2_ctrl_map.
+func RotateAuthKeyPinned(pinDir string, newK0, newK1 uint64, keepPrev bool) error {
+	if newK0 == 0 && newK1 == 0 {
+		return wire.ErrZeroAuthKey
+	}
+	cm, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2CtrlMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned v2_ctrl_map: %w", err)
+	}
+	defer cm.Close()
+	return rotateAuthKeyMap(cm, newK0, newK1, keepPrev)
+}
+
+func rotateAuthKeyMap(cm *ebpf.Map, newK0, newK1 uint64, keepPrev bool) error {
+	for mid := uint32(0); mid < wire.V2MaxModels; mid++ {
+		var ctrl xdpv2V2ModelCtrl
+		if err := cm.Lookup(&mid, &ctrl); err != nil {
+			return fmt.Errorf("lookup v2_ctrl_map[%d]: %w", mid, err)
+		}
+		if ctrl.AuthK0 == 0 && ctrl.AuthK1 == 0 && mid != 0 {
+			continue
+		}
+		if keepPrev {
+			if ctrl.AuthK0 != newK0 || ctrl.AuthK1 != newK1 {
+				ctrl.PrevAuthK0 = ctrl.AuthK0
+				ctrl.PrevAuthK1 = ctrl.AuthK1
+			}
+		} else {
+			ctrl.PrevAuthK0 = 0
+			ctrl.PrevAuthK1 = 0
+		}
+		ctrl.AuthK0 = newK0
+		ctrl.AuthK1 = newK1
+		if err := cm.Update(&mid, &ctrl, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("update v2_ctrl_map[%d]: %w", mid, err)
+		}
+	}
+	return nil
 }
 
 func (r *V2Runner) Close() error {
