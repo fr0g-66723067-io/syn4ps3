@@ -6,6 +6,31 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+### Added
+
+- **Bring-Your-Own-Dataset training pipeline (`internal/nn/dataset.go`, `train --dataset`, `v2-train --dataset`)**:
+  Load custom labeled CSV, JSON array, or JSONL/NDJSON datasets (bounded to 64 MiB),
+  fit and persist serializable `Scaler` transforms (`auto`, `none`, `maxabs`, `minmax`,
+  `zscore`) via `--out-scaler`, map string class labels via `--labels`, and perform
+  deterministic stratified train/test splits via `--split`.
+- **External float-weight quantization (`internal/nn/quantize.go`, `quantize`, `v2-quantize`, `tools/export_weights.py`)**:
+  Quantize externally trained float64 v1 (`16 -> 8 -> 4`) and v2 (`64 -> 32 -> 16 -> 8`,
+  GELU+residual or ReLU-only) weights from PyTorch, NumPy, or JSON into bit-exact XDP
+  `int8`/`int32` models with calibration parity metrics (`float_accuracy`, `quant_accuracy`,
+  `top1_agreement`, `max_abs_logit_err`) and a stdlib-only Python 3 export helper
+  (`tools/export_weights.py`).
+- **Importable cross-OS public Go SDK (`pkg/syn4ps3`)**: Pure-Go (`CGO_ENABLED=0`),
+  5-target cross-OS public package exposing `"SYN4"`/`"SYN5"`/`"SWR1"`/`"SYNK"` wire
+  framing, SipHash-2-4 key/MAC helpers (`GenerateKey128`, `LoadKeyFile`, `ParseHexKey128`,
+  `SipHash24`, `VerifyV2ReplyMAC`), `V1Client`/`V2Client` and high-level v2 helpers
+  (`InferV2`, `BatchInferV2`, `PingV2`, `StatsV2`, `FlowInferV2`), `ListenV1UDP`,
+  swarm `Coordinator`, dataset/scaler loaders, trainers, and quantizers while keeping
+  `internal/bpf` loader internals private.
+- **Verification & tests**: Added `FuzzParseV2Dataset`, external-module SDK consumer tests
+  and runnable `godoc` examples (`pkg/syn4ps3/example_test.go`), CLI BYO-dataset/quantize
+  tests, and privileged Linux kernel `BPF_PROG_TEST_RUN` parity coverage
+  (`TestXDPV2BYODatasetAndQuantizedParity`) for BYO-trained and externally quantized v2 models.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added
