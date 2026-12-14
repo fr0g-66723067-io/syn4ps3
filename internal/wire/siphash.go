@@ -117,6 +117,45 @@ func SignV2Control(k0, k1 uint64, f *V2Frame) {
 	binary.BigEndian.PutUint64(f.Body[0:8], tag)
 }
 
+// VerifyV2ControlMAC verifies the domain-separated full-frame SipHash-2-4 MAC in f.Body[0..7]
+// matching bpf/xdp_v2.c v2_verify_control_mac.
+func VerifyV2ControlMAC(k0, k1 uint64, f V2Frame) bool {
+	if k0 == 0 && k1 == 0 {
+		return false
+	}
+	var authBuf [256]byte
+	binary.BigEndian.PutUint32(authBuf[0:4], f.Seq)
+	authBuf[4] = f.Opcode
+	authBuf[5] = f.ModelID
+	authBuf[6] = f.BatchLen
+	authBuf[7] = f.Version
+	copy(authBuf[8:256], f.Body[8:256])
+	expected := SipHash24Domain(k0, k1, DomainCtrl, authBuf[:])
+	provided := binary.BigEndian.Uint64(f.Body[0:8])
+	return EqualMAC64(expected, provided)
+}
+
+// SignV2ReplyMAC32 computes and writes the domain-separated full-reply SipHash-2-4 MAC into
+// f.Body[24..31], matching bpf/xdp_v2.c sign_reply_tx and VerifyV2ReplyMAC32.
+func SignV2ReplyMAC32(k0, k1 uint64, f *V2Frame) {
+	if k0 == 0 && k1 == 0 {
+		binary.BigEndian.PutUint64(f.Body[24:32], 0)
+		return
+	}
+	var authBuf [264]byte
+	binary.BigEndian.PutUint32(authBuf[0:4], f.Seq)
+	authBuf[4] = f.Opcode
+	authBuf[5] = f.ModelID
+	authBuf[6] = f.BatchLen
+	authBuf[7] = f.Version
+	binary.BigEndian.PutUint32(authBuf[8:12], f.Ack)
+	binary.BigEndian.PutUint32(authBuf[12:16], f.Magic)
+	copy(authBuf[16:40], f.Body[0:24])
+	copy(authBuf[40:264], f.Body[32:256])
+	tag := SipHash24Domain(k0, k1, DomainReply, authBuf[:])
+	binary.BigEndian.PutUint64(f.Body[24:32], tag)
+}
+
 // VerifyV2ReplyMAC32 verifies the domain-separated full-reply SipHash-2-4 MAC written by
 // XDP in f.Body[24..31] covering (DomainReply, hdr, ack, magic, body[0..23], body[32..255]).
 func VerifyV2ReplyMAC32(k0, k1 uint64, f V2Frame) bool {
