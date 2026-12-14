@@ -253,6 +253,73 @@ class ExportWeightsTest(unittest.TestCase):
                 self.assertEqual(report["top1_agreement"], 1.0)
                 self.assertEqual(report["quant_accuracy"], 1.0)
 
+    def test_pytorch_qat_train_export_and_quantize(self) -> None:
+        try:
+            import torch  # noqa: F401
+            import numpy  # noqa: F401
+        except ImportError:
+            self.skipTest("torch/numpy not installed")
+
+        qat_script = os.path.join(REPO_ROOT, "tools", "qat_v2.py")
+        calib_csv = os.path.join(self.tmp, "qat_data.csv")
+        _run([
+            sys.executable,
+            EXPORT_SCRIPT,
+            "--demo",
+            "--arch",
+            "v2",
+            "--out",
+            os.path.join(self.tmp, "unused.json"),
+            "--demo-calib",
+            calib_csv,
+        ])
+
+        qat_pt = os.path.join(self.tmp, "qat_v2.pt")
+        qat_scaler = os.path.join(self.tmp, "qat_scaler.json")
+        _run([
+            sys.executable,
+            qat_script,
+            "--dataset",
+            calib_csv,
+            "--epochs",
+            "60",
+            "--out",
+            qat_pt,
+            "--out-scaler",
+            qat_scaler,
+        ])
+
+        qat_float = os.path.join(self.tmp, "qat_float.json")
+        _run([
+            sys.executable,
+            EXPORT_SCRIPT,
+            "--arch",
+            "v2",
+            "--in",
+            qat_pt,
+            "--out",
+            qat_float,
+        ])
+
+        if os.path.isfile(SYN4PS3_BIN):
+            qat_xdp = os.path.join(self.tmp, "qat_xdp.json")
+            res = _run([
+                SYN4PS3_BIN,
+                "v2-quantize",
+                "--in",
+                qat_float,
+                "--calib",
+                calib_csv,
+                "--scaler",
+                qat_scaler,
+                "--out-weights",
+                qat_xdp,
+                "--json",
+            ])
+            report = json.loads(res.stdout)
+            self.assertGreaterEqual(report["top1_agreement"], 0.95)
+            self.assertGreaterEqual(report["quant_accuracy"], 0.95)
+
 
 if __name__ == "__main__":
     unittest.main()
