@@ -16,7 +16,13 @@ In default self-hosted mode, `main.go`:
 
 ## Live 2-Node Linux XDP Swarm Mode
 
-Against two running Linux `swarm-node` workers (for example the topology exercised by `make test-swarm`, or two production hosts):
+Run the self-contained privileged Linux netns demo (spins up 2 native `XDPDriverMode` `swarm-node`s, drives all 6 live MCP tools through this client, and scrapes Prometheus `/metrics` from Node 1):
+
+```bash
+sudo ./examples/03-mcp-edge-swarm/run_live_xdp.sh
+```
+
+Or target two existing running Linux `swarm-node` workers:
 
 ```bash
 go run ./examples/03-mcp-edge-swarm \
