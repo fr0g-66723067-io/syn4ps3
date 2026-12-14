@@ -1567,8 +1567,11 @@ int xdp_v2_entry(struct xdp_md *ctx) {
         v2_inc_stat(V2_STAT_PLUGIN_CALL);
         bpf_tail_call(ctx, &v2_plugins, slot);
 
-        /* Graceful fallback if slot is currently unplugged */
+        /* Graceful fallback if slot is currently unplugged. Re-parse packet pointers
+         * because Linux <= 6.8 eBPF verifiers invalidate pkt pointers across bpf_tail_call. */
         v2_inc_stat(V2_STAT_PLUGIN_MISS);
+        if (v2_parse_packet(ctx, &eth, &ip, &udp, &msg) < 0)
+            return XDP_PASS;
         msg->ack     = msg->seq;
         msg->opcode  = V2_OP_PLUGIN_EXEC | V2_OP_RESP_BIT;
         msg->body[0] = V2_PLUGIN_NOT_LOADED;
