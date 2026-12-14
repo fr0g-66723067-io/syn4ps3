@@ -6,6 +6,45 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-14
+
+### Added
+
+- **Zero-downtime dual-key rotation & `SIGHUP` live reload (`bpf/v2_core.h`, `bpf/xdp_v2.c`, `internal/bpf/v2_loader.go`, `internal/server/v2_udp.go`, `internal/swarm/{kv_mesh,worker}.go`, `syn4ps3 v2-rotate-key`)**:
+  Added a previous-key grace slot (`prev_auth_k0`, `prev_auth_k1`) in `v2_ctrl_map`, `V2UDPServer`,
+  and the `"SYNK"` peer mesh so incoming authenticated control, Hop-2 forward, and mesh frames
+  signed with the outgoing key continue to verify while replies sign with the new active key.
+  `v2-serve`, `v2-serve-udp`, and `swarm-node` rotate keys and atomically hot-swap models in
+  place on `SIGHUP` (`ExecReload=/bin/kill -HUP $MAINPID` in `deploy/systemd/`), and
+  `syn4ps3 v2-rotate-key [--clear-grace]` manages pinned maps directly.
+- **Full IPv6 `OP_SWARM_FORWARD` + `AF_INET6` FIB lookup (`bpf/xdp_v2.c`, `bpf/bpf_compat.h`, `internal/bpf/{plugins,types}.go`, `cmd/syn4ps3/swarm.go`)**:
+  Extended `v2_peer_route`, `v2_fwd_fallback` (300 B dual-stack IPv4/IPv6 ringbuf record),
+  `V2_FWD_COORD_MARKER_V6` (`0x56`), and authenticated `V2_DOMAIN_FWD` MACs (120 B, covering the
+  16-byte IPv6 coordinator return address in `body[92..107]`) for zero-copy 2-node IPv6 neural
+  forwarding via `bpf_fib_lookup(AF_INET6)` with RFC 8200 mandatory UDP checksums and dual-stack
+  cold-neighbor fallback (`TestXDPV2IPv6SwarmForwardHop1AndHop2`).
+- **Multi-arch `scratch` container image (`Dockerfile`, `.dockerignore`) & Kubernetes `DaemonSet` pack (`deploy/k8s/`)**:
+  4.2 MB static `scratch` container image plus least-privilege Kubernetes manifests
+  (`namespace.yaml`, `daemonset.yaml`, `service-metrics.yaml`, `README.md`) using `CAP_BPF`,
+  `CAP_NET_ADMIN`, `CAP_PERFMON`, and `CAP_NET_RAW` (`privileged: false`,
+  `readOnlyRootFilesystem: true`, `0400` Secret-mounted key, `/healthz` probes, and Prometheus
+  scrape annotations). Also added `CAP_PERFMON` to `deploy/systemd/*.service`.
+- **Zero-dependency pure-Python `"SYN5"` client (`tools/syn4ps3_client.py`, `tools/test_syn4ps3_client.py`)**:
+  Pure Python 3 stdlib client implementing bit-exact 272-byte `"SYN5"` framing and
+  domain-separated SipHash-2-4 authentication over IPv4 and IPv6 (`ping`, `stats`, `infer`,
+  `batch_infer`, `policy_enforce`, `flow_infer`, `set_policy`, `weight_delta`, `flow_reset`),
+  verified against live Go `v2-serve-udp`.
+- **Reproducible `v2` IPv4/IPv6 benchmark harness (`scripts/bench_v2_netns.sh`, `make bench-v2`) & native `linux/arm64` CI (`.github/workflows/ci.yml`)**:
+  Added apples-to-apples native `XDPDriverMode` vs userspace Go UDP benchmarks across IPv4 and
+  IPv6 (`batch=1` and `batch=4`) plus a native `ubuntu-24.04-arm` CI job running `sudo syn4ps3 verify`
+  and `go test ./internal/bpf/...` directly on ARM64 Linux.
+
+### Fixed
+
+- **Per-CPU `sc->is_ipv6` reset on IPv4 swarm paths (`bpf/xdp_v2.c`)**: explicitly cleared
+  `sc->is_ipv6 = 0` on IPv4 `OP_SWARM_INTENT` and `OP_SWARM_FORWARD` so IPv4 packets arriving on
+  a CPU immediately after an IPv6 packet cannot observe stale IPv6 scratchpad state.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added
