@@ -56,6 +56,8 @@ func run(args []string) int {
 		err = cmdBench(args[1:])
 	case "train":
 		err = cmdTrain(args[1:])
+	case "quantize":
+		err = cmdQuantize(args[1:])
 	case "swap":
 		err = cmdSwap(args[1:])
 	case "stats":
@@ -72,6 +74,8 @@ func run(args []string) int {
 		err = cmdV2TrainFlow(args[1:])
 	case "v2-train-swarm":
 		err = cmdV2TrainSwarm(args[1:])
+	case "v2-quantize":
+		err = cmdV2Quantize(args[1:])
 	case "v2-serve":
 		err = cmdV2Serve(args[1:])
 	case "v2-send":
@@ -119,7 +123,8 @@ func usage(w io.Writer) {
 	fmt.Fprintln(w, `usage: syn4ps3 <command> [flags]
 
 v1 XDP Data Plane (16->8->4 int8 MLP):
-  train          Train and quantize a v1 4-class telemetry MLP
+  train          Train and quantize a v1 4-class MLP (built-in or --dataset CSV/JSON/JSONL)
+  quantize       Quantize external float64 v1 weights JSON into XDP int8/int32 format
   serve          Attach standalone v1 XDP MLP (or hardware offload)
   serve-stage1   Attach Node A chained Layer-1 XDP forwarder
   serve-stage2   Attach Node B chained Layer-2 XDP responder
@@ -132,9 +137,10 @@ v1 XDP Data Plane (16->8->4 int8 MLP):
   watch          Stream pinned v1 ringbuf telemetry events
 
 v2 Tail-Call ML Engine (64->32->16->8 residual GELU MLP):
-  v2-train       Train and quantize a v2 8-class telemetry MLP
+  v2-train       Train and quantize a v2 8-class MLP (built-in or --dataset CSV/JSON/JSONL)
   v2-train-flow  Train a flow-calibrated v2 model for inline L3/L4 defense
   v2-train-swarm Train an 8-action latent-intent swarm router model
+  v2-quantize    Quantize external float64 v2 weights JSON (e.g. PyTorch/NumPy) for XDP
   v2-serve       Attach the 4-stage tail-called v2 XDP engine
   v2-send        Send v2 infer/batch/policy/flow/control opcodes
   v2-swap        Atomically hot-swap a pinned v2 model slot (0..7)
@@ -559,24 +565,62 @@ func cmdTrain(args []string) error {
 	fs := flag.NewFlagSet("train", flag.ContinueOnError)
 	seed := fs.Int64("seed", 1337, "deterministic RNG seed")
 	epochs := fs.Int("epochs", 250, "training epochs")
+	datasetPath := fs.String("dataset", "", "optional BYO labeled dataset (JSON, JSONL, or CSV, 16 features)")
+	format := fs.String("format", nn.DatasetFormatAuto, "dataset format: auto, json, jsonl, or csv")
+	scale := fs.String("scale", nn.ScaleAuto, "feature scaling mode: auto, none, maxabs, minmax, or zscore")
+	labelsSpec := fs.String("labels", "", "optional comma-separated class names for string labels")
+	splitRatio := fs.Float64("split", 0.8, "stratified train split ratio in (0, 1] when --dataset is set")
 	outWeights := fs.String("out-weights", "testdata/weights_trained.json", "output quantized weights JSON path")
 	outSamples := fs.String("out-samples", "testdata/samples_trained.json", "output labeled evaluation samples JSON path")
+	outScaler := fs.String("out-scaler", "", "optional output path for fitted feature Scaler JSON")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *epochs < 0 {
 		return errUsage("--epochs must be >= 0")
 	}
+	if *outScaler != "" && *datasetPath == "" {
+		return errUsage("--out-scaler requires --dataset")
+	}
 
-	rep, err := nn.TrainAndQuantize(*seed, *epochs)
+	var (
+		rep nn.TrainReport
+		sc  *nn.Scaler
+		err error
+	)
+	if *datasetPath != "" {
+		samples, fitted, lErr := nn.LoadV1Dataset(*datasetPath, nn.DatasetOptions{
+			Format: *format,
+			Scale:  *scale,
+			Labels: parseLabelList(*labelsSpec),
+		})
+		if lErr != nil {
+			return lErr
+		}
+		sc = &fitted
+		trainSet, testSet, sErr := nn.SplitV1Dataset(samples, *splitRatio, *seed)
+		if sErr != nil {
+			return errUsage("%v", sErr)
+		}
+		rep, err = nn.TrainOnDataset(*seed, *epochs, trainSet, testSet)
+	} else {
+		rep, err = nn.TrainAndQuantize(*seed, *epochs)
+	}
 	if err != nil {
 		return err
 	}
 	if err := rep.Model.SaveJSON(*outWeights); err != nil {
 		return err
 	}
-	if err := nn.SaveSamplesJSON(*outSamples, rep.EvalSubset); err != nil {
-		return err
+	if *outSamples != "" {
+		if err := nn.SaveSamplesJSON(*outSamples, rep.EvalSubset); err != nil {
+			return err
+		}
+	}
+	if *outScaler != "" && sc != nil {
+		if err := sc.SaveJSON(*outScaler); err != nil {
+			return err
+		}
 	}
 
 	fmt.Printf("trained 16->8->4 telemetry MLP (seed=%d epochs=%d train=%d test=%d)\n",

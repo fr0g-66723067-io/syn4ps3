@@ -60,6 +60,48 @@ SRV_PID=$!
 kill "${SRV_PID}"
 ```
 
+### Bring Your Own Dataset & External Quantization
+
+Train v1 (`16 -> 8 -> 4`) or v2 (`64 -> 32 -> 16 -> 8`) XDP models on your own labeled CSV, JSON, or JSONL/NDJSON datasets with automatic feature normalization (`auto|none|maxabs|minmax|zscore`), string label mapping, and stratified splits—or quantize externally trained PyTorch/NumPy float64 weights directly into bit-exact XDP `int8`/`int32` models:
+
+```bash
+# Train a v2 8-class XDP model on a custom CSV dataset and persist the feature Scaler
+./bin/syn4ps3 v2-train \
+  --dataset ./my_flows.csv --scale zscore --split 0.8 \
+  --out-weights ./my_v2_xdp.json --out-scaler ./my_scaler.json
+
+# Export float64 weights (PyTorch .pt/.pth, NumPy .npz, JSON, or built-in --demo) and quantize for XDP
+python3 tools/export_weights.py --demo --arch v2 --out /tmp/v2_float.json --demo-calib /tmp/v2_calib.csv
+./bin/syn4ps3 v2-quantize --in /tmp/v2_float.json --calib /tmp/v2_calib.csv --out-weights /tmp/v2_xdp.json
+```
+
+### Go SDK (`pkg/syn4ps3`)
+
+Embed `syn4ps3` wire framing, SipHash-2-4 authentication, v1/v2 UDP clients, swarm coordinator, BYO dataset/scaler helpers, and float-to-XDP quantizers directly in any Go module (pure Go, `CGO_ENABLED=0` across Linux, macOS, and Windows):
+
+```go
+package main
+
+import (
+	"context"
+	"time"
+
+	"github.com/fr0g-66723067-io/syn4ps3/pkg/syn4ps3"
+)
+
+func main() {
+	cl, err := syn4ps3.DialV2("10.99.7.2:9998", 250*time.Millisecond, 2, 1)
+	if err != nil {
+		panic(err)
+	}
+	defer cl.Close()
+
+	var x [syn4ps3.V2InDim]int8
+	item, rtt, err := syn4ps3.InferV2(context.Background(), cl, 0, x)
+	_, _, _ = item, rtt, err
+}
+```
+
 ### Privileged Linux XDP & Swarm Verification
 
 ```bash
@@ -94,7 +136,7 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology diagram, v1/v2/plugin internals, all 14 verified CO-RE eBPF programs, full BPF map inventory, cryptographic trust boundaries, bounded-memory GC |
 | [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Byte-accurate wire layouts for `"SYN4"` (29B), `"SYN5"` (272B, 12 opcodes), `"SWR1"` (264B signed `SwarmResult`), `"SYNK"` (11 peer mesh opcodes), domain-separated SipHash-2-4 MACs, and all 4 kernel ring buffers |
-| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 28 CLI subcommands & flags, all 14 MCP JSON-RPC 2.0 tools with schemas & policy flags, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix, measured Linux 7.0 benchmarks |
+| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 30 CLI subcommands & flags, BYO-dataset/quantize workflows, all 14 MCP JSON-RPC 2.0 tools with schemas & policy flags, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix, measured Linux 7.0 benchmarks |
 | [docs/USE_CASES.md](docs/USE_CASES.md) | 44 concrete use-cases across 10 domains, capability matrix, and honest architectural boundaries |
 | [docs/release.md](docs/release.md) | Signed tag release process, artifact verification, and provenance |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, security scope, and safe harbour |

@@ -457,3 +457,151 @@ func TestXDPV2HardeningAndPluginsProgTestRun(t *testing.T) {
 		t.Fatalf("fragmented IPv4 expected XDP_PASS, got %d", ret)
 	}
 }
+
+func TestXDPV2BYODatasetAndQuantizedParity(t *testing.T) {
+	if !hasBPFVerifyCap() {
+		t.Skip("requires root or CAP_BPF for BPF_PROG_TEST_RUN")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+
+	// 1. Train a v2 model from a custom BYO float CSV dataset (with maxabs scaling).
+	var csvBuf []byte
+	for c := 0; c < nn.V2OutDim; c++ {
+		for n := 0; n < 8; n++ {
+			for i := 0; i < nn.V2InDim; i++ {
+				if i >= c*8 && i < (c+1)*8 {
+					csvBuf = append(csvBuf, []byte("500.5,")...)
+				} else {
+					csvBuf = append(csvBuf, []byte("-120.25,")...)
+				}
+			}
+			csvBuf = append(csvBuf, byte('0'+c), '\n')
+		}
+	}
+	samples, sc, err := nn.ParseV2Dataset(csvBuf, "byo.csv", nn.DatasetOptions{})
+	if err != nil || sc.Mode != nn.ScaleMaxAbs {
+		t.Fatalf("ParseV2Dataset: err=%v mode=%s", err, sc.Mode)
+	}
+	tr, te, err := nn.SplitV2Dataset(samples, 0.75, 42)
+	if err != nil {
+		t.Fatalf("SplitV2Dataset: %v", err)
+	}
+	byoRep, err := nn.TrainV2OnDataset(42, 40, tr, te)
+	if err != nil {
+		t.Fatalf("TrainV2OnDataset: %v", err)
+	}
+
+	// 2. Also quantize external float weights with ReLU-only (UseGELU=false, UseResidual=false).
+	var fw nn.FloatV2Weights
+	fFalse := false
+	fw.UseGELU = &fFalse
+	fw.UseResidual = &fFalse
+	for c := 0; c < nn.V2OutDim; c++ {
+		for k := 0; k < 8; k++ {
+			fw.W1[c*4][c*8+k] = 0.75
+		}
+		fw.W2[c*2][c*4] = 0.85
+		fw.W3[c][c*2] = 1.4
+	}
+	extRep, err := nn.QuantizeV2(fw, te)
+	if err != nil {
+		t.Fatalf("QuantizeV2(ReLU): %v", err)
+	}
+
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	zero := uint32(0)
+	luts := nn.DefaultV2LUTs()
+	bluts := v2LutsToBPF(luts)
+	if err := objs.V2LutMap.Update(&zero, &bluts, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	for idx, prog := range map[uint32]*ebpf.Program{
+		v2StageL1: objs.XdpV2Layer1,
+		v2StageL2: objs.XdpV2Layer2,
+		v2StageL3: objs.XdpV2Layer3,
+	} {
+		fd := uint32(prog.FD())
+		if err := objs.V2Progs.Update(&idx, &fd, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Slot 0 (model_id=0): BYO-dataset trained GELU+Residual model.
+	// Slot 2 (model_id=1): External-weight quantized ReLU-only model.
+	bm0 := v2ModelToBPF(byoRep.Model)
+	if err := objs.V2ModelMap.Update(&zero, &bm0, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	m1Idx := uint32(2)
+	bm1 := v2ModelToBPF(extRep.Model)
+	if err := objs.V2ModelMap.Update(&m1Idx, &bm1, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	for mid := uint32(0); mid <= 1; mid++ {
+		ctrl := xdpv2V2ModelCtrl{ActiveSlot: 0}
+		if err := objs.V2CtrlMap.Update(&mid, &ctrl, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	srcMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x01}
+	dstMAC := [6]byte{0x02, 0x00, 0x00, 0x00, 0x00, 0x02}
+	srcIP := net.IPv4(10, 99, 4, 1)
+	dstIP := net.IPv4(10, 99, 4, 2)
+	const xdpTx = 3
+
+	checkParity := func(modelID uint8, m nn.V2Model, s nn.V2Sample, seq uint32) {
+		req := wire.NewV2Infer(seq, modelID, s.Features)
+		pkt := buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 42000, wire.V2DefaultPort, req.MarshalBinary())
+		ret, out, err := objs.XdpV2Entry.Test(pkt)
+		if err != nil || ret != xdpTx {
+			t.Fatalf("model %d seq %d XdpV2Entry.Test: ret=%d err=%v", modelID, seq, ret, err)
+		}
+		resp, err := wire.UnmarshalV2(out[42:])
+		if err != nil {
+			t.Fatalf("UnmarshalV2: %v", err)
+		}
+		got := resp.DecodeInferResults()[0]
+		wantLogits, wantPred, wantConf := m.Forward(s.Features, luts)
+		if got.Logits != wantLogits || got.PredClass != wantPred || got.Confidence != wantConf {
+			t.Fatalf("kernel/Go parity mismatch on model %d: kernel=(%v,%d,%d) go=(%v,%d,%d)",
+				modelID, got.Logits, got.PredClass, got.Confidence, wantLogits, wantPred, wantConf)
+		}
+	}
+
+	for i, s := range te {
+		checkParity(0, byoRep.Model, s, uint32(i+1))
+		checkParity(1, extRep.Model, s, uint32(100+i+1))
+	}
+
+	// Also prove 4x batched inference bit-exact parity for the BYO-trained model.
+	batchIn := [][wire.V2InDim]int8{te[0].Features, te[1].Features, te[2].Features, te[3].Features}
+	reqB := wire.NewV2BatchInfer(500, 0, batchIn)
+	pktB := buildEthIPv4UDPPacket(srcMAC, dstMAC, srcIP, dstIP, 42000, wire.V2DefaultPort, reqB.MarshalBinary())
+	ret, out, err := objs.XdpV2Entry.Test(pktB)
+	if err != nil || ret != xdpTx {
+		t.Fatalf("batch XdpV2Entry.Test: ret=%d err=%v", ret, err)
+	}
+	respB, err := wire.UnmarshalV2(out[42:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := respB.DecodeInferResults()
+	if len(items) != 4 {
+		t.Fatalf("expected 4 batch results, got %d", len(items))
+	}
+	for i, got := range items {
+		wantLogits, wantPred, wantConf := byoRep.Model.Forward(batchIn[i], luts)
+		if got.Logits != wantLogits || got.PredClass != wantPred || got.Confidence != wantConf {
+			t.Fatalf("batch[%d] parity mismatch: kernel=(%v,%d,%d) go=(%v,%d,%d)",
+				i, got.Logits, got.PredClass, got.Confidence, wantLogits, wantPred, wantConf)
+		}
+	}
+}
