@@ -24,7 +24,10 @@ jobs:
           go-version-file: go.mod
 
       - name: release gate
-        run: make release-gate
+        run: |
+          make release-gate
+          ext=$(go list -f '{{range .Deps}}{{println .}}{{end}}' ./pkg/syn4ps3 | xargs go list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' | grep -v '^github\.com/fr0g-66723067-io/syn4ps3/' || true)
+          if [ -n "$ext" ]; then echo "pkg/syn4ps3 must have zero third-party deps: $ext" >&2; exit 1; fi
 
       - name: cross-build all 5 targets
         run: |

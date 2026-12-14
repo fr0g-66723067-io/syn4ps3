@@ -9,7 +9,7 @@ CPU-only Linux eBPF CO-RE XDP + Go neural inference engine, hot-pluggable kernel
 Download the binary for your OS/architecture plus `SHA256SUMS` from the [GitHub Releases](https://github.com/fr0g-66723067-io/syn4ps3/releases) page:
 
 ```bash
-VERSION=v0.2.0
+VERSION=v0.3.0
 OS=linux   # linux | darwin | windows
 ARCH=amd64 # amd64 | arm64 (windows: amd64)
 BASE="https://github.com/fr0g-66723067-io/syn4ps3/releases/download/${VERSION}"
@@ -113,7 +113,7 @@ python3 tools/export_weights.py --demo --arch v2 --out /tmp/v2_float.json --demo
 
 ### Go SDK (`pkg/syn4ps3`)
 
-Embed `syn4ps3` wire framing, SipHash-2-4 authentication, v1/v2 UDP clients, swarm coordinator, BYO dataset/scaler helpers, and float-to-XDP quantizers directly in any Go module (pure Go, `CGO_ENABLED=0` across Linux, macOS, and Windows):
+Embed `syn4ps3` wire framing, SipHash-2-4 authentication, v1/v2 UDP clients, swarm coordinator, BYO dataset/scaler helpers, and float-to-XDP quantizers directly in any Go module (**100% Go stdlib, zero third-party dependencies**, `CGO_ENABLED=0` across Linux, macOS, and Windows):
 
 ```go
 package main
@@ -140,13 +140,14 @@ func main() {
 
 ### Runnable Examples (`examples/`)
 
-Three end-to-end applications built on `pkg/syn4ps3` run unprivileged on Linux, macOS, and Windows (via `ListenV2UDP` / `v2-serve-udp`) and switch to live Linux kernel XDP (`v2-serve` / `swarm-node`) with `--addr` or `--nodes`:
+Four end-to-end applications built on `pkg/syn4ps3` run unprivileged on Linux, macOS, and Windows (via `ListenV2UDP` / `v2-serve-udp`) and switch to live Linux kernel XDP (`v2-serve` / `swarm-node`) with `--addr` or `--nodes`:
 
 | Example | What it demonstrates | Quick Run |
 | --- | --- | --- |
 | [examples/01-pytorch-xdp-classifier](examples/01-pytorch-xdp-classifier/README.md) | Train a real PyTorch `64->32->16->8` residual GELU flow classifier in `.venv` -> `export_weights.py` -> `v2-quantize` -> 4x batched Go SDK scoring (`BatchInferV2`) + `PolicyEnforceV2` drop proof | `./examples/01-pytorch-xdp-classifier/run.sh` |
 | [examples/02-adaptive-controller](examples/02-adaptive-controller/README.md) | Closed-loop SipHash-2-4 authenticated Observe -> Decide -> Act controller (`PolicySetV2`, atomic slot-flip `WeightDeltaV2`, replay rejection proof, `FlowResetV2`) | `go run ./examples/02-adaptive-controller` |
-| [examples/03-mcp-edge-swarm](examples/03-mcp-edge-swarm/README.md) | Zero-dependency Go MCP JSON-RPC 2.0 stdio client driving `syn4ps3 mcp-serve` (protocol negotiation, read-only policy denial + audit log, live `swarm_ping`, and `--live-swarm` 2-node XDP orchestration) | `go run ./examples/03-mcp-edge-swarm` |
+| [examples/03-mcp-edge-swarm](examples/03-mcp-edge-swarm/README.md) | Zero-dependency Go MCP JSON-RPC 2.0 stdio client driving `syn4ps3 mcp-serve` (protocol negotiation, read-only policy denial + audit log, live `swarm_ping`, and `--live-swarm` 2-node XDP orchestration via `run_live_xdp.sh`) | `go run ./examples/03-mcp-edge-swarm` |
+| [examples/04-pcap-to-xdp-defense](examples/04-pcap-to-xdp-defense/README.md) | End-to-end PCAPNG capture -> `v2-extract-pcap` -> PyTorch QAT (`tools/qat_v2.py`) -> `v2-quantize` -> `v2-serve-udp --metrics-listen` -> Go SDK scoring + Prometheus `/metrics` scrape | `./examples/04-pcap-to-xdp-defense/run.sh` |
 
 ### Privileged Linux XDP & Swarm Verification
 
