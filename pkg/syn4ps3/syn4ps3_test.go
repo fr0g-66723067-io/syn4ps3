@@ -220,3 +220,88 @@ func TestPublicSDKV2ClientHelpersAndCrypto(t *testing.T) {
 	}
 	_ = coord.Close()
 }
+
+func TestPublicSDKV2UserspaceServerAndControlHelpers(t *testing.T) {
+	_, k0, k1, err := syn4ps3.GenerateKey128()
+	if err != nil {
+		t.Fatalf("GenerateKey128: %v", err)
+	}
+	var fw syn4ps3.FloatV2Weights
+	for c := 0; c < syn4ps3.V2OutDim; c++ {
+		for k := 0; k < 8; k++ {
+			fw.W1[c*4][c*8+k] = 0.8
+		}
+		fw.W2[c*2][c*4] = 0.9
+		fw.W3[c][c*2] = 1.6
+	}
+	qRep, err := syn4ps3.QuantizeV2(fw, nil)
+	if err != nil {
+		t.Fatalf("QuantizeV2: %v", err)
+	}
+
+	srv, err := syn4ps3.ListenV2UDP("127.0.0.1:0", syn4ps3.V2UDPConfig{
+		Models:        map[uint8]syn4ps3.V2Model{0: qRep.Model},
+		AuthK0:        k0,
+		AuthK1:        k1,
+		PolicyMask:    1 << 1, // drop class 1
+		EvalStride:    8,
+		ConfThreshold: 80,
+	})
+	if err != nil {
+		t.Fatalf("ListenV2UDP: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	cl, err := syn4ps3.DialV2(srv.Addr(), 150*time.Millisecond, 1, 1)
+	if err != nil {
+		t.Fatalf("DialV2: %v", err)
+	}
+	defer cl.Close()
+
+	var x0, x1 [syn4ps3.V2InDim]int8
+	for i := range x0 {
+		x0[i], x1[i] = -10, -10
+	}
+	for k := 0; k < 8; k++ {
+		x0[k] = 100
+		x1[8+k] = 100
+	}
+
+	// PolicyEnforceV2 allows class 0 and drops class 1
+	item, _, err := syn4ps3.PolicyEnforceV2(ctx, cl, 0, x0)
+	if err != nil || item.PredClass != 0 {
+		t.Fatalf("PolicyEnforceV2(class 0): item=%+v err=%v", item, err)
+	}
+	fastCl, err := syn4ps3.DialV2(srv.Addr(), 40*time.Millisecond, 0, 50)
+	if err != nil {
+		t.Fatalf("DialV2 fastCl: %v", err)
+	}
+	defer fastCl.Close()
+	if _, _, err := syn4ps3.PolicyEnforceV2(ctx, fastCl, 0, x1); err == nil {
+		t.Fatal("expected PolicyEnforceV2 drop on class 1")
+	}
+
+	// PolicySetV2 (verifies reply MAC)
+	polRes, err := syn4ps3.PolicySetV2(ctx, cl, 0, k0, k1, 1, 1<<2, true, 4, 96, 0)
+	if err != nil || !polRes.InlineEnforce || polRes.EvalStride != 4 || polRes.ConfThreshold != 96 {
+		t.Fatalf("PolicySetV2: res=%+v err=%v", polRes, err)
+	}
+
+	// WeightDeltaV2 flips active slot and verifies reply MAC
+	var dw3 [syn4ps3.V2H2Dim]int8
+	wdRes, err := syn4ps3.WeightDeltaV2(ctx, cl, 0, k0, k1, 2, 7, dw3, 500000)
+	if err != nil || wdRes.NewSlot != 1 || wdRes.Neuron != 7 {
+		t.Fatalf("WeightDeltaV2: res=%+v err=%v", wdRes, err)
+	}
+	after, _, err := syn4ps3.InferV2(ctx, cl, 0, x0)
+	if err != nil || after.ActiveSlot != 1 || after.PredClass != 7 {
+		t.Fatalf("post-WeightDeltaV2 infer: item=%+v err=%v", after, err)
+	}
+
+	// FlowResetV2 verifies reply MAC
+	if _, err := syn4ps3.FlowResetV2(ctx, cl, 0, k0, k1, 3, net.IPv4(10, 0, 0, 1)); err != nil {
+		t.Fatalf("FlowResetV2: %v", err)
+	}
+}

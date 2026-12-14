@@ -127,6 +127,16 @@ func main() {
 }
 ```
 
+### Runnable Examples (`examples/`)
+
+Three end-to-end applications built on `pkg/syn4ps3` run unprivileged on Linux, macOS, and Windows (via `ListenV2UDP` / `v2-serve-udp`) and switch to live Linux kernel XDP (`v2-serve` / `swarm-node`) with `--addr` or `--nodes`:
+
+| Example | What it demonstrates | Quick Run |
+| --- | --- | --- |
+| [examples/01-pytorch-xdp-classifier](examples/01-pytorch-xdp-classifier/README.md) | Train a real PyTorch `64->32->16->8` residual GELU flow classifier in `.venv` -> `export_weights.py` -> `v2-quantize` -> 4x batched Go SDK scoring (`BatchInferV2`) + `PolicyEnforceV2` drop proof | `./examples/01-pytorch-xdp-classifier/run.sh` |
+| [examples/02-adaptive-controller](examples/02-adaptive-controller/README.md) | Closed-loop SipHash-2-4 authenticated Observe -> Decide -> Act controller (`PolicySetV2`, atomic slot-flip `WeightDeltaV2`, replay rejection proof, `FlowResetV2`) | `go run ./examples/02-adaptive-controller` |
+| [examples/03-mcp-edge-swarm](examples/03-mcp-edge-swarm/README.md) | Zero-dependency Go MCP JSON-RPC 2.0 stdio client driving `syn4ps3 mcp-serve` (protocol negotiation, read-only policy denial + audit log, live `swarm_ping`, and `--live-swarm` 2-node XDP orchestration) | `go run ./examples/03-mcp-edge-swarm` |
+
 ### Privileged Linux XDP & Swarm Verification
 
 ```bash
@@ -161,7 +171,7 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology diagram, v1/v2/plugin internals, all 14 verified CO-RE eBPF programs, full BPF map inventory, cryptographic trust boundaries, bounded-memory GC |
 | [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Byte-accurate wire layouts for `"SYN4"` (29B), `"SYN5"` (272B, 12 opcodes), `"SWR1"` (264B signed `SwarmResult`), `"SYNK"` (11 peer mesh opcodes), domain-separated SipHash-2-4 MACs, and all 4 kernel ring buffers |
-| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 30 CLI subcommands & flags, BYO-dataset/quantize workflows, all 14 MCP JSON-RPC 2.0 tools with schemas & policy flags, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix, measured Linux 7.0 benchmarks |
+| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 31 CLI subcommands & flags, BYO-dataset/quantize workflows, all 14 MCP JSON-RPC 2.0 tools with schemas & policy flags, 4 dynamic eBPF plugin parameter tables, `Makefile` test matrix, measured Linux 7.0 benchmarks |
 | [docs/USE_CASES.md](docs/USE_CASES.md) | 44 concrete use-cases across 10 domains, capability matrix, and honest architectural boundaries |
 | [docs/release.md](docs/release.md) | Signed tag release process, artifact verification, and provenance |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, security scope, and safe harbour |

@@ -28,6 +28,22 @@ signed annotated tags (`vX.Y.Z`).
   (`InferV2`, `BatchInferV2`, `PingV2`, `StatsV2`, `FlowInferV2`), `ListenV1UDP`,
   swarm `Coordinator`, dataset/scaler loaders, trainers, and quantizers while keeping
   `internal/bpf` loader internals private.
+- **Cross-OS userspace v2 server (`internal/server/v2_udp.go`, `v2-serve-udp`, `syn4ps3.ListenV2UDP`)**:
+  Unprivileged pure-Go `"SYN5"` UDP server implementing bit-exact v2 single/4x-batched
+  inference, `OP_POLICY_ENFORCE` drops, `OP_PING`, `OP_STATS`, atomic `SwapModel`, and
+  SipHash-2-4 authenticated + 64-entry replay-guarded `OP_WEIGHT_DELTA`, `OP_POLICY_SET`,
+  and `OP_FLOW_RESET` with full-reply MAC signing (`SignV2ReplyMAC32` / `VerifyV2ControlMAC`).
+- **SDK control helpers & CLI float-input scaling (`pkg/syn4ps3/client.go`, `send`, `v2-send`)**:
+  Added `PolicyEnforceV2`, `PolicySetV2`, `WeightDeltaV2`, and `FlowResetV2` (with automatic
+  reply MAC verification) to `pkg/syn4ps3`, plus `--float-input` + `--scaler` support on
+  `syn4ps3 send` and `syn4ps3 v2-send`.
+- **Runnable full examples (`examples/`)**:
+  - `examples/01-pytorch-xdp-classifier`: PyTorch `64->32->16->8` residual GELU training in
+    `.venv` -> `export_weights.py` -> `v2-quantize` -> Go SDK `BatchInferV2` & `PolicyEnforceV2`.
+  - `examples/02-adaptive-controller`: Closed-loop SipHash-2-4 authenticated `PolicySetV2`,
+    atomic slot-flip `WeightDeltaV2`, replay rejection proof, and `FlowResetV2`.
+  - `examples/03-mcp-edge-swarm`: Zero-dependency Go MCP JSON-RPC 2.0 stdio client driving
+    `syn4ps3 mcp-serve` in both read-only policy-audit mode and live multi-node XDP swarm mode.
 - **Verification & tests**: Added `FuzzParseV2Dataset`, external-module SDK consumer tests
   and runnable `godoc` examples (`pkg/syn4ps3/example_test.go`), CLI BYO-dataset/quantize
   tests, and privileged Linux kernel `BPF_PROG_TEST_RUN` parity coverage

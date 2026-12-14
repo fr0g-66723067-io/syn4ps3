@@ -121,6 +121,16 @@ func EqualMAC64(a, b uint64) bool {
 	return wire.EqualMAC64(a, b)
 }
 
+// VerifyV2ControlMAC verifies the domain-separated SipHash-2-4 control MAC on a v2 request frame.
+func VerifyV2ControlMAC(k0, k1 uint64, frame V2Frame) bool {
+	return wire.VerifyV2ControlMAC(k0, k1, frame)
+}
+
+// SignV2ReplyMAC writes the domain-separated SipHash-2-4 reply MAC into frame.Body[24..31].
+func SignV2ReplyMAC(k0, k1 uint64, frame *V2Frame) {
+	wire.SignV2ReplyMAC32(k0, k1, frame)
+}
+
 // VerifyV2ReplyMAC verifies the domain-separated SipHash-2-4 reply MAC on a v2 XDP response.
 func VerifyV2ReplyMAC(k0, k1 uint64, frame V2Frame) bool {
 	return wire.VerifyV2ReplyMAC32(k0, k1, frame)
