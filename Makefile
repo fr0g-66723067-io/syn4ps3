@@ -13,7 +13,7 @@ RELEASE_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd
 DIST ?= dist
 RELEASE_LDFLAGS ?= -s -w $(LDFLAGS)
 
-.PHONY: all vmlinux generate build train v2-train python-env check verify-static verify-kernel verify \
+.PHONY: all vmlinux generate build train v2-train python-env check verify-static verify-kernel verify verify-arm64 \
 	test test-bpf test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
 	bench-e2e test-all release-gate release-binaries verify-release release clean
 
@@ -75,6 +75,9 @@ verify-kernel: build
 	sudo ./$(BIN) verify
 
 verify: verify-static verify-kernel
+
+verify-arm64:
+	./scripts/verify_arm64_qemu.sh
 
 test:
 	$(GO) test -race -count=1 ./...
