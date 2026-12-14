@@ -1027,3 +1027,203 @@ func TestXDPV2IPv6SwarmForwardHop1AndHop2(t *testing.T) {
 		t.Fatalf("IPv6 Hop-2 dropped without emitting cold-neighbor fallback: ret=%d before=%+v after=%+v", ret, stBefore2, stAfter2)
 	}
 }
+
+func TestXDPV2LPMAllowlistIPv4AndIPv6(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF for BPF_PROG_TEST_RUN")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("remove memlock: %v", err)
+	}
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	z := uint32(0)
+	bluts := v2LutsToBPF(nn.DefaultV2LUTs())
+	if err := objs.V2LutMap.Update(&z, &bluts, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	for idx, prog := range map[uint32]*ebpf.Program{
+		v2StageL1: objs.XdpV2Layer1,
+		v2StageL2: objs.XdpV2Layer2,
+		v2StageL3: objs.XdpV2Layer3,
+	} {
+		fd := uint32(prog.FD())
+		if err := objs.V2Progs.Update(&idx, &fd, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Policy drops EVERY predicted class with conf >= 0 on stride=2 so allowlist bypass is decisive.
+	ctrl := xdpv2V2ModelCtrl{
+		ActiveSlot:    0,
+		PolicyMask:    0xFF,
+		InlineEnforce: 1,
+		EvalStride:    2,
+		ConfThreshold: 0,
+		InlineModelId: 0,
+	}
+	if err := objs.V2CtrlMap.Update(&z, &ctrl, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := lpmUpdateCIDR(objs.V2Allow4Map, objs.V2Allow6Map, "10.99.50.0/24", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := lpmUpdateCIDR(objs.V2Allow4Map, objs.V2Allow6Map, "fd00:5359:4e35:50::/64", false); err != nil {
+		t.Fatal(err)
+	}
+	cidrs, err := lpmListCIDRs(objs.V2Allow4Map, objs.V2Allow6Map)
+	if err != nil || len(cidrs) != 2 {
+		t.Fatalf("lpmListCIDRs: got=%v err=%v", cidrs, err)
+	}
+
+	sm := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dm := [6]byte{0x02, 0, 0, 0, 0, 2}
+	const (
+		xdpDrop = 1
+		xdpPass = 2
+	)
+	// Allowlisted IPv4 + IPv6 flows MUST always XDP_PASS across stride boundaries.
+	for i := 0; i < 4; i++ {
+		p4 := buildEthIPv4UDPPacket(sm, dm, net.IPv4(10, 99, 50, 7), net.IPv4(10, 99, 50, 2), 40000, uint16(8000+i), make([]byte, 32))
+		if ret, _, err := objs.XdpV2Entry.Test(p4); err != nil || ret != xdpPass {
+			t.Fatalf("allowlisted IPv4 pkt %d dropped: ret=%d err=%v", i, ret, err)
+		}
+		p6 := buildEthIPv6UDPPacket(sm, dm, net.ParseIP("fd00:5359:4e35:50::7"), net.ParseIP("fd00:5359:4e35:50::2"), 40000, uint16(8000+i), make([]byte, 32))
+		if ret, _, err := objs.XdpV2Entry.Test(p6); err != nil || ret != xdpPass {
+			t.Fatalf("allowlisted IPv6 pkt %d dropped: ret=%d err=%v", i, ret, err)
+		}
+	}
+	st, err := readV2Stats(objs.V2StatsMap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.AllowlistPass != 8 || st.InlineDrop != 0 {
+		t.Fatalf("unexpected allowlist stats: allowlist_pass=%d inline_drop=%d", st.AllowlistPass, st.InlineDrop)
+	}
+
+	// Non-allowlisted IPv4 + IPv6 flows MUST drop on packet #2 (stride=2).
+	for i := 0; i < 2; i++ {
+		p4 := buildEthIPv4UDPPacket(sm, dm, net.IPv4(10, 99, 51, 7), net.IPv4(10, 99, 51, 2), 40000, uint16(9000+i), make([]byte, 32))
+		ret, _, err := objs.XdpV2Entry.Test(p4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 && ret != xdpDrop {
+			t.Fatalf("non-allowlisted IPv4 pkt #2 expected XDP_DROP, got %d", ret)
+		}
+		p6 := buildEthIPv6UDPPacket(sm, dm, net.ParseIP("fd00:5359:4e35:51::7"), net.ParseIP("fd00:5359:4e35:51::2"), 40000, uint16(9000+i), make([]byte, 32))
+		ret6, _, err := objs.XdpV2Entry.Test(p6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 && ret6 != xdpDrop {
+			t.Fatalf("non-allowlisted IPv6 pkt #2 expected XDP_DROP, got %d", ret6)
+		}
+	}
+
+	// Live rescue: adding 10.99.51.7/32 immediately overrides cached DROP verdict!
+	if _, err := lpmUpdateCIDR(objs.V2Allow4Map, objs.V2Allow6Map, "10.99.51.7", false); err != nil {
+		t.Fatal(err)
+	}
+	p4Rescue := buildEthIPv4UDPPacket(sm, dm, net.IPv4(10, 99, 51, 7), net.IPv4(10, 99, 51, 2), 40000, 9099, make([]byte, 32))
+	if ret, _, err := objs.XdpV2Entry.Test(p4Rescue); err != nil || ret != xdpPass {
+		t.Fatalf("live allowlist rescue failed: ret=%d err=%v", ret, err)
+	}
+}
+
+func TestXDPV2CollisionFreeIPv6FlowKeyAndReset(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF for BPF_PROG_TEST_RUN")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("remove memlock: %v", err)
+	}
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	z := uint32(0)
+	bluts := v2LutsToBPF(nn.DefaultV2LUTs())
+	if err := objs.V2LutMap.Update(&z, &bluts, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	for idx, prog := range map[uint32]*ebpf.Program{
+		v2StageL1: objs.XdpV2Layer1,
+		v2StageL2: objs.XdpV2Layer2,
+		v2StageL3: objs.XdpV2Layer3,
+	} {
+		fd := uint32(prog.FD())
+		if err := objs.V2Progs.Update(&idx, &fd, ebpf.UpdateAny); err != nil {
+			t.Fatal(err)
+		}
+	}
+	k0, k1 := uint64(0x2122232425262728), uint64(0x3132333435363738)
+	ctrl := xdpv2V2ModelCtrl{ActiveSlot: 0, EvalStride: 8, ConfThreshold: 80, AuthK0: k0, AuthK1: k1}
+	if err := objs.V2CtrlMap.Update(&z, &ctrl, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	sm := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dm := [6]byte{0x02, 0, 0, 0, 0, 2}
+	// Two IPv6 addresses with IDENTICAL 32-bit XOR hash (0x0001^0x0001 == 0x0002^0x0002 == 0).
+	ip6A := net.ParseIP("fd00:5359:0000:0001::1")
+	ip6B := net.ParseIP("fd00:5359:0000:0002::2")
+	dst6 := net.ParseIP("fd00:5359:4e35::99")
+	const (
+		xdpPass = 2
+		xdpTx   = 3
+	)
+	for i := 0; i < 3; i++ {
+		if ret, _, err := objs.XdpV2Entry.Test(buildEthIPv6UDPPacket(sm, dm, ip6A, dst6, 50000, uint16(8000+i), make([]byte, 48))); err != nil || ret != xdpPass {
+			t.Fatalf("ip6A pkt %d failed: ret=%d err=%v", i, ret, err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		if ret, _, err := objs.XdpV2Entry.Test(buildEthIPv6UDPPacket(sm, dm, ip6B, dst6, 50000, uint16(9000+i), make([]byte, 48))); err != nil || ret != xdpPass {
+			t.Fatalf("ip6B pkt %d failed: ret=%d err=%v", i, ret, err)
+		}
+	}
+
+	queryFlow := func(seq uint32, target net.IP) uint64 {
+		t.Helper()
+		pkt := buildEthIPv6UDPPacket(sm, dm, dst6, dst6, 45000, wire.V2DefaultPort, wire.NewV2FlowInfer(seq, 0, target).MarshalBinary())
+		ret, out, err := objs.XdpV2Entry.Test(pkt)
+		if err != nil || ret != xdpTx || !verifyIPv6UDPChecksum(out) {
+			t.Fatalf("OP_FLOW_INFER(%s) failed: ret=%d err=%v", target, ret, err)
+		}
+		resp, err := wire.UnmarshalV2(out[62:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.DecodeFlowSummary().Packets
+	}
+	if pktsA := queryFlow(1, ip6A); pktsA != 3 {
+		t.Fatalf("ip6A flow collision/mismatch: got pkts=%d want 3", pktsA)
+	}
+	if pktsB := queryFlow(2, ip6B); pktsB != 5 {
+		t.Fatalf("ip6B flow collision/mismatch: got pkts=%d want 5", pktsB)
+	}
+
+	// Authenticated OP_FLOW_RESET over IPv6 targeting ip6A MUST delete only ip6A and leave ip6B intact.
+	rst := wire.NewV2FlowReset(3, 0, k0, k1, 1, ip6A)
+	ret, out, err := objs.XdpV2Entry.Test(buildEthIPv6UDPPacket(sm, dm, ip6B, dst6, 45000, wire.V2DefaultPort, rst.MarshalBinary()))
+	if err != nil || ret != xdpTx || !verifyIPv6UDPChecksum(out) {
+		t.Fatalf("IPv6 OP_FLOW_RESET failed: ret=%d err=%v", ret, err)
+	}
+	rstResp, err := wire.UnmarshalV2(out[62:])
+	if err != nil || !wire.VerifyV2ReplyMAC32(k0, k1, rstResp) || rstResp.Body[0] != 1 {
+		t.Fatalf("IPv6 OP_FLOW_RESET reply MAC/body invalid: err=%v body0=%d", err, rstResp.Body[0])
+	}
+	if pktsA := queryFlow(4, ip6A); pktsA != 0 {
+		t.Fatalf("expected ip6A deleted after reset, got pkts=%d", pktsA)
+	}
+	if pktsB := queryFlow(5, ip6B); pktsB != 5 {
+		t.Fatalf("expected ip6B intact after resetting ip6A, got pkts=%d", pktsB)
+	}
+}

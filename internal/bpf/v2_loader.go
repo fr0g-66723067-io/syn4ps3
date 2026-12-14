@@ -6,13 +6,13 @@ import (
 	"bytes"
 	"context"
 	"debug/elf"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/cilium/ebpf"
@@ -53,6 +53,7 @@ const (
 	v2StatRingDropSwarm uint32 = 21
 	v2StatRingDropFwd   uint32 = 22
 	v2StatFlowErr       uint32 = 23
+	v2StatAllowlistPass uint32 = 24
 )
 
 // V2Runner manages the 4-stage tail-called v2 XDP ML engine and hot-plugged kernel modules.
@@ -466,7 +467,167 @@ func readV2Stats(statsMap *ebpf.Map) (V2Stats, error) {
 	if s.FlowErr, err = sum(v2StatFlowErr); err != nil {
 		return s, err
 	}
+	if s.AllowlistPass, err = sum(v2StatAllowlistPass); err != nil {
+		return s, err
+	}
 	return s, nil
+}
+
+// parseAllowlistCIDR accepts either a CIDR ("10.0.0.0/8", "fd00::/8") or a bare IP
+// ("10.0.0.1" -> /32, "fd00::1" -> /128) and returns its canonical masked network.
+func parseAllowlistCIDR(raw string) (*net.IPNet, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, fmt.Errorf("empty CIDR/IP")
+	}
+	if !strings.Contains(s, "/") {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			return nil, fmt.Errorf("invalid IP %q", raw)
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			return &net.IPNet{IP: ip4, Mask: net.CIDRMask(32, 32)}, nil
+		}
+		return &net.IPNet{IP: ip.To16(), Mask: net.CIDRMask(128, 128)}, nil
+	}
+	_, ipNet, err := net.ParseCIDR(s)
+	if err != nil {
+		return nil, fmt.Errorf("invalid CIDR %q: %w", raw, err)
+	}
+	return ipNet, nil
+}
+
+func lpmUpdateCIDR(m4, m6 *ebpf.Map, cidr string, del bool) (string, error) {
+	ipNet, err := parseAllowlistCIDR(cidr)
+	if err != nil {
+		return "", err
+	}
+	ones, bits := ipNet.Mask.Size()
+	val := uint8(1)
+	if ip4 := ipNet.IP.To4(); ip4 != nil && bits == 32 {
+		k := xdpv2V2Lpm4Key{Prefixlen: uint32(ones)}
+		copy(k.Data[:], ip4)
+		if del {
+			if err := m4.Delete(&k); err != nil {
+				return "", fmt.Errorf("delete IPv4 allowlist %s: %w", ipNet.String(), err)
+			}
+		} else {
+			if err := m4.Update(&k, &val, ebpf.UpdateAny); err != nil {
+				return "", fmt.Errorf("add IPv4 allowlist %s: %w", ipNet.String(), err)
+			}
+		}
+		return ipNet.String(), nil
+	}
+	ip16 := ipNet.IP.To16()
+	if ip16 == nil {
+		return "", fmt.Errorf("invalid IPv6 CIDR %q", cidr)
+	}
+	k := xdpv2V2Lpm6Key{Prefixlen: uint32(ones)}
+	copy(k.Data[:], ip16)
+	if del {
+		if err := m6.Delete(&k); err != nil {
+			return "", fmt.Errorf("delete IPv6 allowlist %s: %w", ipNet.String(), err)
+		}
+	} else {
+		if err := m6.Update(&k, &val, ebpf.UpdateAny); err != nil {
+			return "", fmt.Errorf("add IPv6 allowlist %s: %w", ipNet.String(), err)
+		}
+	}
+	return ipNet.String(), nil
+}
+
+func lpmListCIDRs(m4, m6 *ebpf.Map) ([]string, error) {
+	var out []string
+	if m4 != nil {
+		var k xdpv2V2Lpm4Key
+		var v uint8
+		it := m4.Iterate()
+		for it.Next(&k, &v) {
+			if v != 0 {
+				ip := net.IPv4(k.Data[0], k.Data[1], k.Data[2], k.Data[3]).To4()
+				out = append(out, fmt.Sprintf("%s/%d", ip.String(), k.Prefixlen))
+			}
+		}
+		if err := it.Err(); err != nil {
+			return nil, fmt.Errorf("iterate v2_allow4_map: %w", err)
+		}
+	}
+	if m6 != nil {
+		var k xdpv2V2Lpm6Key
+		var v uint8
+		it := m6.Iterate()
+		for it.Next(&k, &v) {
+			if v != 0 {
+				ip := net.IP(append([]byte(nil), k.Data[:]...))
+				out = append(out, fmt.Sprintf("%s/%d", ip.String(), k.Prefixlen))
+			}
+		}
+		if err := it.Err(); err != nil {
+			return nil, fmt.Errorf("iterate v2_allow6_map: %w", err)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// AddAllowlistCIDR inserts an IPv4 or IPv6 CIDR (or bare IP) into the kernel LPM allowlist.
+func (r *V2Runner) AddAllowlistCIDR(cidr string) (string, error) {
+	return lpmUpdateCIDR(r.objs.V2Allow4Map, r.objs.V2Allow6Map, cidr, false)
+}
+
+// DelAllowlistCIDR removes an IPv4 or IPv6 CIDR (or bare IP) from the kernel LPM allowlist.
+func (r *V2Runner) DelAllowlistCIDR(cidr string) (string, error) {
+	return lpmUpdateCIDR(r.objs.V2Allow4Map, r.objs.V2Allow6Map, cidr, true)
+}
+
+// ListAllowlistCIDRs returns all IPv4 and IPv6 CIDRs currently in the kernel LPM allowlist.
+func (r *V2Runner) ListAllowlistCIDRs() ([]string, error) {
+	return lpmListCIDRs(r.objs.V2Allow4Map, r.objs.V2Allow6Map)
+}
+
+// AddAllowlistCIDRPinned inserts an IPv4/IPv6 CIDR into pinned v2_allow4_map / v2_allow6_map.
+func AddAllowlistCIDRPinned(pinDir, cidr string) (string, error) {
+	m4, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2Allow4Map), nil)
+	if err != nil {
+		return "", fmt.Errorf("open pinned v2_allow4_map: %w", err)
+	}
+	defer m4.Close()
+	m6, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2Allow6Map), nil)
+	if err != nil {
+		return "", fmt.Errorf("open pinned v2_allow6_map: %w", err)
+	}
+	defer m6.Close()
+	return lpmUpdateCIDR(m4, m6, cidr, false)
+}
+
+// DelAllowlistCIDRPinned removes an IPv4/IPv6 CIDR from pinned v2_allow4_map / v2_allow6_map.
+func DelAllowlistCIDRPinned(pinDir, cidr string) (string, error) {
+	m4, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2Allow4Map), nil)
+	if err != nil {
+		return "", fmt.Errorf("open pinned v2_allow4_map: %w", err)
+	}
+	defer m4.Close()
+	m6, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2Allow6Map), nil)
+	if err != nil {
+		return "", fmt.Errorf("open pinned v2_allow6_map: %w", err)
+	}
+	defer m6.Close()
+	return lpmUpdateCIDR(m4, m6, cidr, true)
+}
+
+// ListAllowlistCIDRsPinned enumerates all IPv4/IPv6 CIDRs in pinned v2_allow4_map / v2_allow6_map.
+func ListAllowlistCIDRsPinned(pinDir string) ([]string, error) {
+	m4, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2Allow4Map), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned v2_allow4_map: %w", err)
+	}
+	defer m4.Close()
+	m6, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, xdpv2MapV2Allow6Map), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned v2_allow6_map: %w", err)
+	}
+	defer m6.Close()
+	return lpmListCIDRs(m4, m6)
 }
 
 // ReadV2FlowsPinned enumerates all live tracked flows and autonomous verdicts from v2_flow_map.
@@ -478,12 +639,16 @@ func ReadV2FlowsPinned(pinDir string) ([]V2FlowEntry, error) {
 	defer fm.Close()
 
 	var out []V2FlowEntry
-	var key uint32
+	var key xdpv2V2FlowKey
 	var val xdpv2V2FlowState
 	iter := fm.Iterate()
 	for iter.Next(&key, &val) {
-		var ipBytes [4]byte
-		binary.NativeEndian.PutUint32(ipBytes[:], key)
+		var srcIP string
+		if key.Family == 10 { // AF_INET6
+			srcIP = net.IP(append([]byte(nil), key.Addr[:]...)).String()
+		} else {
+			srcIP = net.IPv4(key.Addr[0], key.Addr[1], key.Addr[2], key.Addr[3]).String()
+		}
 		verdict := "ALLOW"
 		if val.Verdict == 1 {
 			verdict = "DROP"
@@ -493,7 +658,7 @@ func ReadV2FlowsPinned(pinDir string) ([]V2FlowEntry, error) {
 			predName = nn.V2ClassNames[val.LastPred]
 		}
 		out = append(out, V2FlowEntry{
-			SrcIP:       net.IP(ipBytes[:]).String(),
+			SrcIP:       srcIP,
 			Packets:     val.PktCount,
 			Bytes:       val.ByteCount,
 			EwmaIATUs:   val.EwmaIatUs,
@@ -646,6 +811,8 @@ func pinV2Maps(m xdpv2Maps, pinDir string) error {
 		xdpv2MapV2Plugins:      m.V2Plugins,
 		xdpv2MapV2PluginCfgMap: m.V2PluginCfgMap,
 		xdpv2MapV2PeerMap:      m.V2PeerMap,
+		xdpv2MapV2Allow4Map:    m.V2Allow4Map,
+		xdpv2MapV2Allow6Map:    m.V2Allow6Map,
 	}
 	for name, bm := range entries {
 		p := filepath.Join(pinDir, name)
@@ -672,6 +839,8 @@ func unpinV2Maps(pinDir string) {
 		xdpv2MapV2Plugins,
 		xdpv2MapV2PluginCfgMap,
 		xdpv2MapV2PeerMap,
+		xdpv2MapV2Allow4Map,
+		xdpv2MapV2Allow6Map,
 	} {
 		_ = os.Remove(filepath.Join(pinDir, name))
 	}

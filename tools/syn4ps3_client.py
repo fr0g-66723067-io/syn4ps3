@@ -456,6 +456,9 @@ class Syn4ps3Client:
             addr = ipaddress.ip_address(target_ip)
             if isinstance(addr, ipaddress.IPv4Address):
                 req.body[0:4] = addr.packed
+            else:
+                req.body[4] = 6
+                req.body[5:21] = addr.packed
         resp, _ = self.exchange(req)
         return resp.decode_infer_results()[0], resp.decode_flow_summary()
 
@@ -526,6 +529,9 @@ class Syn4ps3Client:
             addr = ipaddress.ip_address(target_ip)
             if isinstance(addr, ipaddress.IPv4Address):
                 req.body[12:16] = addr.packed
+            else:
+                req.body[16] = 6
+                req.body[17:33] = addr.packed
         req.sign_control(k0, k1)
         resp, _ = self.exchange(req)
         if not resp.verify_reply(k0, k1):

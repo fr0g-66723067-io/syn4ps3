@@ -28,6 +28,7 @@ type V2Stats struct {
 	RingDropSwarm uint64 `json:"ring_drop_swarm"`
 	RingDropFwd   uint64 `json:"ring_drop_fwd"`
 	FlowErr       uint64 `json:"flow_err"`
+	AllowlistPass uint64 `json:"allowlist_pass"`
 }
 
 // SwarmEvent is a decoded 216-byte binary dispatch record streamed from XDP v2_swarm_rb

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"slices"
+	"strings"
 	"syscall"
 	"time"
 
@@ -132,6 +133,7 @@ func cmdV2Serve(args []string) error {
 	inlineModelID := fs.Uint("inline-model-id", 0, "model_id (0..7) used for autonomous inline flow defense")
 	authFlags := bindAuthKeyFlags(fs)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory")
+	allowlistCIDRs := fs.String("allowlist-cidrs", "", "optional comma-separated IPv4/IPv6 CIDRs or IPs bypassing inline ML drop (e.g. 10.0.0.0/8,fd00::/8)")
 	metricsListen := fs.String("metrics-listen", "", "optional Prometheus /metrics HTTP listen address (e.g. 127.0.0.1:9108)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -193,10 +195,24 @@ func cmdV2Serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	allowCount := 0
+	if strings.TrimSpace(*allowlistCIDRs) != "" {
+		for _, raw := range strings.Split(*allowlistCIDRs, ",") {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			if _, err := runner.AddAllowlistCIDR(raw); err != nil {
+				_ = runner.Close()
+				return fmt.Errorf("--allowlist-cidrs %q: %w", raw, err)
+			}
+			allowCount++
+		}
+	}
 	defer func() {
 		if st, err := runner.Stats(); err == nil {
-			fmt.Printf("final v2 stats: rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d tail_calls=%d weight_upd=%d auth_fail=%d flow_pkts=%d ring_emit=%d err=%d\n",
-				st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.TailCalls, st.WeightUpdate, st.AuthFail, st.FlowPackets, st.RingEmit, st.Err)
+			fmt.Printf("final v2 stats: rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d allowlist_pass=%d tail_calls=%d weight_upd=%d auth_fail=%d flow_pkts=%d ring_emit=%d err=%d\n",
+				st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.AllowlistPass, st.TailCalls, st.WeightUpdate, st.AuthFail, st.FlowPackets, st.RingEmit, st.Err)
 		}
 		if err := runner.Close(); err != nil {
 			fmt.Fprintf(os.Stderr, "cleanup warning: %v\n", err)
@@ -221,8 +237,8 @@ func cmdV2Serve(args []string) error {
 		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
 	}
 
-	fmt.Printf("syn4ps3 v2 XDP attached iface=%s mode=%s port=%d models=%d policy_mask=0x%x inline=%v stride=%d conf_th=%d pin_dir=%s\n",
-		*iface, *mode, wire.V2DefaultPort, len(models), *policyMask, *inlineEnforce, *evalStride, *confThreshold, *pinDir)
+	fmt.Printf("syn4ps3 v2 XDP attached iface=%s mode=%s port=%d models=%d policy_mask=0x%x inline=%v stride=%d conf_th=%d allowlist=%d pin_dir=%s\n",
+		*iface, *mode, wire.V2DefaultPort, len(models), *policyMask, *inlineEnforce, *evalStride, *confThreshold, allowCount, *pinDir)
 
 	watchReloadSignal(ctx, func() {
 		if *authFlags.keyFile != "" {
@@ -431,7 +447,7 @@ func cmdV2Send(args []string) error {
 	sampleIdx := fs.Int("sample-idx", 0, "single sample index from --samples (for infer/policy)")
 	batchLen := fs.Int("batch-len", 4, "batch size (1..4) for --op batch")
 	weightsPath := fs.String("weights", "", "optional v2 model JSON to assert bit-exact parity")
-	targetIP := fs.String("target-ip", "", "target flow IPv4 for --op flow / --op flow-reset (empty = sender IP)")
+	targetIP := fs.String("target-ip", "", "target flow IPv4 or IPv6 for --op flow / --op flow-reset (empty = sender IP)")
 	authFlags := bindAuthKeyFlags(fs)
 	updateSeq := fs.Uint("update-seq", 1, "monotonic update sequence for authenticated opcodes")
 	neuron := fs.Uint("neuron", 0, "Layer-3 output neuron (0..7) for --op delta")
@@ -571,9 +587,9 @@ func cmdV2Send(args []string) error {
 		}
 		var ip net.IP
 		if *targetIP != "" {
-			ip, err = parseIPv4Flag("--target-ip", *targetIP)
-			if err != nil {
-				return err
+			ip = net.ParseIP(strings.TrimSpace(*targetIP))
+			if ip == nil {
+				return errUsage("--target-ip: invalid IP address %q", *targetIP)
 			}
 		}
 		rep, err := cl.ExchangeContext(ctx, wire.NewV2FlowReset(cl.NextSeq(), mid, k0, k1, uint32(*updateSeq), ip))
@@ -587,9 +603,9 @@ func cmdV2Send(args []string) error {
 	case "flow":
 		var ip net.IP
 		if *targetIP != "" {
-			ip, err = parseIPv4Flag("--target-ip", *targetIP)
-			if err != nil {
-				return err
+			ip = net.ParseIP(strings.TrimSpace(*targetIP))
+			if ip == nil {
+				return errUsage("--target-ip: invalid IP address %q", *targetIP)
 			}
 		}
 		rep, err := cl.ExchangeContext(ctx, wire.NewV2FlowInfer(cl.NextSeq(), mid, ip))
@@ -801,9 +817,62 @@ func cmdV2Stats(args []string) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(st)
 	}
-	fmt.Printf("rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d tail_calls=%d weight_upd=%d policy_set=%d flow_reset=%d auth_fail=%d flow_pkts=%d ring_emit=%d ring_drop=%d ring_drop_swarm=%d ring_drop_fwd=%d flow_err=%d xdp_fwd=%d fib_hit=%d fib_fb=%d err=%d\n",
-		st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.TailCalls, st.WeightUpdate, st.PolicySet, st.FlowReset, st.AuthFail, st.FlowPackets, st.RingEmit, st.RingDrop, st.RingDropSwarm, st.RingDropFwd, st.FlowErr, st.XDPForward, st.FIBHits, st.FIBFallback, st.Err)
+	fmt.Printf("rx_valid=%d tx_ok=%d policy_drop=%d inline_allow=%d inline_drop=%d allowlist_pass=%d tail_calls=%d weight_upd=%d policy_set=%d flow_reset=%d auth_fail=%d flow_pkts=%d ring_emit=%d ring_drop=%d ring_drop_swarm=%d ring_drop_fwd=%d flow_err=%d xdp_fwd=%d fib_hit=%d fib_fb=%d err=%d\n",
+		st.RxValid, st.TxOK, st.PolicyDrop, st.InlineAllow, st.InlineDrop, st.AllowlistPass, st.TailCalls, st.WeightUpdate, st.PolicySet, st.FlowReset, st.AuthFail, st.FlowPackets, st.RingEmit, st.RingDrop, st.RingDropSwarm, st.RingDropFwd, st.FlowErr, st.XDPForward, st.FIBHits, st.FIBFallback, st.Err)
 	return nil
+}
+
+func cmdV2Allowlist(args []string) error {
+	fs := flag.NewFlagSet("v2-allowlist", flag.ContinueOnError)
+	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory containing v2_allow4_map and v2_allow6_map")
+	op := fs.String("op", "list", "operation: add, del, or list")
+	cidr := fs.String("cidr", "", "IPv4 or IPv6 CIDR (or bare IP) for --op add / del")
+	asJSON := fs.Bool("json", false, "output JSON (for --op list)")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	switch strings.ToLower(strings.TrimSpace(*op)) {
+	case "add":
+		if strings.TrimSpace(*cidr) == "" {
+			return errUsage("v2-allowlist --op add requires --cidr")
+		}
+		canon, err := synbpf.AddAllowlistCIDRPinned(*pinDir, *cidr)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("added allowlist CIDR %s to %s\n", canon, *pinDir)
+		return nil
+	case "del", "delete", "rm":
+		if strings.TrimSpace(*cidr) == "" {
+			return errUsage("v2-allowlist --op del requires --cidr")
+		}
+		canon, err := synbpf.DelAllowlistCIDRPinned(*pinDir, *cidr)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("removed allowlist CIDR %s from %s\n", canon, *pinDir)
+		return nil
+	case "list":
+		cidrs, err := synbpf.ListAllowlistCIDRsPinned(*pinDir)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(cidrs)
+		}
+		if len(cidrs) == 0 {
+			fmt.Println("(allowlist empty)")
+			return nil
+		}
+		for _, c := range cidrs {
+			fmt.Println(c)
+		}
+		return nil
+	default:
+		return errUsage("unknown v2-allowlist --op %q (want add, del, or list)", *op)
+	}
 }
 
 func cmdV2Flows(args []string) error {
