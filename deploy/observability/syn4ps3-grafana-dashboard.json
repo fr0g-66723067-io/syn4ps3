@@ -1,0 +1,85 @@
+{
+  "title": "syn4ps3 XDP ML & Swarm Telemetry",
+  "uid": "syn4ps3-xdp-v2",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "tags": ["syn4ps3", "xdp", "ebpf", "ml"],
+  "time": { "from": "now-15m", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "node",
+        "type": "query",
+        "query": "label_values(syn4ps3_v2_rx_valid_total, node)",
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "SYN5 Packet & Tail-Call Rate",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 0 },
+      "targets": [
+        { "expr": "rate(syn4ps3_v2_rx_valid_total{node=~\"$node\"}[1m])", "legendFormat": "rx_valid ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_tx_ok_total{node=~\"$node\"}[1m])", "legendFormat": "tx_ok ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_tail_calls_total{node=~\"$node\"}[1m])", "legendFormat": "tail_calls ({{node}})" }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "timeseries",
+      "title": "Inline ML Defense & Policy Drops",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 0 },
+      "targets": [
+        { "expr": "rate(syn4ps3_v2_policy_drop_total{node=~\"$node\"}[1m])", "legendFormat": "policy_drop ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_inline_drop_total{node=~\"$node\"}[1m])", "legendFormat": "inline_drop ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_inline_allow_total{node=~\"$node\"}[1m])", "legendFormat": "inline_allow ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_flow_packets_total{node=~\"$node\"}[1m])", "legendFormat": "flow_packets ({{node}})" }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "timeseries",
+      "title": "Authenticated Control Plane & Security",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "targets": [
+        { "expr": "increase(syn4ps3_v2_auth_fail_total{node=~\"$node\"}[5m])", "legendFormat": "auth_fail ({{node}})" },
+        { "expr": "increase(syn4ps3_v2_weight_updates_total{node=~\"$node\"}[5m])", "legendFormat": "weight_updates ({{node}})" },
+        { "expr": "increase(syn4ps3_v2_policy_sets_total{node=~\"$node\"}[5m])", "legendFormat": "policy_sets ({{node}})" },
+        { "expr": "increase(syn4ps3_v2_flow_resets_total{node=~\"$node\"}[5m])", "legendFormat": "flow_resets ({{node}})" }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "timeseries",
+      "title": "XDP-to-XDP Forwarding & Ring Buffer Health",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "targets": [
+        { "expr": "rate(syn4ps3_v2_xdp_forward_total{node=~\"$node\"}[1m])", "legendFormat": "xdp_forward ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_fib_hits_total{node=~\"$node\"}[1m])", "legendFormat": "fib_hits ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_fib_fallback_total{node=~\"$node\"}[1m])", "legendFormat": "fib_fallback ({{node}})" },
+        { "expr": "increase(syn4ps3_v2_ring_drop_total{node=~\"$node\"}[5m])", "legendFormat": "ring_drop ({{node}})" },
+        { "expr": "increase(syn4ps3_v2_ring_drop_swarm_total{node=~\"$node\"}[5m])", "legendFormat": "ring_drop_swarm ({{node}})" },
+        { "expr": "increase(syn4ps3_v2_ring_drop_fwd_total{node=~\"$node\"}[5m])", "legendFormat": "ring_drop_fwd ({{node}})" }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Dynamic eBPF Plugin Activity & EWMA Scores",
+      "gridPos": { "h": 8, "w": 24, "x": 0, "y": 16 },
+      "targets": [
+        { "expr": "syn4ps3_v2_plugin_active{node=~\"$node\"}", "legendFormat": "active slot={{slot}} ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_plugin_hits_total{node=~\"$node\"}[1m])", "legendFormat": "hits/s slot={{slot}} ({{node}})" },
+        { "expr": "rate(syn4ps3_v2_plugin_anomaly_hits_total{node=~\"$node\"}[1m])", "legendFormat": "anomalies/s slot={{slot}} ({{node}})" },
+        { "expr": "syn4ps3_v2_plugin_ewma_score{node=~\"$node\"}", "legendFormat": "ewma slot={{slot}} ({{node}})" },
+        { "expr": "increase(syn4ps3_v2_plugin_adapt_events_total{node=~\"$node\"}[5m])", "legendFormat": "adapt_events slot={{slot}} ({{node}})" }
+      ]
+    }
+  ]
+}
