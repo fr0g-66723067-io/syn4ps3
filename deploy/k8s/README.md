@@ -2,17 +2,25 @@
 
 This pack deploys `syn4ps3 v2-serve` across Linux (`amd64` and `arm64`) Kubernetes nodes (`k3s`, EKS, GKE, kubeadm) using least-privilege capabilities (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_NET_RAW`) rather than `privileged: true`, a `scratch` static container image, Secret-mounted `0400` SipHash-2-4 keys, `/healthz` probes, and Prometheus `/metrics` scraping.
 
-## 1. Build the Multi-Arch Container Image
+## 1. Pull or Build the Multi-Arch Container Image
+
+Tagged releases (`vX.Y.Z`) automatically publish signed SLSA-attested multi-arch (`linux/amd64`, `linux/arm64`) `scratch` images via `.github/workflows/container.yml`:
+
+```bash
+docker pull ghcr.io/fr0g-66723067-io/syn4ps3:v0.5.0
+```
+
+Or build locally:
 
 ```bash
 # Single-arch local build
-docker build --build-arg VERSION=v0.4.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
+docker build --build-arg VERSION=v0.5.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
   -t syn4ps3:local .
 
 # Multi-arch buildx push to your registry (linux/amd64 + linux/arm64)
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=v0.4.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
-  -t <registry>/syn4ps3:v0.4.0 --push .
+  --build-arg VERSION=v0.5.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
+  -t <registry>/syn4ps3:v0.5.0 --push .
 ```
 
 ## 2. Create Namespace, Secret Key, and Model ConfigMap
