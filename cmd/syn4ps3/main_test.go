@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"flag"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -293,5 +297,82 @@ func TestCLIV2ServeUDPAndFloatInputScaler(t *testing.T) {
 	}
 	if rc := run([]string{"v2-send", "--addr", srv2.Addr(), "--op", "policy", "--float-input", strings.Join(f64, ","), "--scaler", v2Sc, "--weights", v2W}); rc != 0 {
 		t.Fatalf("v2-send --op policy --float-input --scaler failed rc=%d", rc)
+	}
+}
+
+func TestCLIKeygenAndV2ExtractPcap(t *testing.T) {
+	tmp := t.TempDir()
+	keyPath := filepath.Join(tmp, "swarm.key")
+	if rc := run([]string{"keygen"}); rc != 2 {
+		t.Fatalf("keygen without flags: got rc=%d want 2", rc)
+	}
+	if rc := run([]string{"keygen", "--out", keyPath}); rc != 0 {
+		t.Fatalf("keygen --out failed rc=%d", rc)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(keyPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 key mode, got %04o", info.Mode().Perm())
+		}
+	}
+	// Refuses overwrite without --force, succeeds with --force
+	if rc := run([]string{"keygen", "--out", keyPath}); rc != 1 {
+		t.Fatalf("expected overwrite refusal rc=1, got %d", rc)
+	}
+	if rc := run([]string{"keygen", "--out", keyPath, "--force"}); rc != 0 {
+		t.Fatalf("keygen --force failed rc=%d", rc)
+	}
+
+	// Build a minimal classic libpcap file with 2 distinct flows and extract -> train.
+	var pcap bytes.Buffer
+	var ghdr [24]byte
+	binary.LittleEndian.PutUint32(ghdr[0:4], 0xa1b2c3d4)
+	binary.LittleEndian.PutUint16(ghdr[4:6], 2)
+	binary.LittleEndian.PutUint16(ghdr[6:8], 4)
+	binary.LittleEndian.PutUint32(ghdr[16:20], 65535)
+	binary.LittleEndian.PutUint32(ghdr[20:24], 1) // Ethernet
+	pcap.Write(ghdr[:])
+
+	writeRec := func(sec, usec uint32, srcIP net.IP, proto byte, dport uint16, plen int) {
+		var pkt bytes.Buffer
+		pkt.Write([]byte{0x02, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 0, 1, 0x08, 0x00})
+		ip := make([]byte, 20)
+		ip[0] = 0x45
+		binary.BigEndian.PutUint16(ip[2:4], uint16(20+8+plen))
+		ip[8] = 64
+		ip[9] = proto
+		copy(ip[12:16], srcIP.To4())
+		copy(ip[16:20], net.IPv4(10, 0, 0, 1).To4())
+		pkt.Write(ip)
+		l4 := make([]byte, 8+plen)
+		binary.BigEndian.PutUint16(l4[2:4], dport)
+		pkt.Write(l4)
+		raw := pkt.Bytes()
+		var rh [16]byte
+		binary.LittleEndian.PutUint32(rh[0:4], sec)
+		binary.LittleEndian.PutUint32(rh[4:8], usec)
+		binary.LittleEndian.PutUint32(rh[8:12], uint32(len(raw)))
+		binary.LittleEndian.PutUint32(rh[12:16], uint32(len(raw)))
+		pcap.Write(rh[:])
+		pcap.Write(raw)
+	}
+	for i := 0; i < 8; i++ {
+		writeRec(1700000000, uint32(i*40000), net.IPv4(10, 2, 0, 1), 1, 0, 56)
+		writeRec(1700000001, uint32(i*150), net.IPv4(10, 2, 0, 2), 17, uint16(2000+i), 16)
+	}
+	pcapPath := filepath.Join(tmp, "sample.pcap")
+	if err := os.WriteFile(pcapPath, pcap.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	csvOut := filepath.Join(tmp, "extracted.csv")
+	if rc := run([]string{"v2-extract-pcap", "--in", pcapPath, "--out", csvOut, "--ip-labels", "10.2.0.1=benign_web,10.2.0.2=port_scan", "--stride", "4", "--min-packets", "4"}); rc != 0 {
+		t.Fatalf("v2-extract-pcap failed rc=%d", rc)
+	}
+	modelOut := filepath.Join(tmp, "pcap_model.json")
+	if rc := run([]string{"v2-train", "--dataset", csvOut, "--epochs", "10", "--out-weights", modelOut, "--out-samples", ""}); rc != 0 {
+		t.Fatalf("v2-train on pcap-extracted CSV failed rc=%d", rc)
 	}
 }
