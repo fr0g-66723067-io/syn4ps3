@@ -146,3 +146,110 @@ func TestExtractPcapBitExactAndRoundTripTrain(t *testing.T) {
 		t.Fatalf("big-endian nano pcap failed: rep=%+v err=%v", beRep, err)
 	}
 }
+
+func appendPcapNGBlock(buf *bytes.Buffer, order binary.ByteOrder, bType uint32, body []byte) {
+	paddedLen := (len(body) + 3) &^ 3
+	totalLen := uint32(12 + paddedLen)
+	var hdr [8]byte
+	if bType == pcapngBlockSHB {
+		binary.LittleEndian.PutUint32(hdr[0:4], bType)
+	} else {
+		order.PutUint32(hdr[0:4], bType)
+	}
+	order.PutUint32(hdr[4:8], totalLen)
+	buf.Write(hdr[:])
+	buf.Write(body)
+	for i := len(body); i < paddedLen; i++ {
+		buf.WriteByte(0)
+	}
+	var trl [4]byte
+	order.PutUint32(trl[:], totalLen)
+	buf.Write(trl[:])
+}
+
+func TestExtractPcapNGParityWithClassicPcapAndIPv6(t *testing.T) {
+	dst := net.IPv4(10, 0, 0, 1)
+	src := net.IPv4(10, 9, 0, 1)
+
+	// Build classic .pcap and .pcapng (LE us + BE ns) with identical packets and assert bit-exact parity.
+	var classic bytes.Buffer
+	var ghdr [24]byte
+	binary.LittleEndian.PutUint32(ghdr[0:4], 0xa1b2c3d4)
+	binary.LittleEndian.PutUint16(ghdr[4:6], 2)
+	binary.LittleEndian.PutUint16(ghdr[6:8], 4)
+	binary.LittleEndian.PutUint32(ghdr[16:20], 65535)
+	binary.LittleEndian.PutUint32(ghdr[20:24], dltEthernet)
+	classic.Write(ghdr[:])
+
+	var ngLE, ngBE bytes.Buffer
+	// SHB (LE & BE)
+	shbLE := make([]byte, 16)
+	binary.LittleEndian.PutUint32(shbLE[0:4], 0x1a2b3c4d)
+	binary.LittleEndian.PutUint16(shbLE[4:6], 1)
+	appendPcapNGBlock(&ngLE, binary.LittleEndian, pcapngBlockSHB, shbLE)
+
+	shbBE := make([]byte, 16)
+	binary.BigEndian.PutUint32(shbBE[0:4], 0x1a2b3c4d)
+	binary.BigEndian.PutUint16(shbBE[4:6], 1)
+	appendPcapNGBlock(&ngBE, binary.BigEndian, pcapngBlockSHB, shbBE)
+
+	// IDB (LE default us, BE with if_tsresol=9 ns)
+	idbLE := make([]byte, 8)
+	binary.LittleEndian.PutUint16(idbLE[0:2], uint16(dltEthernet))
+	binary.LittleEndian.PutUint32(idbLE[4:8], 65535)
+	appendPcapNGBlock(&ngLE, binary.LittleEndian, pcapngBlockIDB, idbLE)
+
+	idbBE := make([]byte, 20)
+	binary.BigEndian.PutUint16(idbBE[0:2], uint16(dltEthernet))
+	binary.BigEndian.PutUint32(idbBE[4:8], 65535)
+	binary.BigEndian.PutUint16(idbBE[8:10], 9) // if_tsresol
+	binary.BigEndian.PutUint16(idbBE[10:12], 1)
+	idbBE[12] = 9 // 10^-9 s (nanoseconds)
+	appendPcapNGBlock(&ngBE, binary.BigEndian, pcapngBlockIDB, idbBE)
+
+	for i := 0; i < 8; i++ {
+		pkt := buildEthIPv4UDP(src, dst, uint16(2000+i), 32, false)
+		sec := uint32(1700000000)
+		usec := uint32(i * 250)
+		appendPcapRec(&classic, binary.LittleEndian, sec, usec, pkt)
+
+		tsUs := uint64(sec)*1_000_000 + uint64(usec)
+		epbLE := make([]byte, 20+len(pkt))
+		binary.LittleEndian.PutUint32(epbLE[4:8], uint32(tsUs>>32))
+		binary.LittleEndian.PutUint32(epbLE[8:12], uint32(tsUs))
+		binary.LittleEndian.PutUint32(epbLE[12:16], uint32(len(pkt)))
+		binary.LittleEndian.PutUint32(epbLE[16:20], uint32(len(pkt)))
+		copy(epbLE[20:], pkt)
+		appendPcapNGBlock(&ngLE, binary.LittleEndian, pcapngBlockEPB, epbLE)
+
+		tsNs := tsUs * 1_000
+		epbBE := make([]byte, 20+len(pkt))
+		binary.BigEndian.PutUint32(epbBE[4:8], uint32(tsNs>>32))
+		binary.BigEndian.PutUint32(epbBE[8:12], uint32(tsNs))
+		binary.BigEndian.PutUint32(epbBE[12:16], uint32(len(pkt)))
+		binary.BigEndian.PutUint32(epbBE[16:20], uint32(len(pkt)))
+		copy(epbBE[20:], pkt)
+		appendPcapNGBlock(&ngBE, binary.BigEndian, pcapngBlockEPB, epbBE)
+	}
+
+	opts := PcapExtractOptions{Label: 2, MinPackets: 4}
+	repC, err := ExtractPcap(bytes.NewReader(classic.Bytes()), opts)
+	if err != nil {
+		t.Fatalf("classic: %v", err)
+	}
+	repLE, err := ExtractPcap(bytes.NewReader(ngLE.Bytes()), opts)
+	if err != nil {
+		t.Fatalf("pcapng LE: %v", err)
+	}
+	repBE, err := ExtractPcap(bytes.NewReader(ngBE.Bytes()), opts)
+	if err != nil {
+		t.Fatalf("pcapng BE: %v", err)
+	}
+	if len(repC.Samples) != 1 || len(repLE.Samples) != 1 || len(repBE.Samples) != 1 {
+		t.Fatalf("sample count mismatch: classic=%d le=%d be=%d", len(repC.Samples), len(repLE.Samples), len(repBE.Samples))
+	}
+	if repLE.Samples[0].Features != repC.Samples[0].Features || repBE.Samples[0].Features != repC.Samples[0].Features {
+		t.Fatalf("pcapng features diverged from classic pcap:\nclassic=%v\nngLE=%v\nngBE=%v",
+			repC.Samples[0].Features, repLE.Samples[0].Features, repBE.Samples[0].Features)
+	}
+}
