@@ -11,7 +11,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/client"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
@@ -140,15 +139,15 @@ type KernelForwardReport struct {
 
 // NodePluginTelemetryReport captures live in-kernel plugin telemetry and active model state.
 type NodePluginTelemetryReport struct {
-	Node          string                       `json:"node"`
-	ActiveSlot    uint8                        `json:"active_slot"`
-	ConfThreshold uint8                        `json:"conf_threshold"`
-	InlineEnforce bool                         `json:"inline_enforce"`
-	UpdateSeq     uint32                       `json:"update_seq"`
-	MicroUpdates  uint32                       `json:"micro_updates"`
-	Slots         []synbpf.PluginSlotTelemetry `json:"slots"`
-	TotalRTTUS    int64                        `json:"total_rtt_us"`
-	Error         string                       `json:"error,omitempty"`
+	Node          string                     `json:"node"`
+	ActiveSlot    uint8                      `json:"active_slot"`
+	ConfThreshold uint8                      `json:"conf_threshold"`
+	InlineEnforce bool                       `json:"inline_enforce"`
+	UpdateSeq     uint32                     `json:"update_seq"`
+	MicroUpdates  uint32                     `json:"micro_updates"`
+	Slots         []wire.PluginSlotTelemetry `json:"slots"`
+	TotalRTTUS    int64                      `json:"total_rtt_us"`
+	Error         string                     `json:"error,omitempty"`
 }
 
 // NodeAdaptReport captures the outcome of a closed-loop adaptation config or coordinated micro-update.
@@ -1020,7 +1019,7 @@ func (c *Coordinator) PluginTelemetry(targets []string) ([]NodePluginTelemetryRe
 					if raw[off+1] == 0 && binary.BigEndian.Uint32(raw[off+4:off+8]) == 0 {
 						continue
 					}
-					tr.Slots = append(tr.Slots, synbpf.PluginSlotTelemetry{
+					tr.Slots = append(tr.Slots, wire.PluginSlotTelemetry{
 						Slot:        raw[off+0],
 						Active:      raw[off+1] != 0,
 						EWMAScore:   uint32(raw[off+2]),

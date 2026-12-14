@@ -6,10 +6,10 @@ import (
 	"net"
 	"time"
 
-	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/client"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/server"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/swarm"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
 // Client, server, and swarm coordinator types.
@@ -33,7 +33,7 @@ type (
 	LatentRelayReport         = swarm.LatentRelayReport
 	KernelForwardReport       = swarm.KernelForwardReport
 	PluginExecReport          = swarm.PluginExecReport
-	PluginSlotTelemetry       = synbpf.PluginSlotTelemetry
+	PluginSlotTelemetry       = wire.PluginSlotTelemetry
 	NodeKVDigestReport        = swarm.NodeKVDigestReport
 	NodeLockReport            = swarm.NodeLockReport
 	NodePluginTelemetryReport = swarm.NodePluginTelemetryReport

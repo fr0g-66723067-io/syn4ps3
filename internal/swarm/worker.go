@@ -19,7 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
@@ -39,7 +38,7 @@ type Worker struct {
 	nodeID          string
 	rootDir         string
 	root            *os.Root
-	runner          *synbpf.V2Runner
+	runner          Runner
 	k0, k1          uint64
 	mesh            *KVMesh
 	autoAdapt       bool
@@ -58,13 +57,13 @@ type Worker struct {
 }
 
 // NewWorker constructs a local-only Worker (single-node KV/lock mesh, no peer sync socket).
-func NewWorker(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 uint64) (*Worker, error) {
+func NewWorker(nodeID, rootDir string, runner Runner, k0, k1 uint64) (*Worker, error) {
 	return NewWorkerWithMesh(nodeID, rootDir, runner, k0, k1, "", nil, false)
 }
 
 // NewWorkerWithMesh constructs a Worker wired into a peer-to-peer binary SYNK replication &
 // distributed locking mesh with optional background plugin-to-model autonomous adaptation.
-func NewWorkerWithMesh(nodeID, rootDir string, runner *synbpf.V2Runner, k0, k1 uint64, syncListen string, peers []PeerSyncEndpoint, autoAdapt bool) (*Worker, error) {
+func NewWorkerWithMesh(nodeID, rootDir string, runner Runner, k0, k1 uint64, syncListen string, peers []PeerSyncEndpoint, autoAdapt bool) (*Worker, error) {
 	if rootDir == "" {
 		return nil, fmt.Errorf("sandbox root directory must not be empty")
 	}
@@ -217,7 +216,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 
 	// Bounded worker pool prevents slow mesh ops (lock acquire / blob sync) from stalling ringbuf drains.
-	evCh := make(chan synbpf.SwarmEvent, 64)
+	evCh := make(chan wire.SwarmEvent, 64)
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
@@ -241,7 +240,7 @@ func (w *Worker) Run(ctx context.Context) error {
 		}()
 	}
 
-	err := w.runner.WatchSwarmEvents(runCtx, func(ev synbpf.SwarmEvent) bool {
+	err := w.runner.WatchSwarmEvents(runCtx, func(ev wire.SwarmEvent) bool {
 		select {
 		case evCh <- ev:
 		case <-runCtx.Done():
@@ -263,7 +262,7 @@ func (w *Worker) runFwdFallbackLoop(ctx context.Context) {
 	}
 	defer sock.Close()
 
-	_ = w.runner.WatchFwdFallbacks(ctx, func(ev synbpf.FwdFallbackEvent) bool {
+	_ = w.runner.WatchFwdFallbacks(ctx, func(ev wire.FwdFallbackEvent) bool {
 		if ev.DstIP != nil && ev.DstPort != 0 && len(ev.Frame) == wire.V2FrameSize {
 			_ = sock.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 			_, _ = sock.WriteToUDP(ev.Frame, &net.UDPAddr{IP: ev.DstIP, Port: int(ev.DstPort)})
@@ -375,12 +374,12 @@ func (w *Worker) sendResult(dstIP net.IP, replyPort uint16, res wire.SwarmResult
 }
 
 // Execute runs the binary action class decoded by the XDP neural router using a background context.
-func (w *Worker) Execute(ev synbpf.SwarmEvent) wire.SwarmResult {
+func (w *Worker) Execute(ev wire.SwarmEvent) wire.SwarmResult {
 	return w.ExecuteContext(context.Background(), ev)
 }
 
 // ExecuteContext runs the binary action class decoded by the XDP neural router honoring ctx cancellation.
-func (w *Worker) ExecuteContext(ctx context.Context, ev synbpf.SwarmEvent) wire.SwarmResult {
+func (w *Worker) ExecuteContext(ctx context.Context, ev wire.SwarmEvent) wire.SwarmResult {
 	res := wire.SwarmResult{
 		TaskSeq:    ev.TaskSeq,
 		Action:     ev.PredClass,
