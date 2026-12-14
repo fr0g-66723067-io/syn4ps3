@@ -9,12 +9,14 @@ This guide documents all **30 CLI subcommands**, all **14 MCP JSON-RPC 2.0 tools
 - **Go Toolchain**: `go` `1.27.3+` (`CGO_ENABLED=0` builds run on Linux, macOS, and Windows using committed CO-RE eBPF objects).
 - **Linux XDP Runtime**: Linux `5.8+` (v1 `BPF_MAP_TYPE_RINGBUF`) / Linux `5.17+` (v2 `bpf_loop` & plugins) with `CONFIG_DEBUG_INFO_BTF=y` (`/sys/kernel/btf/vmlinux`) and `CAP_BPF` + `CAP_NET_ADMIN` (tested and benchmarked on Linux `7.0`).
 - **eBPF Regeneration & Netns Suites (Linux)**: `clang` (with BPF target), `bpftool`, `iproute2` (`ip`, `tc`), `python3`, `util-linux` (`mountpoint`), and `kmod` (`modprobe netdevsim`). No external `libbpf-dev` package is required (`bpf/bpf_compat.h` + `bpf/vmlinux.h` are self-contained).
+- **Optional Python Export Environment (`.venv`)**: `tools/export_weights.py` needs only stdlib Python 3 for `--demo` and `.json` exports. For PyTorch (`.pt`/`.pth`) and NumPy (`.npz`) checkpoints, run `make python-env` (or `uv venv .venv && uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r tools/requirements-export.txt` / `python3 -m venv .venv && .venv/bin/pip install -r tools/requirements-export.txt`) to install CPU-only `torch` and `numpy`, then invoke `.venv/bin/python tools/export_weights.py ...` and verify with `.venv/bin/python -m unittest -v tools/test_export_weights.py`.
 
 ```bash
 make build          # builds bin/syn4ps3 using committed CO-RE .o (no Clang needed)
 make generate       # dumps bpf/vmlinux.h and runs go generate ./internal/bpf (v1/v2/plugins)
 make train          # trains & quantizes v1 4-class MLP -> testdata/weights_trained.json
 make v2-train       # trains & quantizes v2 8-class, flow-calibrated, and swarm latent-router MLPs
+make python-env     # creates .venv with CPU-only torch + numpy for tools/export_weights.py (.pt/.npz)
 make verify-static  # Clang Static Analyzer + UBSan/ASan (v1+v2) + unprivileged static ELF audit
 make verify         # verify-static + privileged Linux kernel verifier proof (14 progs)
 make release-gate   # format check, cross-OS vet, unit tests (-race), tag-check tests

@@ -13,3 +13,6 @@ coverage.out
 *.tmp
 *~
 .DS_Store
+.venv/
+__pycache__/
+*.py[cod]

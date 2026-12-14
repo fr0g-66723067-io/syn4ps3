@@ -1,0 +1,14 @@
+# Optional Python dependencies for exporting PyTorch (.pt/.pth) and NumPy (.npz)
+# weights via tools/export_weights.py. Not required for --demo, JSON exports, or
+# building/running the Go/XDP syn4ps3 binary.
+#
+# Install with uv (recommended):
+#   uv venv .venv
+#   uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r tools/requirements-export.txt
+#
+# Or with standard Python venv + pip:
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r tools/requirements-export.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+numpy>=2.0
+torch>=2.4

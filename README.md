@@ -33,6 +33,23 @@ go build -o bin/syn4ps3 ./cmd/syn4ps3
 
 To regenerate eBPF bytecode from `bpf/*.c` on Linux, install `clang` (with BPF target) and `bpftool` and run `make generate`.
 
+### Optional Python export environment (`torch` + `numpy`)
+
+`tools/export_weights.py` uses only the Python 3 standard library for `--demo` and JSON exports. To export PyTorch (`.pt`/`.pth`) or NumPy (`.npz`) checkpoints, create an isolated CPU-only `.venv` with `uv` (recommended) or standard `venv` + `pip` using [tools/requirements-export.txt](tools/requirements-export.txt):
+
+```bash
+# Quick setup (uses uv if installed, otherwise python3 -m venv + pip)
+make python-env
+
+# Or manually with uv (CPU-only PyTorch wheels, ~200 MiB):
+uv venv .venv
+uv pip install --python .venv/bin/python --index-strategy unsafe-best-match -r tools/requirements-export.txt
+
+# Or manually with standard Python venv + pip:
+python3 -m venv .venv
+.venv/bin/pip install -r tools/requirements-export.txt
+```
+
 ## Platform & Kernel Matrix
 
 | Target | Build & CLI Clients / `serve-udp` / `mcp-serve` / Static `verify` | Linux XDP / eBPF Runtime | Status |
@@ -70,9 +87,17 @@ Train v1 (`16 -> 8 -> 4`) or v2 (`64 -> 32 -> 16 -> 8`) XDP models on your own l
   --dataset ./my_flows.csv --scale zscore --split 0.8 \
   --out-weights ./my_v2_xdp.json --out-scaler ./my_scaler.json
 
-# Export float64 weights (PyTorch .pt/.pth, NumPy .npz, JSON, or built-in --demo) and quantize for XDP
+# Export float64 weights via the built-in --demo (stdlib only) and quantize for XDP
 python3 tools/export_weights.py --demo --arch v2 --out /tmp/v2_float.json --demo-calib /tmp/v2_calib.csv
 ./bin/syn4ps3 v2-quantize --in /tmp/v2_float.json --calib /tmp/v2_calib.csv --out-weights /tmp/v2_xdp.json
+
+# Export a PyTorch state_dict (.pt/.pth) or NumPy archive (.npz) using .venv
+.venv/bin/python tools/export_weights.py --arch v2 --in ./model.pt --out /tmp/torch_v2_float.json
+./bin/syn4ps3 v2-quantize --in /tmp/torch_v2_float.json --calib ./my_calib.csv --out-weights ./torch_v2_xdp.json
+
+.venv/bin/python tools/export_weights.py --arch v2 --in ./model.npz --out /tmp/npz_v2_float.json \
+  --keys w1=L1_W,b1=L1_b,w2=L2_W,b2=L2_b,w3=L3_W,b3=L3_b --transpose --no-gelu --no-residual
+./bin/syn4ps3 v2-quantize --in /tmp/npz_v2_float.json --calib ./my_calib.csv --out-weights ./npz_v2_xdp.json
 ```
 
 ### Go SDK (`pkg/syn4ps3`)
