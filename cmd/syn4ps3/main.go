@@ -102,6 +102,24 @@ func run(args []string) int {
 		err = cmdV2Adapt(args[1:])
 	case "v2-bench":
 		err = cmdV2Bench(args[1:])
+	case "sys-train":
+		err = cmdSysTrain(args[1:])
+	case "sys-serve":
+		err = cmdSysServe(args[1:])
+	case "sys-record":
+		err = cmdSysRecord(args[1:])
+	case "sys-watch":
+		err = cmdSysWatch(args[1:])
+	case "sys-procs":
+		err = cmdSysProcs(args[1:])
+	case "sys-stats":
+		err = cmdSysStats(args[1:])
+	case "sys-swap":
+		err = cmdSysSwap(args[1:])
+	case "sys-policy":
+		err = cmdSysPolicy(args[1:])
+	case "sys-allowlist":
+		err = cmdSysAllowlist(args[1:])
 	case "swarm-node":
 		err = cmdSwarmNode(args[1:])
 	case "swarm-exec":
@@ -163,6 +181,17 @@ v2 Tail-Call ML Engine (64->32->16->8 residual GELU MLP):
   v2-watch       Stream pinned v2 ringbuf telemetry events
   v2-adapt       Run closed-loop ringbuf -> SipHash weight-delta controller
   v2-bench       Benchmark v2 single/batched inference throughput
+
+sys Host/Kernel-Event Engine (64->32->16->8 CO-RE tracepoint/fentry/LSM):
+  sys-train      Train and quantize the sys host-event model (synthetic or --dataset)
+  sys-serve      Attach system-wide sys behavioral tracer/enforcer with metrics
+  sys-record     Record live sys feature samples to CSV/JSONL for retraining
+  sys-watch      Stream pinned sys ringbuf telemetry events
+  sys-procs      List tracked sys processes sorted by event count
+  sys-stats      Read pinned sys per-CPU counters and runtime state
+  sys-swap       Atomically hot-swap a pinned sys model slot (0..3)
+  sys-policy     Update pinned sys enforcement policy live (e.g. --enforce audit)
+  sys-allowlist  Manage sys PID/cgroup/comm allowlists (add|del|list)
 
 Swarm & MCP:
   swarm-node     Run an XDP-backed sandboxed swarm worker + KVMesh node
@@ -827,12 +856,17 @@ func cmdVerify(args []string) error {
 	if err != nil {
 		return err
 	}
+	repSys, err := synbpf.VerifySysAll()
+	if err != nil {
+		return err
+	}
 	if *asJSON {
 		out := struct {
 			V1      synbpf.VerifyReport `json:"v1"`
 			V2      synbpf.VerifyReport `json:"v2"`
 			Plugins synbpf.VerifyReport `json:"plugins"`
-		}{V1: repV1, V2: repV2, Plugins: repPlug}
+			Sys     synbpf.VerifyReport `json:"sys"`
+		}{V1: repV1, V2: repV2, Plugins: repPlug, Sys: repSys}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(out)
@@ -853,6 +887,7 @@ func cmdVerify(args []string) error {
 	printRep("v1", repV1)
 	printRep("v2", repV2)
 	printRep("plugins", repPlug)
+	printRep("sys", repSys)
 	return nil
 }
 

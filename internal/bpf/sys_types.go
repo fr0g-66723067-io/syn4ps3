@@ -38,6 +38,7 @@ const (
 const (
 	SysFlagAuditAll       uint32 = 1 << 0
 	SysFlagRecordFeatures uint32 = 1 << 1
+	SysFlagLSMAttached    uint32 = 1 << 2
 )
 
 // Hook IDs (SYS_HOOK_*).

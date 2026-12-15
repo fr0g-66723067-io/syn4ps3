@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/swarm"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
@@ -104,7 +105,7 @@ func TestMCPJSONRPC2ComplianceAndNegotiation(t *testing.T) {
 			t.Fatalf("read-only tools/list unexpected: %s", listBytes)
 		}
 	}
-	// With AllowMutations=true, all 14 tools (including swarm_blob_sync) are advertised.
+	// With AllowMutations=true, all 18 tools (including swarm_blob_sync and sys_policy_set) are advertised.
 	srvMut := NewServerWithOptions(coord, ServerOptions{AllowMutations: true, AuditLog: &audit})
 	mutResps := runRPC(t, srvMut, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n")
 	mutBytes, _ := json.Marshal(mutResps[0].Result)
@@ -172,5 +173,400 @@ func TestMCPRequireInitAndMaxLineCap(t *testing.T) {
 	resps2 := runRPC(t, srv, oversized+followUp)
 	if len(resps2) != 2 || resps2[0].Error == nil || resps2[0].Error.Code != -32600 || resps2[1].Error != nil {
 		t.Fatalf("expected -32600 then ok ping, got %+v", resps2)
+	}
+}
+
+func callToolRPC(t *testing.T, srv *Server, id int, name string, args map[string]any) rpcResponse {
+	t.Helper()
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": name, "arguments": args},
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resps := runRPC(t, srv, string(raw)+"\n")
+	if len(resps) != 1 {
+		t.Fatalf("expected 1 response, got %d", len(resps))
+	}
+	return resps[0]
+}
+
+func toolResultText(t *testing.T, r rpcResponse) string {
+	t.Helper()
+	if r.Error != nil {
+		t.Fatalf("unexpected rpc error: %+v", r.Error)
+	}
+	m, ok := r.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected result type %T", r.Result)
+	}
+	if isErr, _ := m["isError"].(bool); isErr {
+		t.Fatalf("tool returned isError: %v", m)
+	}
+	content, ok := m["content"].([]any)
+	if !ok || len(content) == 0 {
+		t.Fatalf("unexpected content: %v", m)
+	}
+	first, _ := content[0].(map[string]any)
+	text, _ := first["text"].(string)
+	return text
+}
+
+func toolIsError(t *testing.T, r rpcResponse) string {
+	t.Helper()
+	if r.Error != nil {
+		return r.Error.Message
+	}
+	m, ok := r.Result.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if isErr, _ := m["isError"].(bool); !isErr {
+		return ""
+	}
+	content, _ := m["content"].([]any)
+	if len(content) == 0 {
+		return ""
+	}
+	first, _ := content[0].(map[string]any)
+	text, _ := first["text"].(string)
+	return text
+}
+
+func TestMCPToolCatalogIncludesSysTools(t *testing.T) {
+	coord := newTestCoord(t)
+	var audit bytes.Buffer
+	srv := NewServerWithOptions(coord, ServerOptions{AllowMutations: true, AuditLog: &audit})
+	resps := runRPC(t, srv, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n")
+	if len(resps) != 1 || resps[0].Error != nil {
+		t.Fatalf("tools/list failed: %+v", resps)
+	}
+	raw, _ := json.Marshal(resps[0].Result)
+	var parsed struct {
+		Tools []toolSpec `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatal(err)
+	}
+	if len(parsed.Tools) != 18 {
+		t.Fatalf("expected 18 tools with AllowMutations, got %d", len(parsed.Tools))
+	}
+	names := make(map[string]bool, len(parsed.Tools))
+	for _, tool := range parsed.Tools {
+		names[tool.Name] = true
+	}
+	for _, want := range []string{"sys_stats", "sys_procs", "sys_policy_set", "sys_allowlist"} {
+		if !names[want] {
+			t.Fatalf("missing tool %q in catalog", want)
+		}
+	}
+
+	// Default read-only server hides always-mutating sys_policy_set.
+	ro := NewServerWithOptions(coord, ServerOptions{AuditLog: &audit})
+	roResps := runRPC(t, ro, `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n")
+	roRaw, _ := json.Marshal(roResps[0].Result)
+	if strings.Contains(string(roRaw), `"sys_policy_set"`) {
+		t.Fatalf("read-only tools/list must not advertise sys_policy_set: %s", roRaw)
+	}
+	if !strings.Contains(string(roRaw), `"sys_stats"`) || !strings.Contains(string(roRaw), `"sys_procs"`) || !strings.Contains(string(roRaw), `"sys_allowlist"`) {
+		t.Fatalf("read-only tools/list missing sys read tools: %s", roRaw)
+	}
+}
+
+func TestMCPSysStatsAndProcs(t *testing.T) {
+	coord := newTestCoord(t)
+	var audit bytes.Buffer
+	srv := NewServerWithOptions(coord, ServerOptions{AuditLog: &audit})
+	statsDir := ""
+	srv.sys.readStats = func(pinDir string) (bpf.SysStats, error) {
+		statsDir = pinDir
+		return bpf.SysStats{EventsTotal: 42, EvalCount: 7, EnforceMode: "audit", LSMAttached: false}, nil
+	}
+	srv.sys.readProcs = func(pinDir string) ([]bpf.SysProcEntry, error) {
+		return []bpf.SysProcEntry{
+			{TGID: 1, Comm: "init"},
+			{TGID: 2, Comm: "bash"},
+			{TGID: 3, Comm: "python"},
+			{TGID: 4, Comm: "curl"},
+		}, nil
+	}
+
+	r := callToolRPC(t, srv, 1, "sys_stats", map[string]any{})
+	text := toolResultText(t, r)
+	if statsDir != defaultSysPinDir {
+		t.Fatalf("expected default pin dir %q, got %q", defaultSysPinDir, statsDir)
+	}
+	if !strings.Contains(text, `"events_total":42`) || !strings.Contains(text, `"enforce_mode":"audit"`) {
+		t.Fatalf("unexpected sys_stats result: %s", text)
+	}
+
+	// Default limit 50 returns all 4 procs.
+	r = callToolRPC(t, srv, 2, "sys_procs", map[string]any{})
+	text = toolResultText(t, r)
+	var procsResp struct {
+		Total int                `json:"total"`
+		Limit int                `json:"limit"`
+		Procs []bpf.SysProcEntry `json:"procs"`
+	}
+	if err := json.Unmarshal([]byte(text), &procsResp); err != nil {
+		t.Fatalf("decode sys_procs: %v (%s)", err, text)
+	}
+	if procsResp.Total != 4 || procsResp.Limit != 50 || len(procsResp.Procs) != 4 {
+		t.Fatalf("unexpected default sys_procs: %+v", procsResp)
+	}
+
+	// Explicit limit truncates while reporting total.
+	r = callToolRPC(t, srv, 3, "sys_procs", map[string]any{"limit": 2})
+	text = toolResultText(t, r)
+	if err := json.Unmarshal([]byte(text), &procsResp); err != nil {
+		t.Fatalf("decode limited sys_procs: %v", err)
+	}
+	if procsResp.Total != 4 || procsResp.Limit != 2 || len(procsResp.Procs) != 2 || procsResp.Procs[0].TGID != 1 {
+		t.Fatalf("unexpected limited sys_procs: %+v", procsResp)
+	}
+
+	// Limit bounds enforcement.
+	r = callToolRPC(t, srv, 4, "sys_procs", map[string]any{"limit": 257})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for limit 257, got %+v", r)
+	}
+
+	// pin_dir validation: arbitrary or different paths are rejected.
+	r = callToolRPC(t, srv, 5, "sys_stats", map[string]any{"pin_dir": "/etc"})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for pin_dir outside /sys/fs/bpf, got %+v", r)
+	}
+	r = callToolRPC(t, srv, 6, "sys_stats", map[string]any{"pin_dir": "/sys/fs/bpf/other"})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for pin_dir not matching config, got %+v", r)
+	}
+	r = callToolRPC(t, srv, 7, "sys_stats", map[string]any{"pin_dir": "/sys/fs/bpf/syn4ps3_sys"})
+	if text := toolResultText(t, r); !strings.Contains(text, `"events_total":42`) {
+		t.Fatalf("expected matching pin_dir to succeed: %s", text)
+	}
+
+	// Custom configured pin dir is used and must be under /sys/fs/bpf.
+	custom := NewServerWithOptions(coord, ServerOptions{
+		AuditLog:  &audit,
+		SysPinDir: "/sys/fs/bpf/custom_sys",
+	})
+	custom.sys.readStats = func(pinDir string) (bpf.SysStats, error) {
+		statsDir = pinDir
+		return bpf.SysStats{EventsTotal: 99}, nil
+	}
+	r = callToolRPC(t, custom, 8, "sys_stats", map[string]any{})
+	toolResultText(t, r)
+	if statsDir != "/sys/fs/bpf/custom_sys" {
+		t.Fatalf("custom pin dir not used: %q", statsDir)
+	}
+	r = callToolRPC(t, custom, 9, "sys_stats", map[string]any{"pin_dir": "/sys/fs/bpf/custom_sys/../evil"})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for traversal pin_dir, got %+v", r)
+	}
+
+	bad := NewServerWithOptions(coord, ServerOptions{AuditLog: &audit, SysPinDir: "/tmp/evil"})
+	r = callToolRPC(t, bad, 10, "sys_stats", map[string]any{})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for configured pin dir outside /sys/fs/bpf, got %+v", r)
+	}
+}
+
+func TestMCPSysPolicySetPolicyEnforcement(t *testing.T) {
+	coord := newTestCoord(t)
+	var audit bytes.Buffer
+	ro := NewServerWithOptions(coord, ServerOptions{AuditLog: &audit})
+
+	// Default read-only mode blocks struct updates.
+	r := callToolRPC(t, ro, 1, "sys_policy_set", map[string]any{"enforce_mode": "lsm"})
+	msg := toolIsError(t, r)
+	if !strings.Contains(msg, "allow-mutations") {
+		t.Fatalf("expected read-only denial mentioning allow-mutations, got %q (%+v)", msg, r)
+	}
+
+	// Allowed mutation updates only the requested fields and preserves the rest.
+	var auditMut bytes.Buffer
+	srv := NewServerWithOptions(coord, ServerOptions{AllowMutations: true, AuditLog: &auditMut})
+	stored := bpf.SysCtrl{
+		ActiveSlot:    3,
+		PolicyMask:    1,
+		ActiveModelID: 2,
+		EnforceMode:   bpf.SysEnforceAudit,
+		EvalStride:    1,
+		ConfThreshold: 100,
+	}
+	var gotModel uint8
+	var gotPin string
+	srv.sys.readCtrl = func(pinDir string, modelID uint8) (bpf.SysCtrl, error) {
+		if modelID != 1 {
+			t.Fatalf("unexpected model_id %d", modelID)
+		}
+		gotModel = modelID
+		gotPin = pinDir
+		return stored, nil
+	}
+	srv.sys.setCtrl = func(pinDir string, modelID uint8, ctrl bpf.SysCtrl) error {
+		if pinDir != defaultSysPinDir {
+			t.Fatalf("unexpected pin dir %q", pinDir)
+		}
+		stored = ctrl
+		return nil
+	}
+	r = callToolRPC(t, srv, 2, "sys_policy_set", map[string]any{
+		"model_id":       1,
+		"enforce_mode":   "signal-stop",
+		"policy_mask":    7,
+		"conf_threshold": 180,
+		"eval_stride":    4,
+	})
+	text := toolResultText(t, r)
+	if gotModel != 1 || gotPin != defaultSysPinDir {
+		t.Fatalf("readCtrl not invoked as expected: model=%d pin=%q", gotModel, gotPin)
+	}
+	if stored.EnforceMode != bpf.SysEnforceSigStop || stored.PolicyMask != 7 ||
+		stored.ConfThreshold != 180 || stored.EvalStride != 4 {
+		t.Fatalf("ctrl not updated correctly: %+v", stored)
+	}
+	if stored.ActiveSlot != 3 || stored.ActiveModelID != 2 {
+		t.Fatalf("untouched ctrl fields were overwritten: %+v", stored)
+	}
+	if !strings.Contains(text, `"enforce_mode":2`) && !strings.Contains(text, `"enforce_mode":"sigstop"`) {
+		// SysCtrl JSON encodes EnforceMode as uint8; ensure result carries updated ctrl.
+		t.Fatalf("unexpected sys_policy_set result: %s", text)
+	}
+	if !strings.Contains(auditMut.String(), `"target":"sys_policy_set"`) || !strings.Contains(auditMut.String(), `"status":"ok"`) {
+		t.Fatalf("expected JSON audit entry for sys_policy_set, got: %s", auditMut.String())
+	}
+
+	// No fields -> invalid params.
+	r = callToolRPC(t, srv, 3, "sys_policy_set", map[string]any{"model_id": 0})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 with no fields, got %+v", r)
+	}
+	// Invalid mode / bounds -> invalid params.
+	r = callToolRPC(t, srv, 4, "sys_policy_set", map[string]any{"enforce_mode": "bogus"})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for bogus mode, got %+v", r)
+	}
+	r = callToolRPC(t, srv, 5, "sys_policy_set", map[string]any{"conf_threshold": 300})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for out-of-range conf_threshold, got %+v", r)
+	}
+	r = callToolRPC(t, srv, 6, "sys_policy_set", map[string]any{"eval_stride": 0})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for eval_stride 0, got %+v", r)
+	}
+}
+
+func TestMCPSysAllowlistReadVsMutatingOps(t *testing.T) {
+	coord := newTestCoord(t)
+	var audit bytes.Buffer
+	var hookAudit bytes.Buffer
+	ro := NewServerWithOptions(coord, ServerOptions{AuditLog: &hookAudit})
+	var added []string
+	var removed []string
+	ro.sys.listAllowlist = func(pinDir string) (bpf.SysAllowlistSnapshot, error) {
+		return bpf.SysAllowlistSnapshot{PIDs: []uint32{11}, Cgroups: []uint64{22}, Comms: []string{"bash"}}, nil
+	}
+	ro.sys.addAllowPID = func(pinDir string, pid uint32) error {
+		added = append(added, "pid")
+		return nil
+	}
+	ro.sys.delAllowPID = func(pinDir string, pid uint32) error {
+		removed = append(removed, "pid")
+		return nil
+	}
+	ro.sys.addAllowCgroup = func(pinDir string, cgid uint64) error {
+		added = append(added, "cgroup")
+		return nil
+	}
+	ro.sys.delAllowCgroup = func(pinDir string, cgid uint64) error {
+		removed = append(removed, "cgroup")
+		return nil
+	}
+	ro.sys.addAllowComm = func(pinDir string, comm string) error {
+		added = append(added, "comm")
+		return nil
+	}
+	ro.sys.delAllowComm = func(pinDir string, comm string) error {
+		removed = append(removed, "comm")
+		return nil
+	}
+
+	// list is allowed in read-only mode.
+	r := callToolRPC(t, ro, 1, "sys_allowlist", map[string]any{"op": "list"})
+	text := toolResultText(t, r)
+	if !strings.Contains(text, `"pids":[11]`) || !strings.Contains(text, `"comms":["bash"]`) {
+		t.Fatalf("unexpected allowlist list result: %s", text)
+	}
+	if len(added) != 0 || len(removed) != 0 {
+		t.Fatalf("list must not mutate: added=%v removed=%v", added, removed)
+	}
+
+	// add/del are blocked in read-only mode.
+	for i, args := range []map[string]any{
+		{"op": "add", "pid": 123},
+		{"op": "del", "pid": 123},
+		{"op": "add", "cgroup_id": 456},
+		{"op": "add", "comm": "bash"},
+	} {
+		r = callToolRPC(t, ro, 2+i, "sys_allowlist", args)
+		msg := toolIsError(t, r)
+		if !strings.Contains(msg, "allow-mutations") {
+			t.Fatalf("expected read-only denial for %v, got %q (%+v)", args, msg, r)
+		}
+	}
+	if len(added) != 0 || len(removed) != 0 {
+		t.Fatalf("blocked ops must not mutate: added=%v removed=%v", added, removed)
+	}
+	if !strings.Contains(hookAudit.String(), `"target":"sys_allowlist"`) {
+		t.Fatalf("expected audit entries for sys_allowlist calls, got: %s", hookAudit.String())
+	}
+
+	// Allowed mutations dispatch to the correct hooks.
+	mut := NewServerWithOptions(coord, ServerOptions{AllowMutations: true, AuditLog: &audit})
+	mut.sys.addAllowPID = ro.sys.addAllowPID
+	mut.sys.delAllowPID = ro.sys.delAllowPID
+	mut.sys.addAllowCgroup = ro.sys.addAllowCgroup
+	mut.sys.delAllowCgroup = ro.sys.delAllowCgroup
+	mut.sys.addAllowComm = ro.sys.addAllowComm
+	mut.sys.delAllowComm = ro.sys.delAllowComm
+
+	for i, args := range []map[string]any{
+		{"op": "add", "pid": 123},
+		{"op": "add", "cgroup_id": 456},
+		{"op": "add", "comm": "python"},
+		{"op": "del", "pid": 123},
+		{"op": "del", "cgroup_id": 456},
+		{"op": "del", "comm": "bash"},
+	} {
+		r = callToolRPC(t, mut, 10+i, "sys_allowlist", args)
+		toolResultText(t, r)
+	}
+	if strings.Join(added, ",") != "pid,cgroup,comm" {
+		t.Fatalf("unexpected add dispatch: %v", added)
+	}
+	if strings.Join(removed, ",") != "pid,cgroup,comm" {
+		t.Fatalf("unexpected del dispatch: %v", removed)
+	}
+
+	// Exactly one selector is required; unknown op rejected.
+	r = callToolRPC(t, mut, 20, "sys_allowlist", map[string]any{"op": "add", "pid": 1, "comm": "x"})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for multiple selectors, got %+v", r)
+	}
+	r = callToolRPC(t, mut, 21, "sys_allowlist", map[string]any{"op": "add"})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for no selector, got %+v", r)
+	}
+	r = callToolRPC(t, mut, 22, "sys_allowlist", map[string]any{"op": "bogus"})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for bogus op, got %+v", r)
+	}
+	if !strings.Contains(audit.String(), `"target":"sys_allowlist"`) {
+		t.Fatalf("expected audit entries for allowed allowlist ops, got: %s", audit.String())
 	}
 }
