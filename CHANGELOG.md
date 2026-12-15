@@ -6,6 +6,28 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-15
+
+### Added
+
+- **Per-cgroup multi-model & policy routing (`bpf/sys_v2.c`, `sys_cg_policy_map`, `syn4ps3 sys-cg-policy`, MCP `sys_cg_policy`)**:
+  Added `struct sys_cgroup_policy` (8 B) in 1,024-entry `BPF_MAP_TYPE_HASH` `sys_cg_policy_map` (15 `sys` BPF maps, `SYS_MAX_MODELS=4`, max stack frame still `72 B`, verified on x86_64 Linux 7.0 and ARM64 Linux 6.8 QEMU `ARM64_KERNEL_PROOF_OK`) so individual cgroups/pods route to distinct model slots (`0..3`) and independent enforcement modes, policy masks, and confidence thresholds via CLI `sys-cg-policy` / `--model-slot` (49 CLI / 14 `sys-*`) and MCP `sys_cg_policy` (20 MCP tools).
+- **Process-tree lineage & OCSF v1.1 / Elastic ECS 8.11 alert formatters (`internal/sysmeta/{lineage,ocsf}.go`, `--alert-format json|ocsf|ecs`, `--lineage`)**:
+  Walks `/proc/<pid>/{stat,exe,cmdline}` up to 6 ancestors and emits OCSF Detection Findings (`class_uid: 2004`) or Elastic ECS 8.11 JSONL alerts enriched with process ancestry and Kubernetes pod/container metadata.
+- **Monotonic anti-rollback epoch in `"SYNS"` v2 envelopes & swarm replay rejection (`internal/nn/sys_sign.go`, `internal/swarm/worker.go`)**:
+  Added 80-byte `"SYNS"` v2 binary header signing `header[0:16] || rawModel` with a little-endian `uint64` monotonic epoch (`--epoch` on `sys-sign`, `--min-epoch` on `sys-verify-sig`/`sys-serve`/`sys-swap`, `--sys-min-epoch`/`--sys-sign-epoch` on `swarm-node`); swarm workers enforce monotonic epoch floors and reject older validly-signed replays (`SysReplayRejects()`).
+- **Full 8/8-class real kernel corpus & PyTorch QAT confusion-matrix gate (`scripts/eval_sys_corpus.sh`, `testdata/v2_sys_real_corpus.csv`, `internal/nn/sys_calibration_test.go`)**:
+  Added live Phase 1 `priv_escalation` capture probe (`probe_privesc`), expanding `testdata/v2_sys_real_corpus.csv` to 1,193 real post-trigger Linux 7.0 kernel vectors across all 8/8 classes (`0..7`). Recalibrated `testdata/v2_sys_model.json` achieves 0/600 workstation benign FP, 0/246 full & 0/72 30%-split real benign FP, 94.12%–100% full / 96.67%–100% 30%-split recall across all 7 real attack classes (`1..7`), 640/640 unseen synthetic recall, and 10/10 on `examples/05-kernel-event-guard`.
+- **Live red-team bypass suite & multi-node swarm E2E (`scripts/test_sys_redteam.sh`, `scripts/test_sys_swarm.sh`, `make test-sys-redteam`, `make test-sys-swarm`)**:
+  Proves live LRU fork/exit churn resilience, fast-filter slow-drip escalation + OCSF output, `"SYNS"` v2 anti-rollback epoch rejection, live `sys-cg-policy` / `sys-quarantine` map mutations, and two-node `swarm-node` signed `SYNK` hot-swap (`active_slot 0 -> 1`) + epoch-1 rollback rejection.
+
+### Fixed
+
+- **Zero-third-party-deps `pkg/syn4ps3` SDK contract (`internal/swarm/worker.go`, `cmd/syn4ps3/swarm.go`, `Makefile`)**:
+  Decoupled `internal/swarm` from `internal/bpf` (injecting BPF hot-swap and canary stats callbacks from `cmd/syn4ps3/swarm.go`), keeping `pkg/syn4ps3` 100% Go stdlib and enforcing the check inside `make release-gate`.
+- **Live GKE Ubuntu containerd DaemonSet compatibility (`deploy/k8s/daemonset-sys.yaml`) & 37-program release smoke check (`tools/release/smoke.sh`)**:
+  Validated live on GKE `v1.36.6-gke.1146000` (`Ubuntu 24.04.5 LTS / 6.8.0-1066-gke`, `privileged: false`, `/healthz` 200, 1,563 live events, 0 errors/drops): added `appArmorProfile: Unconfined`, `seccompProfile: Unconfined`, `runAsUser: 0`, `DAC_OVERRIDE`, `SYS_RESOURCE`, and `/sys/kernel/tracing` mount; updated `tools/release/smoke.sh` to verify all 37 CO-RE programs.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added
