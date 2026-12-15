@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Boot a real Linux aarch64 kernel under qemu-system-aarch64 with a minimal static
-# Go initramfs to verify all 14 CO-RE eBPF programs against the real arm64 Linux
-# kernel eBPF verifier + arm64 BPF JIT + BPF_PROG_TEST_RUN (v1, v2, IPv6, plugins).
+# Go initramfs to verify all 34 CO-RE eBPF programs against the real arm64 Linux
+# kernel eBPF verifier + arm64 BPF JIT + BPF_PROG_TEST_RUN (v1, v2, IPv6, plugins, sys).
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -125,4 +125,4 @@ tr -d '\r' < "${LOG}" | grep -q "^ARM64_KERNEL_PROOF_OK$" || {
   echo "error: arm64 kernel proof did not succeed" >&2
   exit 1
 }
-echo "[arm64] SUCCESS: All 14 CO-RE eBPF programs + BPF_PROG_TEST_RUN verified on real linux/arm64 kernel!"
+echo "[arm64] SUCCESS: All 34 CO-RE eBPF programs + BPF_PROG_TEST_RUN verified on real linux/arm64 kernel!"

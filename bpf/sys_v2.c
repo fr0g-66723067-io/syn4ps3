@@ -278,6 +278,8 @@ static __always_inline struct sys_proc_state *sys_current_proc(void) {
 }
 
 static __always_inline void sys_touch_proc(struct sys_proc_state *ps, __u8 hook_id) {
+    ps->cgroup_id = bpf_get_current_cgroup_id();
+    bpf_get_current_comm(&ps->comm, SYS_COMM_LEN);
     __u64 now = bpf_ktime_get_ns();
     __u64 iat_us = 0;
     if (ps->event_count > 0ULL && now > ps->last_event_ns)
