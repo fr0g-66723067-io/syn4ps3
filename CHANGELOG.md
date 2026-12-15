@@ -6,6 +6,46 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-15
+
+### Added
+
+- **In-kernel host & kernel-event CO-RE neural engine (`syn4ps3 sys`, 23 programs / 37 total CO-RE programs, 14 BPF maps, `float_ops=0`)**:
+  Reuses the quantized `64 -> 32 -> 16 -> 8` residual-GELU MLP (`bpf/v2_core.h`, 2,688 MACs) across
+  14 Tier-1 tracepoints/`fentry` hooks (`sched_process_{fork,exec,exit}`, `signal_generate`,
+  `fentry/commit_creds`, `sys_enter_{mprotect,memfd_create,ptrace,unshare,bpf,userfaultfd,setns,io_uring_setup,process_vm_writev}`)
+  and 9 optional synchronous BPF LSM hooks (`bprm_check_security`, `file_mprotect`, `mmap_file`,
+  `task_fix_setuid`, `ptrace_access_check`, `file_open`, `socket_connect`, `bpf`,
+  `kernel_module_request`), verified on both x86_64 Linux 7.0 (`stack <= 72 B`,
+  `processed <= 80,415`) and real aarch64 Linux 6.8 QEMU (`ARM64_KERNEL_PROOF_OK`, 37/37 CO-RE +
+  22/22 `bpf.test`).
+- **Two-stage fast pre-filter & evasion hardening (`bpf/sys_core.h`, `bpf/sys_v2.c`, `make bench-sys`)**:
+  Added `(dev, ino)` binary identity allowlist (`sys_allow_inode_map` defeating `prctl(PR_SET_NAME)`
+  spoofing), decayed parent->child + per-cgroup shared taint (`sys_cgroup_map`), IPv6
+  `socket_connect` peer tracking inside 128-byte `sys_event`, `--eval-stride` gating, and
+  `--fast-filter=true` risk-delta pre-filtering delivering 6.18x–6.44x lower median syscall latency
+  on Linux 7.0 (`socket_connect_lo` 13.2 us -> 2.14 us, `mprotect_rw_rx` 54.7 us -> 8.49 us,
+  `eval_count` 8,971 -> 1,140, `ring_drop=0`).
+- **Bidirectional XDP <-> Host correlation & timed quarantine (`internal/bpf/sys_loader.go`, `syn4ps3 sys-quarantine`, MCP `sys_quarantine`)**:
+  Host high-confidence alerts quarantine peers into pinned XDP `v2_flow_map` (`V2_VERDICT_DROP`)
+  with `--quarantine-ttl` auto-expiry; XDP drops sync back into pinned `sys_suspect_peer_map` so
+  `sys_lsm_socket_connect` immediately taints local processes contacting flagged peers.
+- **Ed25519 signed `"SYNS"` `sys_model` envelopes, Swarm `SYNK` `BlobKindSysModel`, & canary auto-rollback (`internal/nn/sys_sign.go`, `internal/swarm/worker.go`)**:
+  Added `BlobKindSysModel = 2` (`kind="sys_model"`) distributed 2,928-byte host-model hot-swap,
+  fail-closed Ed25519 `"SYNS"` verification (`sys-keygen`, `sys-sign`, `sys-verify-sig`,
+  `--sys-model-pubkey`), Prometheus `syn4ps3_sys_model_info{sha256}` /
+  `syn4ps3_sys_canary_rollback_total`, and post-swap canary soak auto-rollback on `lsm_deny` spikes.
+- **Real workload + adversarial replay corpus, PyTorch QAT calibration & confusion-matrix CI gates (`make eval-sys-corpus`, `testdata/v2_sys_{benign_baseline,real_corpus}.csv`, `internal/nn/sys_calibration_test.go`)**:
+  Captured 600 workstation benign vectors + 942 real workload and adversarial Linux 7.0 kernel
+  vectors across 7 classes; PyTorch QAT recalibration raised unseen held-out real attack recall
+  from 0.00% to 95.83%–100.00% with 0/72 (0.000%) unseen benign FP, 0/600 (0.000%) workstation
+  benign FP, and 640/640 (100.00%) unseen synthetic 8-class recall.
+- **Kubernetes workload enrichment, DaemonSet, observability & SDK example (`internal/sysmeta/`, `deploy/k8s/daemonset-sys.yaml`, `deploy/observability/`, `examples/05-kernel-event-guard/`)**:
+  Added cgroup-to-pod/container resolver (`--cgroup-root`, `--k8s-pod-meta`), audit-first K8s
+  `DaemonSet` + `scratch` image verified live with `--cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN`,
+  Grafana `sys` panels, 7 Prometheus `syn4ps3_sys` alert rules, 13 `sys-*` CLI subcommands (48 total),
+  5 host-guard MCP tools (19 total), and runnable SDK example 05 (`10/10 PASS`).
+
 ## [0.5.0] - 2026-12-14
 
 ### Added
