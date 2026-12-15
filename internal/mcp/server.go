@@ -49,38 +49,38 @@ type ServerOptions struct {
 // sysHooks wraps the pinned sys tracer BPF operations so tests can exercise the
 // MCP tools without root or live pinned maps.
 type sysHooks struct {
-	readStats      func(pinDir string) (bpf.SysStats, error)
-	readProcs      func(pinDir string) ([]bpf.SysProcEntry, error)
-	readCtrl       func(pinDir string, modelID uint8) (bpf.SysCtrl, error)
-	setCtrl        func(pinDir string, modelID uint8, ctrl bpf.SysCtrl) error
-	listAllowlist  func(pinDir string) (bpf.SysAllowlistSnapshot, error)
-	addAllowPID    func(pinDir string, pid uint32) error
-	delAllowPID    func(pinDir string, pid uint32) error
-	addAllowCgroup func(pinDir string, cgid uint64) error
-	delAllowCgroup func(pinDir string, cgid uint64) error
-	addAllowComm   func(pinDir string, comm string) error
-	delAllowComm   func(pinDir string, comm string) error
-	addAllowInode  func(pinDir string, key bpf.SysInodeKey) error
-	delAllowInode  func(pinDir string, key bpf.SysInodeKey) error
-	resolveBinary  func(path string) (bpf.SysInodeKey, error)
+	readStats          func(pinDir string) (bpf.SysStats, error)
+	readProcs          func(pinDir string) ([]bpf.SysProcEntry, error)
+	readCtrl           func(pinDir string, modelID uint8) (bpf.SysCtrl, error)
+	setCtrl            func(pinDir string, modelID uint8, ctrl bpf.SysCtrl) error
+	listAllowlist      func(pinDir string) (bpf.SysAllowlistSnapshot, error)
+	addAllowPID        func(pinDir string, pid uint32) error
+	delAllowPID        func(pinDir string, pid uint32) error
+	addAllowCgroup     func(pinDir string, cgid uint64) error
+	delAllowCgroup     func(pinDir string, cgid uint64) error
+	addAllowComm       func(pinDir string, comm string) error
+	delAllowComm       func(pinDir string, comm string) error
+	addAllowInode      func(pinDir string, key bpf.SysInodeKey) error
+	delAllowInode      func(pinDir string, key bpf.SysInodeKey) error
+	resolveBinaryInode func(path string) (bpf.SysInodeKey, error)
 }
 
 func defaultSysHooks() sysHooks {
 	return sysHooks{
-		readStats:      bpf.ReadSysStatsPinned,
-		readProcs:      bpf.ReadSysProcsPinned,
-		readCtrl:       bpf.ReadSysCtrlPinned,
-		setCtrl:        bpf.SetSysCtrlPinned,
-		listAllowlist:  bpf.ListSysAllowlistPinned,
-		addAllowPID:    bpf.AddSysAllowPIDPinned,
-		delAllowPID:    bpf.DelSysAllowPIDPinned,
-		addAllowCgroup: bpf.AddSysAllowCgroupPinned,
-		delAllowCgroup: bpf.DelSysAllowCgroupPinned,
-		addAllowComm:   bpf.AddSysAllowCommPinned,
-		delAllowComm:   bpf.DelSysAllowCommPinned,
-		addAllowInode:  bpf.AddSysAllowInodePinned,
-		delAllowInode:  bpf.DelSysAllowInodePinned,
-		resolveBinary:  bpf.ResolveBinaryInode,
+		readStats:          bpf.ReadSysStatsPinned,
+		readProcs:          bpf.ReadSysProcsPinned,
+		readCtrl:           bpf.ReadSysCtrlPinned,
+		setCtrl:            bpf.SetSysCtrlPinned,
+		listAllowlist:      bpf.ListSysAllowlistPinned,
+		addAllowPID:        bpf.AddSysAllowPIDPinned,
+		delAllowPID:        bpf.DelSysAllowPIDPinned,
+		addAllowCgroup:     bpf.AddSysAllowCgroupPinned,
+		delAllowCgroup:     bpf.DelSysAllowCgroupPinned,
+		addAllowComm:       bpf.AddSysAllowCommPinned,
+		delAllowComm:       bpf.DelSysAllowCommPinned,
+		addAllowInode:      bpf.AddSysAllowInodePinned,
+		delAllowInode:      bpf.DelSysAllowInodePinned,
+		resolveBinaryInode: bpf.ResolveBinaryInode,
 	}
 }
 
@@ -1561,10 +1561,10 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			}
 			target = map[string]any{"cgroup_id": *a.CgroupID}
 		case a.Binary != "":
-			if s.sys.resolveBinary == nil {
+			if s.sys.resolveBinaryInode == nil {
 				return nil, fmt.Errorf("sys binary resolver not configured")
 			}
-			key, err := s.sys.resolveBinary(a.Binary)
+			key, err := s.sys.resolveBinaryInode(a.Binary)
 			if err != nil {
 				return nil, err
 			}
