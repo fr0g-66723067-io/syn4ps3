@@ -2,7 +2,7 @@
   "title": "syn4ps3 XDP ML & Swarm Telemetry",
   "uid": "syn4ps3-xdp-v2",
   "schemaVersion": 39,
-  "version": 1,
+  "version": 2,
   "refresh": "5s",
   "tags": ["syn4ps3", "xdp", "ebpf", "ml"],
   "time": { "from": "now-15m", "to": "now" },
@@ -11,7 +11,7 @@
       {
         "name": "node",
         "type": "query",
-        "query": "label_values(syn4ps3_v2_rx_valid_total, node)",
+        "query": "label_values({__name__=~\"syn4ps3_(v2_rx_valid|sys_events)_total\"}, node)",
         "includeAll": true,
         "multi": true,
         "current": { "text": "All", "value": "$__all" }
@@ -79,6 +79,66 @@
         { "expr": "rate(syn4ps3_v2_plugin_anomaly_hits_total{node=~\"$node\"}[1m])", "legendFormat": "anomalies/s slot={{slot}} ({{node}})" },
         { "expr": "syn4ps3_v2_plugin_ewma_score{node=~\"$node\"}", "legendFormat": "ewma slot={{slot}} ({{node}})" },
         { "expr": "increase(syn4ps3_v2_plugin_adapt_events_total{node=~\"$node\"}[5m])", "legendFormat": "adapt_events slot={{slot}} ({{node}})" }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "row",
+      "title": "Host & Kernel-Event Guard (sys)",
+      "collapsed": false,
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 24 },
+      "panels": []
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Sys Kernel Events & Model Evaluations",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 25 },
+      "targets": [
+        { "expr": "rate(syn4ps3_sys_events_total{node=~\"$node\"}[1m])", "legendFormat": "events/s ({{node}})" },
+        { "expr": "rate(syn4ps3_sys_evals_total{node=~\"$node\"}[1m])", "legendFormat": "evals/s ({{node}})" }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Sys Alerts & Enforcement Actions",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 25 },
+      "targets": [
+        { "expr": "rate(syn4ps3_sys_alerts_total{node=~\"$node\"}[1m])", "legendFormat": "alerts/s ({{node}})" },
+        { "expr": "rate(syn4ps3_sys_lsm_deny_total{node=~\"$node\"}[1m])", "legendFormat": "lsm_deny/s ({{node}})" },
+        { "expr": "rate(syn4ps3_sys_sig_stop_total{node=~\"$node\"}[1m])", "legendFormat": "sig_stop/s ({{node}})" },
+        { "expr": "rate(syn4ps3_sys_sig_kill_total{node=~\"$node\"}[1m])", "legendFormat": "sig_kill/s ({{node}})" }
+      ]
+    },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Sys Credential Drift & Memory Anomalies",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 33 },
+      "targets": [
+        { "expr": "rate(syn4ps3_sys_cred_drift_total{node=~\"$node\"}[1m])", "legendFormat": "cred_drift/s ({{node}})" },
+        { "expr": "rate(syn4ps3_sys_mem_anom_total{node=~\"$node\"}[1m])", "legendFormat": "mem_anom/s ({{node}})" }
+      ]
+    },
+    {
+      "id": 10,
+      "type": "stat",
+      "title": "Sys LSM Attached",
+      "gridPos": { "h": 8, "w": 4, "x": 12, "y": 33 },
+      "targets": [
+        { "expr": "syn4ps3_sys_lsm_attached{node=~\"$node\"}", "legendFormat": "lsm_attached ({{node}})" }
+      ]
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Sys Ringbuf Health & Scope Integrity",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 33 },
+      "targets": [
+        { "expr": "rate(syn4ps3_sys_ring_drop_total{node=~\"$node\"}[1m])", "legendFormat": "ring_drop/s ({{node}})" },
+        { "expr": "rate(syn4ps3_sys_reentrant_skip_total{node=~\"$node\"}[1m])", "legendFormat": "reentrant_skip/s ({{node}})" },
+        { "expr": "rate(syn4ps3_sys_scope_bypass_total{node=~\"$node\"}[1m])", "legendFormat": "scope_bypass/s ({{node}})" }
       ]
     }
   ]

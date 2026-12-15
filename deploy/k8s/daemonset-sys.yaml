@@ -1,0 +1,141 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: syn4ps3-sys
+  namespace: syn4ps3
+  labels:
+    app.kubernetes.io/name: syn4ps3-sys
+    app.kubernetes.io/component: host-kernel-guard
+    app.kubernetes.io/part-of: syn4ps3
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: syn4ps3-sys
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: syn4ps3-sys
+        app.kubernetes.io/component: host-kernel-guard
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9110"
+        prometheus.io/path: "/metrics"
+    spec:
+      hostNetwork: true
+      hostPID: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 15
+      containers:
+        - name: syn4ps3-sys
+          image: ghcr.io/fr0g-66723067-io/syn4ps3:v0.5.0
+          imagePullPolicy: IfNotPresent
+          # Audit-first rollout: observe kernel events without enforcing. Once
+          # alert/telemetry baselines are validated, switch --enforce to block
+          # and scope enforcement to container workloads via
+          #   --scope-cgroup /sys/fs/cgroup/kubepods.slice
+          # (add the host cgroup mount rw for scoped enforcement).
+          args:
+            - sys-serve
+            - --weights
+            - /etc/syn4ps3/v2_sys_model.json
+            - --enforce
+            - audit
+            - --pin-dir
+            - /sys/fs/bpf/syn4ps3_sys
+            - --metrics-listen
+            - 0.0.0.0:9110
+            # Scoped container enforcement (enable after audit validation):
+            # - --scope-cgroup
+            # - /sys/fs/cgroup/kubepods.slice
+            #
+            # Tracepoint-only mode (no BPF LSM trampolines): add --no-lsm and
+            # drop SYS_ADMIN / /sys/kernel/security below.
+          ports:
+            - name: metrics
+              containerPort: 9110
+              protocol: TCP
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+              add:
+                # BPF maps/programs, PERFMON for tracepoints, and SYS_ADMIN
+                # for BPF LSM trampoline attachment (Linux requirement).
+                # For tracepoint-only mode remove SYS_ADMIN and add --no-lsm.
+                - BPF
+                - PERFMON
+                - SYS_ADMIN
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          volumeMounts:
+            - name: sys-model
+              mountPath: /etc/syn4ps3
+              readOnly: true
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+            - name: securityfs
+              mountPath: /sys/kernel/security
+              readOnly: true
+            - name: cgroupfs
+              mountPath: /sys/fs/cgroup
+              readOnly: true
+      volumes:
+        - name: sys-model
+          configMap:
+            name: syn4ps3-sys-model
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
+        - name: securityfs
+          hostPath:
+            path: /sys/kernel/security
+            type: Directory
+        - name: cgroupfs
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: syn4ps3-sys-metrics
+  namespace: syn4ps3
+  labels:
+    app.kubernetes.io/name: syn4ps3-sys
+    app.kubernetes.io/component: metrics
+spec:
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: syn4ps3-sys
+  ports:
+    - name: metrics
+      port: 9110
+      targetPort: metrics
+      protocol: TCP
