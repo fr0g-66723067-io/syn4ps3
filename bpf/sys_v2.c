@@ -82,6 +82,11 @@ struct sys_scratch {
     struct sys_comm_key tmp_comm;
     struct sys_cgroup_state tmp_cg;
     struct sys_peer_key tmp_peer;
+    __u32 eff_policy_mask;
+    __u8 eff_enforce_mode;
+    __u8 eff_conf_threshold;
+    __u8 eff_model_id;
+    __u8 eff_policy_active;
     struct sys_proc_state init_proc;
 };
 
@@ -166,6 +171,13 @@ struct {
 } sys_suspect_peer_map SEC(".maps");
 
 struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, SYS_CG_POLICY_MAX_ENTRIES);
+    __type(key, __u64);
+    __type(value, struct sys_cgroup_policy);
+} sys_cg_policy_map SEC(".maps");
+
+struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, SYS_STAT_MAX);
     __type(key, __u32);
@@ -200,6 +212,27 @@ static __always_inline void sys_inc_stat(__u32 idx) {
 static __always_inline struct sys_scratch *sys_scratch(void) {
     __u32 zero = 0;
     return bpf_map_lookup_elem(&sys_scratch_map, &zero);
+}
+
+/* Resolve effective per-cgroup policy (falling back to global ctrl). */
+static __attribute__((noinline)) void
+sys_resolve_policy(struct sys_proc_state *ps, struct sys_ctrl *ctrl,
+                   struct sys_scratch *sc) {
+    sc->eff_policy_mask = ctrl->policy_mask;
+    sc->eff_enforce_mode = ctrl->enforce_mode;
+    sc->eff_conf_threshold = ctrl->conf_threshold;
+    sc->eff_model_id = (__u8)(ctrl->active_model_id & (SYS_MAX_MODELS - 1));
+    sc->eff_policy_active = 0;
+    __u64 cg = ps->cgroup_id;
+    struct sys_cgroup_policy *cgp =
+        bpf_map_lookup_elem(&sys_cg_policy_map, &cg);
+    if (cgp && (cgp->flags & SYS_CG_POLICY_FLAG_ACTIVE)) {
+        sc->eff_policy_mask = cgp->policy_mask;
+        sc->eff_enforce_mode = cgp->enforce_mode;
+        sc->eff_conf_threshold = cgp->conf_threshold;
+        sc->eff_model_id = (__u8)(cgp->model_id & (SYS_MAX_MODELS - 1));
+        sc->eff_policy_active = 1;
+    }
 }
 
 static __attribute__((noinline)) void
@@ -844,7 +877,8 @@ sys_eval_mlp_core(struct sys_proc_state *ps, __u32 hook_id) {
         sys_inc_stat(SYS_STAT_ERR);
         return -1;
     }
-    __u32 model_id = (__u32)(ctrl->active_model_id & (SYS_MAX_MODELS - 1));
+    sys_resolve_policy(ps, ctrl, sc);
+    __u32 model_id = (__u32)(sc->eff_model_id & (SYS_MAX_MODELS - 1));
     __u32 midx = model_id * 2U + (__u32)(ctrl->active_slot & 1U);
     struct v2_model *m = bpf_map_lookup_elem(&sys_model_map, &midx);
     struct v2_luts *luts = bpf_map_lookup_elem(&sys_lut_map, &zero);
@@ -910,6 +944,12 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
         sys_inc_stat(SYS_STAT_ERR);
         return;
     }
+    struct sys_scratch *sc = sys_scratch();
+    if (!sc) {
+        sys_inc_stat(SYS_STAT_ERR);
+        return;
+    }
+    sys_resolve_policy(ps, ctrl, sc);
 
     __u8 stride = ctrl->eval_stride;
     if (stride > 1U) {
@@ -934,11 +974,11 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
     __u8 conf = (__u8)((res >> 8) & 0xFF);
     __u8 hk = (__u8)hook_id;
 
-    __u32 model_id = (__u32)(ctrl->active_model_id & (SYS_MAX_MODELS - 1));
+    __u32 model_id = (__u32)sc->eff_model_id;
 
     __u32 pbit = 1U << (__u32)(pred & 7U);
-    int match = ((ctrl->policy_mask & pbit) != 0U) &&
-                (conf >= ctrl->conf_threshold);
+    int match = ((sc->eff_policy_mask & pbit) != 0U) &&
+                (conf >= sc->eff_conf_threshold);
 
     int scope_out = 0;
     if (ctrl->scope_cgroup_id != 0ULL &&
@@ -949,17 +989,12 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
         }
     }
 
-    struct sys_scratch *sc = sys_scratch();
-    if (!sc) {
-        sys_inc_stat(SYS_STAT_ERR);
-        return;
-    }
     if (sys_check_exempt_sc(ctrl, ps, sc)) {
         sys_inc_stat(SYS_STAT_ALLOWLIST_SKIP);
         return;
     }
 
-    if (pred != 0U && conf >= ctrl->conf_threshold)
+    if (pred != 0U && conf >= sc->eff_conf_threshold)
         sys_cgroup_observe_sc(ps, sc, conf);
 
     if (match) {
@@ -967,12 +1002,12 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
         __u8 action = SYS_ACT_AUDIT_ALERT;
         __u8 enforced = 0;
         if (!scope_out) {
-            if (ctrl->enforce_mode == SYS_ENFORCE_SIGSTOP) {
+            if (sc->eff_enforce_mode == SYS_ENFORCE_SIGSTOP) {
                 bpf_send_signal(SIGSTOP);
                 sys_inc_stat(SYS_STAT_SIG_STOP);
                 action = SYS_ACT_SIG_STOP;
                 enforced = 1;
-            } else if (ctrl->enforce_mode == SYS_ENFORCE_SIGKILL) {
+            } else if (sc->eff_enforce_mode == SYS_ENFORCE_SIGKILL) {
                 bpf_send_signal(SIGKILL);
                 sys_inc_stat(SYS_STAT_SIG_KILL);
                 action = SYS_ACT_SIG_KILL;
@@ -1005,6 +1040,12 @@ sys_eval_lsm(struct sys_proc_state *ps, __u32 hook_id, __u32 peer_ip4,
         sys_inc_stat(SYS_STAT_ERR);
         return 0;
     }
+    struct sys_scratch *sc = sys_scratch();
+    if (!sc) {
+        sys_inc_stat(SYS_STAT_ERR);
+        return 0;
+    }
+    sys_resolve_policy(ps, ctrl, sc);
     if (sys_fast_filter_skip(ctrl, ps, hook_id))
         return 0;
     ps->eval_skip_streak = 0;
@@ -1017,11 +1058,11 @@ sys_eval_lsm(struct sys_proc_state *ps, __u32 hook_id, __u32 peer_ip4,
     __u8 conf = (__u8)((res >> 8) & 0xFF);
     __u8 hk = (__u8)hook_id;
 
-    __u32 model_id = (__u32)(ctrl->active_model_id & (SYS_MAX_MODELS - 1));
+    __u32 model_id = (__u32)sc->eff_model_id;
 
     __u32 pbit = 1U << (__u32)(pred & 7U);
-    int match = ((ctrl->policy_mask & pbit) != 0U) &&
-                (conf >= ctrl->conf_threshold);
+    int match = ((sc->eff_policy_mask & pbit) != 0U) &&
+                (conf >= sc->eff_conf_threshold);
 
     int scope_out = 0;
     if (ctrl->scope_cgroup_id != 0ULL &&
@@ -1032,20 +1073,15 @@ sys_eval_lsm(struct sys_proc_state *ps, __u32 hook_id, __u32 peer_ip4,
         }
     }
 
-    struct sys_scratch *sc = sys_scratch();
-    if (!sc) {
-        sys_inc_stat(SYS_STAT_ERR);
-        return 0;
-    }
     if (sys_check_exempt_sc(ctrl, ps, sc)) {
         sys_inc_stat(SYS_STAT_ALLOWLIST_SKIP);
         return 0;
     }
 
-    if (pred != 0U && conf >= ctrl->conf_threshold)
+    if (pred != 0U && conf >= sc->eff_conf_threshold)
         sys_cgroup_observe_sc(ps, sc, conf);
 
-    if (match && !scope_out && ctrl->enforce_mode == SYS_ENFORCE_LSM) {
+    if (match && !scope_out && sc->eff_enforce_mode == SYS_ENFORCE_LSM) {
         sys_inc_stat(SYS_STAT_ALERT_COUNT);
         sys_inc_stat(SYS_STAT_LSM_DENY);
         ps->last_verdict = SYS_ACT_LSM_DENY;

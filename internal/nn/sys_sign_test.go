@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -273,5 +274,122 @@ func TestSysModelSignUnwrapDevMode(t *testing.T) {
 	}
 	if signedJ || !bytes.Equal(gotJ, j) || sumJ != SHA256Hex(j) {
 		t.Fatalf("dev JSON pass-through mismatch")
+	}
+}
+
+func TestSysModelSignV2EpochAndAntiRollback(t *testing.T) {
+	pub, priv, err := GenerateSysModelKeypair()
+	if err != nil {
+		t.Fatalf("GenerateSysModelKeypair: %v", err)
+	}
+	raw := make([]byte, 2928)
+	for i := range raw {
+		raw[i] = byte((i*17 + 3) & 0xff)
+	}
+
+	env6, err := SignSysModelRawWithEpoch(raw, priv, 6)
+	if err != nil {
+		t.Fatalf("SignSysModelRawWithEpoch(6): %v", err)
+	}
+	if len(env6) != SysModelSignedV2HeaderBytes+len(raw) {
+		t.Fatalf("v2 envelope len = %d, want %d", len(env6), SysModelSignedV2HeaderBytes+len(raw))
+	}
+	if string(env6[0:4]) != SysModelSignedMagic || env6[4] != SysModelSignedVersion2 {
+		t.Fatalf("bad v2 header: magic=%q ver=%d", env6[0:4], env6[4])
+	}
+	if !bytes.Equal(env6[5:8], []byte{0, 0, 0}) {
+		t.Fatalf("v2 reserved bytes not zero: %x", env6[5:8])
+	}
+	if !IsSignedSysModelEnvelope(env6) {
+		t.Fatalf("IsSignedSysModelEnvelope(v2) = false, want true")
+	}
+	// Round-trip verify with epoch floor 6.
+	got6, ep6, err := VerifySysModelEnvelopeWithEpoch(env6, pub, 6)
+	if err != nil {
+		t.Fatalf("VerifySysModelEnvelopeWithEpoch(6): %v", err)
+	}
+	if !bytes.Equal(got6, raw) || ep6 != 6 {
+		t.Fatalf("v2 verify mismatch: equal=%v epoch=%d", bytes.Equal(got6, raw), ep6)
+	}
+	// Legacy VerifySysModelEnvelope also accepts v2.
+	if got, err := VerifySysModelEnvelope(env6, pub); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("VerifySysModelEnvelope(v2): err=%v", err)
+	}
+	// 1-bit flip in the epoch field must fail signature verification.
+	badEpoch := append([]byte(nil), env6...)
+	badEpoch[8] ^= 0x01
+	if _, _, err := VerifySysModelEnvelopeWithEpoch(badEpoch, pub, 0); err == nil {
+		t.Fatalf("tampered v2 epoch accepted")
+	}
+
+	env3, err := SignSysModelRawWithEpoch(raw, priv, 3)
+	if err != nil {
+		t.Fatalf("SignSysModelRawWithEpoch(3): %v", err)
+	}
+	_, _, err = VerifySysModelEnvelopeWithEpoch(env3, pub, 5)
+	if err == nil {
+		t.Fatalf("epoch=3 accepted with minEpoch=5")
+	}
+	if !errors.Is(err, ErrSysModelEpochRollback) {
+		t.Fatalf("epoch=3 error = %v, want ErrSysModelEpochRollback", err)
+	}
+
+	// Epoch 5 accepted when minEpoch=5.
+	env5, err := SignSysModelRawWithEpoch(raw, priv, 5)
+	if err != nil {
+		t.Fatalf("SignSysModelRawWithEpoch(5): %v", err)
+	}
+	if _, ep, err := VerifySysModelEnvelopeWithEpoch(env5, pub, 5); err != nil || ep != 5 {
+		t.Fatalf("epoch=5 with minEpoch=5: err=%v epoch=%d", err, ep)
+	}
+
+	// v1 envelope has epoch 0 and must be rejected once minEpoch > 0.
+	env1, err := SignSysModelRaw(raw, priv)
+	if err != nil {
+		t.Fatalf("SignSysModelRaw: %v", err)
+	}
+	_, ep1, err := VerifySysModelEnvelopeWithEpoch(env1, pub, 1)
+	if err == nil {
+		t.Fatalf("v1 envelope accepted with minEpoch=1 (epoch=%d)", ep1)
+	}
+	if !errors.Is(err, ErrSysModelEpochRollback) {
+		t.Fatalf("v1 minEpoch error = %v, want ErrSysModelEpochRollback", err)
+	}
+	// v1 remains accepted with minEpoch=0 and reports epoch 0.
+	if _, ep, err := VerifySysModelEnvelopeWithEpoch(env1, pub, 0); err != nil || ep != 0 {
+		t.Fatalf("v1 with minEpoch=0: err=%v epoch=%d", err, ep)
+	}
+
+	// UnwrapSysModelPayloadWithEpoch (signed) reports epoch and enforces floor.
+	unwrapped, signed, ep, sum, err := UnwrapSysModelPayloadWithEpoch(env6, pub, 5)
+	if err != nil || !signed || ep != 6 || !bytes.Equal(unwrapped, raw) || sum != SHA256Hex(raw) {
+		t.Fatalf("UnwrapSysModelPayloadWithEpoch(v2): err=%v signed=%v epoch=%d", err, signed, ep)
+	}
+	_, _, _, _, err = UnwrapSysModelPayloadWithEpoch(env3, pub, 5)
+	if !errors.Is(err, ErrSysModelEpochRollback) {
+		t.Fatalf("unwrap epoch=3 floor=5 error = %v, want ErrSysModelEpochRollback", err)
+	}
+
+	// Dev mode (pub nil): minEpoch>0 still requires v2 epoch >= floor.
+	unwrapped, signed, ep, _, err = UnwrapSysModelPayloadWithEpoch(env6, nil, 5)
+	if err != nil || !signed || ep != 6 || !bytes.Equal(unwrapped, raw) {
+		t.Fatalf("dev v2 unwrap: err=%v signed=%v epoch=%d", err, signed, ep)
+	}
+	_, _, _, _, err = UnwrapSysModelPayloadWithEpoch(env3, nil, 5)
+	if !errors.Is(err, ErrSysModelEpochRollback) {
+		t.Fatalf("dev epoch=3 floor=5 error = %v, want ErrSysModelEpochRollback", err)
+	}
+	_, _, _, _, err = UnwrapSysModelPayloadWithEpoch(env1, nil, 1)
+	if !errors.Is(err, ErrSysModelEpochRollback) {
+		t.Fatalf("dev v1 floor=1 error = %v, want ErrSysModelEpochRollback", err)
+	}
+	_, _, _, _, err = UnwrapSysModelPayloadWithEpoch(raw, nil, 1)
+	if !errors.Is(err, ErrSysModelEpochRollback) {
+		t.Fatalf("dev unsigned floor=1 error = %v, want ErrSysModelEpochRollback", err)
+	}
+	// Dev mode with floor 0 strips v2 header and returns its epoch.
+	unwrapped, signed, ep, _, err = UnwrapSysModelPayloadWithEpoch(env6, nil, 0)
+	if err != nil || !signed || ep != 6 || !bytes.Equal(unwrapped, raw) {
+		t.Fatalf("dev v2 floor=0 unwrap: err=%v signed=%v epoch=%d", err, signed, ep)
 	}
 }

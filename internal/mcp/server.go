@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,10 @@ type sysHooks struct {
 	listXDPQuarantine   func(xdpPinDir string) ([]bpf.XDPQuarantineEntry, error)
 	quarantineXDPPeer   func(xdpPinDir string, ip net.IP, pred uint8, conf uint8) error
 	unquarantineXDPPeer func(xdpPinDir string, ip netip.Addr) error
+	listCgroupPolicies  func(pinDir string) ([]bpf.SysCgroupPolicyEntry, error)
+	setCgroupPolicy     func(pinDir string, cgroupID uint64, pol bpf.SysCgroupPolicy) error
+	removeCgroupPolicy  func(pinDir string, cgroupID uint64) error
+	resolveCgroupID     func(spec string) (uint64, error)
 }
 
 func defaultSysHooks() sysHooks {
@@ -96,7 +101,27 @@ func defaultSysHooks() sysHooks {
 		listXDPQuarantine:   bpf.ListQuarantinedXDPPeersPinned,
 		quarantineXDPPeer:   bpf.QuarantineXDPPeerFromSysPinned,
 		unquarantineXDPPeer: bpf.UnquarantineXDPPeerPinned,
+		listCgroupPolicies:  bpf.ListCgroupPoliciesPinned,
+		setCgroupPolicy:     bpf.SetCgroupPolicyPinned,
+		removeCgroupPolicy:  bpf.RemoveCgroupPolicyPinned,
+		resolveCgroupID:     resolveSysCgroupSpec,
 	}
+}
+
+// resolveSysCgroupSpec accepts a numeric cgroup ID or a /sys/fs/cgroup/... path.
+func resolveSysCgroupSpec(spec string) (uint64, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return 0, fmt.Errorf("empty cgroup spec")
+	}
+	if strings.HasPrefix(spec, "/") {
+		return bpf.ResolveCgroupID(spec)
+	}
+	v, err := strconv.ParseUint(spec, 0, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid cgroup id/path %q (want uint64 or /sys/fs/cgroup/... path)", spec)
+	}
+	return v, nil
 }
 
 // Server exposes the syn4ps3 XDP neural swarm to any LLM via MCP JSON-RPC 2.0 over stdio.
@@ -854,6 +879,23 @@ func (s *Server) toolSpecs() []toolSpec {
 					"ttl":     map[string]any{"type": "string", "default": "5m", "description": "quarantine TTL duration (e.g. 5m)"},
 					"score":   map[string]any{"type": "integer", "minimum": 0, "default": 250},
 					"pin_dir": map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
+				},
+			},
+		},
+		{
+			Name:        "sys_cg_policy",
+			Description: "List or modify per-cgroup multi-model sys policies (model_id 0..3, enforcement mode, policy mask, confidence threshold). list is read-only; set/remove are mutating.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"op"},
+				"properties": map[string]any{
+					"op":             map[string]any{"type": "string", "enum": []string{"list", "set", "remove"}},
+					"cgroup":         map[string]any{"type": []string{"string", "integer"}, "description": "cgroup v2 path or numeric cgroup ID"},
+					"model_id":       map[string]any{"type": "integer", "minimum": 0, "maximum": bpf.SysMaxModels - 1, "default": 0},
+					"enforce":        map[string]any{"type": "string", "enum": []string{"audit", "lsm", "sigstop", "sigkill", "signal-stop", "signal-kill"}, "default": "audit"},
+					"policy_mask":    map[string]any{"type": "integer", "minimum": 0, "default": 0xFE},
+					"conf_threshold": map[string]any{"type": "integer", "minimum": 0, "maximum": 255, "default": 220},
+					"pin_dir":        map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
 				},
 			},
 		},
@@ -1649,6 +1691,134 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			"pin_dir": pinDir,
 			"op":      a.Op,
 			"updated": target,
+		}, nil
+
+	case "sys_cg_policy":
+		var a struct {
+			Op            string          `json:"op"`
+			Cgroup        json.RawMessage `json:"cgroup"`
+			ModelID       *int            `json:"model_id"`
+			Enforce       string          `json:"enforce"`
+			PolicyMask    *uint32         `json:"policy_mask"`
+			ConfThreshold *int            `json:"conf_threshold"`
+			PinDir        string          `json:"pin_dir"`
+		}
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		isMutating := false
+		switch a.Op {
+		case "list":
+		case "set", "remove":
+			isMutating = true
+		default:
+			return nil, errInvalidParams("unsupported sys_cg_policy op %q (use list, set, remove)", a.Op)
+		}
+		if err := s.toolPermitted(name, isMutating); err != nil {
+			return nil, err
+		}
+		pinDir, err := s.resolveSysPinDir(a.PinDir)
+		if err != nil {
+			return nil, err
+		}
+		if a.Op == "list" {
+			if s.sys.listCgroupPolicies == nil {
+				return nil, fmt.Errorf("sys cgroup policy reader not configured")
+			}
+			entries, err := s.sys.listCgroupPolicies(pinDir)
+			if err != nil {
+				return nil, err
+			}
+			if entries == nil {
+				entries = []bpf.SysCgroupPolicyEntry{}
+			}
+			return map[string]any{
+				"pin_dir":  pinDir,
+				"policies": entries,
+			}, nil
+		}
+		cgSpec := ""
+		if trimmed := bytes.TrimSpace(a.Cgroup); len(trimmed) > 0 && !bytes.Equal(trimmed, nullJSON) {
+			if trimmed[0] == '"' {
+				if err := json.Unmarshal(trimmed, &cgSpec); err != nil {
+					return nil, errInvalidParams("invalid cgroup: %v", err)
+				}
+			} else {
+				var id uint64
+				if err := json.Unmarshal(trimmed, &id); err != nil {
+					return nil, errInvalidParams("invalid cgroup (want id or path): %v", err)
+				}
+				cgSpec = strconv.FormatUint(id, 10)
+			}
+		}
+		cgSpec = strings.TrimSpace(cgSpec)
+		if cgSpec == "" {
+			return nil, errInvalidParams("cgroup is required for sys_cg_policy %s", a.Op)
+		}
+		if s.sys.resolveCgroupID == nil {
+			return nil, fmt.Errorf("sys cgroup resolver not configured")
+		}
+		cgID, err := s.sys.resolveCgroupID(cgSpec)
+		if err != nil {
+			return nil, errInvalidParams("%v", err)
+		}
+		if cgID == 0 {
+			return nil, errInvalidParams("cgroup must resolve to a non-zero id")
+		}
+		if a.Op == "remove" {
+			if s.sys.removeCgroupPolicy == nil {
+				return nil, fmt.Errorf("sys cgroup policy writer not configured")
+			}
+			if err := s.sys.removeCgroupPolicy(pinDir, cgID); err != nil {
+				return nil, err
+			}
+			return map[string]any{
+				"pin_dir":   pinDir,
+				"cgroup_id": cgID,
+				"removed":   true,
+			}, nil
+		}
+		modelID := 0
+		if a.ModelID != nil {
+			modelID = *a.ModelID
+		}
+		if modelID < 0 || modelID >= bpf.SysMaxModels {
+			return nil, errInvalidParams("model_id %d out of range [0..%d]", modelID, bpf.SysMaxModels-1)
+		}
+		mode := uint8(bpf.SysEnforceAudit)
+		if a.Enforce != "" {
+			mode, err = parseSysEnforceModeArg(a.Enforce)
+			if err != nil {
+				return nil, errInvalidParams("%v", err)
+			}
+		}
+		mask := uint32(0xFE)
+		if a.PolicyMask != nil {
+			mask = *a.PolicyMask
+		}
+		confThreshold := 220
+		if a.ConfThreshold != nil {
+			confThreshold = *a.ConfThreshold
+		}
+		if confThreshold < 0 || confThreshold > 255 {
+			return nil, errInvalidParams("conf_threshold %d out of range [0..255]", confThreshold)
+		}
+		pol := bpf.SysCgroupPolicy{
+			PolicyMask:    mask,
+			EnforceMode:   mode,
+			ModelID:       uint8(modelID),
+			ConfThreshold: uint8(confThreshold),
+		}
+		if s.sys.setCgroupPolicy == nil {
+			return nil, fmt.Errorf("sys cgroup policy writer not configured")
+		}
+		if err := s.sys.setCgroupPolicy(pinDir, cgID, pol); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"pin_dir":   pinDir,
+			"cgroup_id": cgID,
+			"policy":    pol,
 		}, nil
 
 	case "sys_quarantine":

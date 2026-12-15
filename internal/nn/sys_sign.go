@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,12 +19,26 @@ const SysModelSignedMagic = "SYNS"
 // SysModelSignedVersion is the current signed envelope format version.
 const SysModelSignedVersion uint8 = 1
 
-// SysModelSignedHeaderBytes is the fixed envelope header size:
+// SysModelSignedHeaderBytes is the fixed v1 envelope header size:
 // [0:4] magic "SYNS", [4] version, [5:8] reserved, [8:72] Ed25519 signature.
 const SysModelSignedHeaderBytes = 72
 
+// SysModelSignedVersion2 is the signed envelope format version carrying a
+// monotonic anti-rollback epoch.
+const SysModelSignedVersion2 uint8 = 2
+
+// SysModelSignedV2HeaderBytes is the fixed v2 envelope header size:
+// [0:4] magic "SYNS", [4] version 0x02, [5:8] reserved,
+// [8:16] uint64 little-endian epoch, [16:80] Ed25519 signature over
+// envelope[0:16] || rawModel.
+const SysModelSignedV2HeaderBytes = 80
+
 // ErrSysModelNotEnvelope reports that bytes lack the "SYNS" envelope header.
 var ErrSysModelNotEnvelope = errors.New("nn: not a signed SYNS model envelope")
+
+// ErrSysModelEpochRollback reports that a SYNS model would roll back below the
+// required anti-rollback epoch floor.
+var ErrSysModelEpochRollback = errors.New("nn: SYNS model epoch rollback rejected")
 
 // GenerateSysModelKeypair generates a fresh Ed25519 public/private keypair.
 func GenerateSysModelKeypair() (ed25519.PublicKey, ed25519.PrivateKey, error) {
@@ -125,36 +140,97 @@ func SignSysModelRaw(rawModel []byte, priv ed25519.PrivateKey) ([]byte, error) {
 	return env, nil
 }
 
-// IsSignedSysModelEnvelope reports whether b starts with the SYNS magic and
-// is long enough to contain the fixed header.
-func IsSignedSysModelEnvelope(b []byte) bool {
-	return len(b) >= SysModelSignedHeaderBytes && bytes.Equal(b[0:4], []byte(SysModelSignedMagic))
+// SignSysModelRawWithEpoch signs rawModel and returns a SYNS v2 envelope
+// (80-byte header + raw model payload) carrying a monotonic anti-rollback epoch.
+func SignSysModelRawWithEpoch(rawModel []byte, priv ed25519.PrivateKey, epoch uint64) ([]byte, error) {
+	if len(priv) != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("invalid Ed25519 private key length %d (want %d)", len(priv), ed25519.PrivateKeySize)
+	}
+	env := make([]byte, SysModelSignedV2HeaderBytes+len(rawModel))
+	copy(env[0:4], SysModelSignedMagic)
+	env[4] = SysModelSignedVersion2
+	// env[5:8] reserved zero bytes
+	binary.LittleEndian.PutUint64(env[8:16], epoch)
+	copy(env[SysModelSignedV2HeaderBytes:], rawModel)
+	// Signature binds header magic/version/reserved/epoch AND the payload.
+	signedMsg := make([]byte, 16+len(rawModel))
+	copy(signedMsg[:16], env[0:16])
+	copy(signedMsg[16:], rawModel)
+	sig := ed25519.Sign(priv, signedMsg)
+	copy(env[16:80], sig)
+	return env, nil
 }
 
-// VerifySysModelEnvelope validates a SYNS envelope and its Ed25519 signature,
-// returning the raw inner payload slice on success.
-func VerifySysModelEnvelope(envelope []byte, pub ed25519.PublicKey) ([]byte, error) {
-	if len(pub) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("invalid Ed25519 public key length %d (want %d)", len(pub), ed25519.PublicKeySize)
+// IsSignedSysModelEnvelope reports whether b starts with the SYNS magic and
+// is long enough to contain the fixed header for its version.
+func IsSignedSysModelEnvelope(b []byte) bool {
+	if len(b) < 5 || !bytes.Equal(b[0:4], []byte(SysModelSignedMagic)) {
+		return false
 	}
-	if len(envelope) < SysModelSignedHeaderBytes {
-		return nil, fmt.Errorf("%w: truncated envelope (%d bytes, want >= %d)", ErrSysModelNotEnvelope, len(envelope), SysModelSignedHeaderBytes)
+	switch b[4] {
+	case SysModelSignedVersion2:
+		return len(b) >= SysModelSignedV2HeaderBytes
+	case SysModelSignedVersion:
+		return len(b) >= SysModelSignedHeaderBytes
+	default:
+		return len(b) >= SysModelSignedHeaderBytes
+	}
+}
+
+// VerifySysModelEnvelope validates a SYNS envelope (v1 or v2) and its Ed25519
+// signature with no anti-rollback floor, returning the raw inner payload slice.
+func VerifySysModelEnvelope(envelope []byte, pub ed25519.PublicKey) ([]byte, error) {
+	raw, _, err := VerifySysModelEnvelopeWithEpoch(envelope, pub, 0)
+	return raw, err
+}
+
+// VerifySysModelEnvelopeWithEpoch validates a SYNS envelope (v1 or v2), checks
+// its Ed25519 signature, and enforces the monotonic anti-rollback epoch floor.
+func VerifySysModelEnvelopeWithEpoch(envelope []byte, pub ed25519.PublicKey, minEpoch uint64) (rawModel []byte, epoch uint64, err error) {
+	if len(pub) != ed25519.PublicKeySize {
+		return nil, 0, fmt.Errorf("invalid Ed25519 public key length %d (want %d)", len(pub), ed25519.PublicKeySize)
+	}
+	if len(envelope) < 8 {
+		return nil, 0, fmt.Errorf("%w: truncated envelope (%d bytes, want >= %d)", ErrSysModelNotEnvelope, len(envelope), 8)
 	}
 	if !bytes.Equal(envelope[0:4], []byte(SysModelSignedMagic)) {
-		return nil, fmt.Errorf("%w: bad magic %q", ErrSysModelNotEnvelope, envelope[0:4])
-	}
-	if envelope[4] != SysModelSignedVersion {
-		return nil, fmt.Errorf("unsupported SYNS envelope version %d (want %d)", envelope[4], SysModelSignedVersion)
+		return nil, 0, fmt.Errorf("%w: bad magic %q", ErrSysModelNotEnvelope, envelope[0:4])
 	}
 	if !bytes.Equal(envelope[5:8], []byte{0, 0, 0}) {
-		return nil, fmt.Errorf("invalid SYNS reserved header bytes %x", envelope[5:8])
+		return nil, 0, fmt.Errorf("invalid SYNS reserved header bytes %x", envelope[5:8])
 	}
-	sig := envelope[8:72]
-	payload := envelope[SysModelSignedHeaderBytes:]
-	if !ed25519.Verify(pub, payload, sig) {
-		return nil, errors.New("invalid SYNS model signature")
+	switch envelope[4] {
+	case SysModelSignedVersion:
+		if len(envelope) < SysModelSignedHeaderBytes {
+			return nil, 0, fmt.Errorf("%w: truncated v1 envelope (%d bytes, want >= %d)", ErrSysModelNotEnvelope, len(envelope), SysModelSignedHeaderBytes)
+		}
+		payload := envelope[SysModelSignedHeaderBytes:]
+		if !ed25519.Verify(pub, payload, envelope[8:72]) {
+			return nil, 0, errors.New("invalid SYNS model signature")
+		}
+		if minEpoch > 0 {
+			return nil, 0, fmt.Errorf("%w: v1 envelope has no epoch (epoch 0 < minEpoch %d)", ErrSysModelEpochRollback, minEpoch)
+		}
+		return payload, 0, nil
+	case SysModelSignedVersion2:
+		if len(envelope) < SysModelSignedV2HeaderBytes {
+			return nil, 0, fmt.Errorf("%w: truncated v2 envelope (%d bytes, want >= %d)", ErrSysModelNotEnvelope, len(envelope), SysModelSignedV2HeaderBytes)
+		}
+		epoch := binary.LittleEndian.Uint64(envelope[8:16])
+		payload := envelope[SysModelSignedV2HeaderBytes:]
+		signedMsg := make([]byte, 16+len(payload))
+		copy(signedMsg[:16], envelope[0:16])
+		copy(signedMsg[16:], payload)
+		if !ed25519.Verify(pub, signedMsg, envelope[16:80]) {
+			return nil, 0, errors.New("invalid SYNS v2 model signature")
+		}
+		if epoch < minEpoch {
+			return nil, 0, fmt.Errorf("%w: envelope epoch %d < required minimum epoch %d", ErrSysModelEpochRollback, epoch, minEpoch)
+		}
+		return payload, epoch, nil
+	default:
+		return nil, 0, fmt.Errorf("unsupported SYNS envelope version %d (want %d or %d)", envelope[4], SysModelSignedVersion, SysModelSignedVersion2)
 	}
-	return payload, nil
 }
 
 // SHA256Hex returns the lowercase hex SHA-256 digest of b.
@@ -171,22 +247,50 @@ func SHA256Hex(b []byte) string {
 // mode: a SYNS envelope is stripped (signed=true), anything else passes
 // through unchanged (signed=false).
 func UnwrapSysModelPayload(payload []byte, pub ed25519.PublicKey) (rawOrJSON []byte, signed bool, sha256Hex string, err error) {
+	raw, signed, _, sha256Hex, err := UnwrapSysModelPayloadWithEpoch(payload, pub, 0)
+	return raw, signed, sha256Hex, err
+}
+
+// UnwrapSysModelPayloadWithEpoch returns the inner raw or JSON model bytes,
+// whether a signed envelope was stripped, the envelope epoch (0 for v1 or
+// unsigned payloads), and the SHA-256 hex digest of those inner bytes.
+//
+// When pub != nil the function is strict fail-closed via
+// VerifySysModelEnvelopeWithEpoch. When pub == nil it operates in unsigned dev
+// mode, but minEpoch > 0 still requires a v2 envelope whose signed epoch is at
+// least minEpoch (v1 and unsigned payloads are rejected).
+func UnwrapSysModelPayloadWithEpoch(payload []byte, pub ed25519.PublicKey, minEpoch uint64) (rawOrJSON []byte, signed bool, epoch uint64, sha256Hex string, err error) {
 	if pub != nil {
-		raw, err := VerifySysModelEnvelope(payload, pub)
+		raw, epoch, err := VerifySysModelEnvelopeWithEpoch(payload, pub, minEpoch)
 		if err != nil {
-			return nil, false, "", fmt.Errorf("verify sys_model envelope: %w", err)
+			return nil, false, 0, "", fmt.Errorf("verify sys_model envelope: %w", err)
 		}
-		return raw, true, SHA256Hex(raw), nil
+		return raw, true, epoch, SHA256Hex(raw), nil
 	}
 	if IsSignedSysModelEnvelope(payload) {
-		if payload[4] != SysModelSignedVersion {
-			return nil, false, "", fmt.Errorf("unsupported SYNS envelope version %d (want %d)", payload[4], SysModelSignedVersion)
-		}
 		if !bytes.Equal(payload[5:8], []byte{0, 0, 0}) {
-			return nil, false, "", fmt.Errorf("invalid SYNS reserved header bytes %x", payload[5:8])
+			return nil, false, 0, "", fmt.Errorf("invalid SYNS reserved header bytes %x", payload[5:8])
 		}
-		raw := payload[SysModelSignedHeaderBytes:]
-		return raw, true, SHA256Hex(raw), nil
+		switch payload[4] {
+		case SysModelSignedVersion:
+			if minEpoch > 0 {
+				return nil, false, 0, "", fmt.Errorf("%w: v1 envelope has no epoch (epoch 0 < minEpoch %d)", ErrSysModelEpochRollback, minEpoch)
+			}
+			raw := payload[SysModelSignedHeaderBytes:]
+			return raw, true, 0, SHA256Hex(raw), nil
+		case SysModelSignedVersion2:
+			epoch := binary.LittleEndian.Uint64(payload[8:16])
+			if epoch < minEpoch {
+				return nil, false, 0, "", fmt.Errorf("%w: envelope epoch %d < required minimum epoch %d", ErrSysModelEpochRollback, epoch, minEpoch)
+			}
+			raw := payload[SysModelSignedV2HeaderBytes:]
+			return raw, true, epoch, SHA256Hex(raw), nil
+		default:
+			return nil, false, 0, "", fmt.Errorf("unsupported SYNS envelope version %d (want %d or %d)", payload[4], SysModelSignedVersion, SysModelSignedVersion2)
+		}
 	}
-	return payload, false, SHA256Hex(payload), nil
+	if minEpoch > 0 {
+		return nil, false, 0, "", fmt.Errorf("%w: unsigned model payload has no epoch (minEpoch %d requires a signed v2 envelope)", ErrSysModelEpochRollback, minEpoch)
+	}
+	return payload, false, 0, SHA256Hex(payload), nil
 }

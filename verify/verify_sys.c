@@ -301,6 +301,7 @@ int main(void) {
     assert(sizeof(struct sys_inode_key) == 16);
     assert(sizeof(struct sys_peer_key) == 16);
     assert(sizeof(struct sys_suspect_peer) == 16);
+    assert(sizeof(struct sys_cgroup_policy) == 8);
     assert(offsetof(struct sys_event, peer_family) == 49);
     assert(offsetof(struct sys_event, peer_ip6) == 112);
     assert(sizeof(((struct sys_event *)0)->peer_ip6) == 16);

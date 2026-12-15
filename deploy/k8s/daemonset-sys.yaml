@@ -29,9 +29,17 @@ spec:
       hostPID: true
       dnsPolicy: ClusterFirstWithHostNet
       terminationGracePeriodSeconds: 15
+      securityContext:
+        # containerd's default AppArmor profile blocks /sys/fs/bpf writes and
+        # bpf() syscalls even with privileged: false; Unconfined is required
+        # on GKE 1.36 / Ubuntu 24.04 containerd nodes.
+        appArmorProfile:
+          type: Unconfined
+        seccompProfile:
+          type: Unconfined
       containers:
         - name: syn4ps3-sys
-          image: ghcr.io/fr0g-66723067-io/syn4ps3:v0.5.0
+          image: ghcr.io/fr0g-66723067-io/syn4ps3:v0.7.0
           imagePullPolicy: IfNotPresent
           # Audit-first rollout: observe kernel events without enforcing. Once
           # alert/telemetry baselines are validated, switch --enforce to block
@@ -58,6 +66,9 @@ spec:
             #
             # Tracepoint-only mode (no BPF LSM trampolines): add --no-lsm and
             # drop SYS_ADMIN / /sys/kernel/security below.
+            # Optional OCSF alert emission with minimum epoch gating:
+            # - --alert-format=ocsf
+            # - --min-epoch=1
           env:
             - name: POD_NAME
               valueFrom:
@@ -75,16 +86,21 @@ spec:
             privileged: false
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
+            runAsUser: 0
             capabilities:
               drop:
                 - ALL
               add:
-                # BPF maps/programs, PERFMON for tracepoints, and SYS_ADMIN
-                # for BPF LSM trampoline attachment (Linux requirement).
+                # BPF maps/programs, PERFMON for tracepoints, SYS_ADMIN
+                # for BPF LSM trampoline attachment (Linux requirement),
+                # DAC_OVERRIDE to open bpffs/tracing files as root, and
+                # SYS_RESOURCE to raise RLIMIT_MEMLOCK for BPF maps.
                 # For tracepoint-only mode remove SYS_ADMIN and add --no-lsm.
                 - BPF
                 - PERFMON
                 - SYS_ADMIN
+                - DAC_OVERRIDE
+                - SYS_RESOURCE
           livenessProbe:
             httpGet:
               path: /healthz
@@ -118,6 +134,9 @@ spec:
             - name: cgroupfs
               mountPath: /sys/fs/cgroup
               readOnly: true
+            - name: tracefs
+              mountPath: /sys/kernel/tracing
+              readOnly: true
       volumes:
         - name: sys-model
           configMap:
@@ -133,6 +152,10 @@ spec:
         - name: cgroupfs
           hostPath:
             path: /sys/fs/cgroup
+            type: Directory
+        - name: tracefs
+          hostPath:
+            path: /sys/kernel/tracing
             type: Directory
 ---
 apiVersion: v1

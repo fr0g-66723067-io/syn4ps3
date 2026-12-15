@@ -13,6 +13,15 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type sysv2SysCgroupPolicy struct {
+	_             structs.HostLayout
+	PolicyMask    uint32
+	EnforceMode   uint8
+	ModelId       uint8
+	ConfThreshold uint8
+	Flags         uint8
+}
+
 type sysv2SysCgroupState struct {
 	_          structs.HostLayout
 	LastNs     uint64
@@ -99,22 +108,27 @@ type sysv2SysProcState struct {
 }
 
 type sysv2SysScratch struct {
-	_          structs.HostLayout
-	InEval     uint32
-	Inputs     [64]int8
-	H1         [32]int8
-	H2         [16]int8
-	Out        [8]int8
-	PathHint   [32]int8
-	ParentName [32]int8
-	PeerFamily uint8
-	PeerIp6    [16]uint8
-	_          [3]byte
-	TmpInode   sysv2SysInodeKey
-	TmpComm    sysv2SysCommKey
-	TmpCg      sysv2SysCgroupState
-	TmpPeer    sysv2SysPeerKey
-	InitProc   sysv2SysProcState
+	_                structs.HostLayout
+	InEval           uint32
+	Inputs           [64]int8
+	H1               [32]int8
+	H2               [16]int8
+	Out              [8]int8
+	PathHint         [32]int8
+	ParentName       [32]int8
+	PeerFamily       uint8
+	PeerIp6          [16]uint8
+	_                [3]byte
+	TmpInode         sysv2SysInodeKey
+	TmpComm          sysv2SysCommKey
+	TmpCg            sysv2SysCgroupState
+	TmpPeer          sysv2SysPeerKey
+	EffPolicyMask    uint32
+	EffEnforceMode   uint8
+	EffConfThreshold uint8
+	EffModelId       uint8
+	EffPolicyActive  uint8
+	InitProc         sysv2SysProcState
 }
 
 type sysv2SysSuspectPeer struct {
@@ -152,6 +166,7 @@ const (
 	sysv2MapSysAllowCommMap       = "sys_allow_comm_map"
 	sysv2MapSysAllowInodeMap      = "sys_allow_inode_map"
 	sysv2MapSysAllowPidMap        = "sys_allow_pid_map"
+	sysv2MapSysCgPolicyMap        = "sys_cg_policy_map"
 	sysv2MapSysCgroupMap          = "sys_cgroup_map"
 	sysv2MapSysCtrlMap            = "sys_ctrl_map"
 	sysv2MapSysEventsRb           = "sys_events_rb"
@@ -262,6 +277,7 @@ type sysv2MapSpecs struct {
 	SysAllowCommMap   *ebpf.MapSpec `ebpf:"sys_allow_comm_map"`
 	SysAllowInodeMap  *ebpf.MapSpec `ebpf:"sys_allow_inode_map"`
 	SysAllowPidMap    *ebpf.MapSpec `ebpf:"sys_allow_pid_map"`
+	SysCgPolicyMap    *ebpf.MapSpec `ebpf:"sys_cg_policy_map"`
 	SysCgroupMap      *ebpf.MapSpec `ebpf:"sys_cgroup_map"`
 	SysCtrlMap        *ebpf.MapSpec `ebpf:"sys_ctrl_map"`
 	SysEventsRb       *ebpf.MapSpec `ebpf:"sys_events_rb"`
@@ -304,6 +320,7 @@ type sysv2Maps struct {
 	SysAllowCommMap   *ebpf.Map `ebpf:"sys_allow_comm_map"`
 	SysAllowInodeMap  *ebpf.Map `ebpf:"sys_allow_inode_map"`
 	SysAllowPidMap    *ebpf.Map `ebpf:"sys_allow_pid_map"`
+	SysCgPolicyMap    *ebpf.Map `ebpf:"sys_cg_policy_map"`
 	SysCgroupMap      *ebpf.Map `ebpf:"sys_cgroup_map"`
 	SysCtrlMap        *ebpf.Map `ebpf:"sys_ctrl_map"`
 	SysEventsRb       *ebpf.Map `ebpf:"sys_events_rb"`
@@ -322,6 +339,7 @@ func (m *sysv2Maps) Close() error {
 		m.SysAllowCommMap,
 		m.SysAllowInodeMap,
 		m.SysAllowPidMap,
+		m.SysCgPolicyMap,
 		m.SysCgroupMap,
 		m.SysCtrlMap,
 		m.SysEventsRb,
