@@ -3,6 +3,7 @@
 package bpf
 
 import (
+	"os"
 	"testing"
 
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
@@ -42,9 +43,13 @@ func TestSysLoadAttachAuditSmoke(t *testing.T) {
 	if !hasBPFVerifyCap() {
 		t.Skip("skipping sys load/attach smoke (requires root/CAP_BPF)")
 	}
-	model, _, err := nn.TrainV2SysModel(2026, 60)
+	model, err := nn.LoadV2JSON("../../testdata/v2_sys_model.json")
 	if err != nil {
-		t.Fatalf("TrainV2SysModel: %v", err)
+		// Fall back to training only if the pre-trained fixture is absent.
+		model, _, err = nn.TrainV2SysModel(2026, 20)
+		if err != nil {
+			t.Fatalf("TrainV2SysModel: %v", err)
+		}
 	}
 	runner, err := LoadAndAttachSys(SysLoadOptions{
 		Models: map[uint8]nn.V2Model{0: model},
@@ -95,12 +100,16 @@ func TestSysLoadAttachAuditSmoke(t *testing.T) {
 		t.Fatalf("DelAllowComm: %v", err)
 	}
 
-	ino, err := ResolveBinaryInode("/bin/sh")
+	selfPath, err := os.Executable()
 	if err != nil {
-		t.Fatalf("ResolveBinaryInode(/bin/sh): %v", err)
+		t.Fatalf("os.Executable: %v", err)
+	}
+	ino, err := ResolveBinaryInode(selfPath)
+	if err != nil {
+		t.Fatalf("ResolveBinaryInode(%s): %v", selfPath, err)
 	}
 	if ino.Ino == 0 {
-		t.Fatalf("ResolveBinaryInode(/bin/sh) returned zero inode: %+v", ino)
+		t.Fatalf("ResolveBinaryInode(%s) returned zero inode: %+v", selfPath, ino)
 	}
 	if err := runner.AddAllowInode(ino); err != nil {
 		t.Fatalf("AddAllowInode: %v", err)

@@ -56,6 +56,18 @@ char _license[] SEC("license") = "Dual BSD/GPL";
 /* -------------------------------------------------------------------------
  * Per-CPU scratchpad (keeps event path hints off the BPF stack).
  * ------------------------------------------------------------------------- */
+struct sys_comm_key {
+    char comm[SYS_COMM_LEN];
+};
+
+struct sys_cgroup_state {
+    __u64 last_ns;
+    __u32 anom_score;
+    __u32 crash_count;
+    __u32 priv_count;
+    __u32 rwx_count;
+};
+
 struct sys_scratch {
     __u32 in_eval;
     __s8 inputs[V2_IN_DIM];
@@ -66,11 +78,10 @@ struct sys_scratch {
     char parent_name[SYS_PATH_HINT_LEN];
     __u8 peer_family;
     __u8 peer_ip6[16];
+    struct sys_inode_key tmp_inode;
+    struct sys_comm_key tmp_comm;
+    struct sys_cgroup_state tmp_cg;
     struct sys_proc_state init_proc;
-};
-
-struct sys_comm_key {
-    char comm[SYS_COMM_LEN];
 };
 
 /* -------------------------------------------------------------------------
@@ -138,14 +149,6 @@ struct {
     __type(key, struct sys_inode_key);
     __type(value, __u8);
 } sys_allow_inode_map SEC(".maps");
-
-struct sys_cgroup_state {
-    __u64 last_ns;
-    __u32 anom_score;
-    __u32 crash_count;
-    __u32 priv_count;
-    __u32 rwx_count;
-};
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -418,20 +421,26 @@ static __always_inline struct sys_proc_state *sys_begin_tp(__u8 hook_id) {
     return ps;
 }
 
-static __always_inline int sys_is_exempt(const struct sys_ctrl *ctrl,
-                                         __u32 tgid, __u64 cgroup_id,
-                                         const char comm[SYS_COMM_LEN],
-                                         __u32 task_flags) {
+static __attribute__((noinline)) int
+sys_check_exempt_sc(struct sys_ctrl *ctrl, struct sys_proc_state *ps,
+                    struct sys_scratch *sc) {
+    struct task_struct *task = bpf_get_current_task_btf();
+    __u32 task_flags = 0;
+    if (task)
+        SYS_CORE_READ_INTO(&task_flags, task, flags);
     if (task_flags & PF_KTHREAD)
         return 1;
+    __u32 tgid = ps->tgid;
     if (tgid <= 1U)
         return 1;
     if (ctrl && tgid == ctrl->self_tgid)
         return 1;
 
-    struct sys_inode_key ik = {};
-    if (sys_current_exe_inode(&ik)) {
-        __u8 *iv = bpf_map_lookup_elem(&sys_allow_inode_map, &ik);
+    struct sys_inode_key *ik = &sc->tmp_inode;
+    ik->dev = 0;
+    ik->ino = 0;
+    if (sys_current_exe_inode(ik)) {
+        __u8 *iv = bpf_map_lookup_elem(&sys_allow_inode_map, ik);
         if (iv && *iv != 0) {
             sys_inc_stat(SYS_STAT_INODE_ALLOW_SKIP);
             return 1;
@@ -441,15 +450,16 @@ static __always_inline int sys_is_exempt(const struct sys_ctrl *ctrl,
     __u8 *v = bpf_map_lookup_elem(&sys_allow_pid_map, &tgid);
     if (v && *v != 0)
         return 1;
+    __u64 cgroup_id = ps->cgroup_id;
     v = bpf_map_lookup_elem(&sys_allow_cgroup_map, &cgroup_id);
     if (v && *v != 0)
         return 1;
 
-    struct sys_comm_key ck = {};
+    struct sys_comm_key *ck = &sc->tmp_comm;
 #pragma unroll
     for (int i = 0; i < SYS_COMM_LEN; i++)
-        ck.comm[i] = comm[i];
-    v = bpf_map_lookup_elem(&sys_allow_comm_map, &ck);
+        ck->comm[i] = ps->comm[i];
+    v = bpf_map_lookup_elem(&sys_allow_comm_map, ck);
     if (v && *v != 0)
         return 1;
     return 0;
@@ -646,6 +656,108 @@ static long sys_l2_neuron_cb(__u64 j, void *ctx) {
 }
 
 /*
+ * Sibling noinline helpers keep each BPF stack frame small and avoid
+ * nesting big layers under bpf_loop's callback frame.
+ */
+static __attribute__((noinline)) void
+sys_fill_features(struct sys_proc_state *ps, __u32 hook_id,
+                  struct sys_scratch *sc) {
+    sys_proc_to_features(ps, (__u8)hook_id, sc->inputs);
+}
+
+static __attribute__((noinline)) void
+sys_run_l1_l2(struct sys_scratch *sc, struct v2_model *m,
+              struct v2_luts *luts) {
+    struct sys_eval_ctx ectx = {
+        .m = m,
+        .luts = luts,
+        .sc = sc,
+    };
+    bpf_loop(V2_H1_DIM, sys_l1_neuron_cb, &ectx, 0);
+    bpf_loop(V2_H2_DIM, sys_l2_neuron_cb, &ectx, 0);
+}
+
+// Intentionally mirrors v2_eval_l3_and_softmax in bpf/v2_core.h with unroll disabled
+// to fit the Linux 6.8 eBPF verifier stack budget; keep in sync with v2_core.h on any model-math change.
+static __attribute__((noinline)) int
+sys_eval_l3_all(const struct v2_model *m, struct sys_scratch *sc,
+                const struct v2_luts *luts) {
+    __u32 sh = m->shift3;
+    if (sh > V2_MAX_SHIFT)
+        sh = V2_MAX_SHIFT;
+
+    __u8 best = 0;
+    __s32 best_val = -128;
+#pragma clang loop unroll(disable)
+    for (__u32 o = 0; o < V2_OUT_DIM; o++) {
+        __u32 oi = o & (V2_OUT_DIM - 1);
+        __s64 acc64 = (__s64)m->b3[oi];
+#pragma clang loop unroll(disable)
+        for (__u32 j = 0; j < V2_H2_DIM; j++) {
+            __u32 ji = j & (V2_H2_DIM - 1);
+            __s32 h2v = (__s32)sc->h2[ji];
+            __s32 wv = (__s32)m->w3[oi][ji];
+            acc64 += (__s64)h2v * (__s64)wv;
+        }
+        __s32 acc = v2_clamp_s32(acc64) >> sh;
+        __s8 v = v2_clamp_s8(acc);
+        sc->out[oi] = v;
+        if (oi == 0 || (__s32)v > best_val) {
+            best_val = (__s32)v;
+            best = (__u8)oi;
+        }
+    }
+
+    __u32 denom = 0;
+    __u32 num = 1024;
+    if (luts) {
+        num = luts->exp_lut[0];
+        if (num == 0)
+            num = 1024;
+#pragma clang loop unroll(disable)
+        for (__u32 o = 0; o < V2_OUT_DIM; o++) {
+            __u32 oi = o & (V2_OUT_DIM - 1);
+            __s32 delta = best_val - (__s32)sc->out[oi];
+            if (delta < 0)
+                delta = 0;
+            else if (delta > 255)
+                delta = 255;
+            denom += luts->exp_lut[(__u32)delta & 0xFFU];
+        }
+    }
+    __u8 conf;
+    if (denom == 0) {
+        conf = 255;
+    } else {
+        __u32 c = (num * 255U) / denom;
+        if (c > 255U)
+            c = 255U;
+        conf = (__u8)c;
+    }
+    return (int)(((__u32)conf << 8) | (__u32)best);
+}
+
+static __attribute__((noinline)) int
+sys_run_l3_and_emit(struct sys_proc_state *ps, __u32 hook_id,
+                    struct sys_scratch *sc, struct v2_model *m) {
+    __u32 zero = 0;
+    struct v2_luts *luts = bpf_map_lookup_elem(&sys_lut_map, &zero);
+    int res = sys_eval_l3_all(m, sc, luts);
+    __u8 pred = (__u8)(res & 0xFF);
+    __u8 conf = (__u8)((res >> 8) & 0xFF);
+
+    ps->last_pred = pred;
+    ps->last_conf = conf;
+    sys_inc_stat(SYS_STAT_EVAL_COUNT);
+
+    struct sys_ctrl *ctrl = bpf_map_lookup_elem(&sys_ctrl_map, &zero);
+    if (ctrl && (ctrl->flags & SYS_FLAG_RECORD_FEATURES))
+        sys_emit_sample(ps, (__u8)hook_id, pred, conf, sc);
+
+    return res;
+}
+
+/*
  * Shared MLP core (2 args — eBPF ABI limit is 5 registers per subprogram).
  * Returns -1 when evaluation could not run, otherwise
  * ((conf << 8) | pred).
@@ -677,58 +789,49 @@ sys_eval_mlp_core(struct sys_proc_state *ps, __u32 hook_id) {
     }
 
     sc->in_eval = 1;
-    sys_proc_to_features(ps, (__u8)hook_id, sc->inputs);
-    struct sys_eval_ctx ectx = {
-        .m = m,
-        .luts = luts,
-        .sc = sc,
-    };
-    bpf_loop(V2_H1_DIM, sys_l1_neuron_cb, &ectx, 0);
-    bpf_loop(V2_H2_DIM, sys_l2_neuron_cb, &ectx, 0);
-    __u8 pred = 0;
-    __u8 conf = 0;
-    v2_eval_l3_and_softmax(m, luts, sc->h2, sc->out, &pred, &conf);
+    sys_fill_features(ps, hook_id, sc);
+    sys_run_l1_l2(sc, m, luts);
+    int res = sys_run_l3_and_emit(ps, hook_id, sc, m);
     sc->in_eval = 0;
-
-    ps->last_pred = pred;
-    ps->last_conf = conf;
-    sys_inc_stat(SYS_STAT_EVAL_COUNT);
-
-    if (ctrl->flags & SYS_FLAG_RECORD_FEATURES)
-        sys_emit_sample(ps, (__u8)hook_id, pred, conf, sc);
-
-    return (int)(((__u32)conf << 8) | (__u32)pred);
+    return res;
 }
 
 /* Record a high-confidence anomaly into the per-cgroup aggregate map. */
-static __always_inline void sys_cgroup_observe(const struct sys_proc_state *ps,
-                                               __u8 conf) {
+static __attribute__((noinline)) void
+sys_cgroup_observe_sc(struct sys_proc_state *ps, struct sys_scratch *sc,
+                      __u32 conf) {
     __u64 cgid = ps->cgroup_id;
     if (!cgid)
         return;
-    struct sys_cgroup_state st = {};
+    struct sys_cgroup_state *st = &sc->tmp_cg;
     struct sys_cgroup_state *cg = bpf_map_lookup_elem(&sys_cgroup_map, &cgid);
     if (cg) {
-        st.last_ns = cg->last_ns;
-        st.anom_score = cg->anom_score;
-        st.crash_count = cg->crash_count;
-        st.priv_count = cg->priv_count;
-        st.rwx_count = cg->rwx_count;
+        st->last_ns = cg->last_ns;
+        st->anom_score = cg->anom_score;
+        st->crash_count = cg->crash_count;
+        st->priv_count = cg->priv_count;
+        st->rwx_count = cg->rwx_count;
+    } else {
+        st->last_ns = 0;
+        st->anom_score = 0;
+        st->crash_count = 0;
+        st->priv_count = 0;
+        st->rwx_count = 0;
     }
-    st.last_ns = bpf_ktime_get_ns();
+    st->last_ns = bpf_ktime_get_ns();
     __u32 add = (__u32)(conf >> 2);
     if (add == 0U)
         add = 1U;
-    __u32 score = st.anom_score + add;
-    st.anom_score = score > 255U ? 255U : score;
+    __u32 score = st->anom_score + add;
+    st->anom_score = score > 255U ? 255U : score;
     if (ps->sigsegv_count > 0U || ps->sigabort_count > 0U)
-        st.crash_count++;
+        st->crash_count++;
     if ((ps->start_euid != 0U && ps->last_euid == 0U) ||
         (ps->flags & SYS_PFLAG_CRED_DRIFT))
-        st.priv_count++;
+        st->priv_count++;
     if (ps->flags & SYS_PFLAG_RWX_SEEN)
-        st.rwx_count++;
-    bpf_map_update_elem(&sys_cgroup_map, &cgid, &st, BPF_ANY);
+        st->rwx_count++;
+    bpf_map_update_elem(&sys_cgroup_map, &cgid, st, BPF_ANY);
 }
 
 /*
@@ -776,17 +879,18 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
         }
     }
 
-    struct task_struct *task = bpf_get_current_task_btf();
-    __u32 task_flags = 0;
-    if (task)
-        SYS_CORE_READ_INTO(&task_flags, task, flags);
-    if (sys_is_exempt(ctrl, ps->tgid, ps->cgroup_id, ps->comm, task_flags)) {
+    struct sys_scratch *sc = sys_scratch();
+    if (!sc) {
+        sys_inc_stat(SYS_STAT_ERR);
+        return;
+    }
+    if (sys_check_exempt_sc(ctrl, ps, sc)) {
         sys_inc_stat(SYS_STAT_ALLOWLIST_SKIP);
         return;
     }
 
     if (pred != 0U && conf >= ctrl->conf_threshold)
-        sys_cgroup_observe(ps, conf);
+        sys_cgroup_observe_sc(ps, sc, conf);
 
     if (match) {
         sys_inc_stat(SYS_STAT_ALERT_COUNT);
@@ -853,17 +957,18 @@ sys_eval_lsm(struct sys_proc_state *ps, __u32 hook_id, __u32 peer_ip4,
         }
     }
 
-    struct task_struct *task = bpf_get_current_task_btf();
-    __u32 task_flags = 0;
-    if (task)
-        SYS_CORE_READ_INTO(&task_flags, task, flags);
-    if (sys_is_exempt(ctrl, ps->tgid, ps->cgroup_id, ps->comm, task_flags)) {
+    struct sys_scratch *sc = sys_scratch();
+    if (!sc) {
+        sys_inc_stat(SYS_STAT_ERR);
+        return 0;
+    }
+    if (sys_check_exempt_sc(ctrl, ps, sc)) {
         sys_inc_stat(SYS_STAT_ALLOWLIST_SKIP);
         return 0;
     }
 
     if (pred != 0U && conf >= ctrl->conf_threshold)
-        sys_cgroup_observe(ps, conf);
+        sys_cgroup_observe_sc(ps, sc, conf);
 
     if (match && !scope_out && ctrl->enforce_mode == SYS_ENFORCE_LSM) {
         sys_inc_stat(SYS_STAT_ALERT_COUNT);
@@ -935,11 +1040,11 @@ int sys_tp_exec(struct trace_event_raw_sched_process_exec *ctx) {
 }
 
 SEC("tracepoint/sched/sched_process_exit")
-int sys_tp_exit(struct trace_event_raw_sched_process_exit *ctx) {
+int sys_tp_exit(void *ctx) {
     __u64 pidtgid = bpf_get_current_pid_tgid();
     __u32 tgid = (__u32)(pidtgid >> 32);
     __u32 pid = (__u32)pidtgid;
-    if (tgid == 0U || (__u32)ctx->pid != tgid || pid != tgid)
+    if (tgid == 0U || pid != tgid)
         return 0;
 
     struct sys_proc_state *ps = bpf_map_lookup_elem(&sys_proc_map, &tgid);

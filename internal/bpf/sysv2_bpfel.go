@@ -104,6 +104,9 @@ type sysv2SysScratch struct {
 	PeerFamily uint8
 	PeerIp6    [16]uint8
 	_          [3]byte
+	TmpInode   sysv2SysInodeKey
+	TmpComm    sysv2SysCommKey
+	TmpCg      sysv2SysCgroupState
 	InitProc   sysv2SysProcState
 }
 
