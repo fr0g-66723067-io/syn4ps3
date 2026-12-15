@@ -88,25 +88,27 @@ const (
 
 // Stats array indices (SYS_STAT_*); backing map has SysStatMax entries.
 const (
-	SysStatEventsTotal   = 0
-	SysStatEvalCount     = 1
-	SysStatAlertCount    = 2
-	SysStatLSMDeny       = 3
-	SysStatSigStop       = 4
-	SysStatSigKill       = 5
-	SysStatAllowlistSkip = 6
-	SysStatReentrantSkip = 7
-	SysStatRingEmit      = 8
-	SysStatRingDrop      = 9
-	SysStatSampleEmit    = 10
-	SysStatSampleDrop    = 11
-	SysStatCredDriftHits = 12
-	SysStatMemAnomHits   = 13
-	SysStatProcInsert    = 14
-	SysStatProcExit      = 15
-	SysStatScopeBypass   = 16
-	SysStatErr           = 17
-	SysStatMax           = 20
+	SysStatEventsTotal    = 0
+	SysStatEvalCount      = 1
+	SysStatAlertCount     = 2
+	SysStatLSMDeny        = 3
+	SysStatSigStop        = 4
+	SysStatSigKill        = 5
+	SysStatAllowlistSkip  = 6
+	SysStatReentrantSkip  = 7
+	SysStatRingEmit       = 8
+	SysStatRingDrop       = 9
+	SysStatSampleEmit     = 10
+	SysStatSampleDrop     = 11
+	SysStatCredDriftHits  = 12
+	SysStatMemAnomHits    = 13
+	SysStatProcInsert     = 14
+	SysStatProcExit       = 15
+	SysStatScopeBypass    = 16
+	SysStatErr            = 17
+	SysStatInodeAllowSkip = 18
+	SysStatCgroupTaint    = 19
+	SysStatMax            = 20
 )
 
 // SysClassNames maps the 8 sys model output classes to behavioral names.
@@ -242,28 +244,37 @@ type SysLoadOptions struct {
 	AllowPIDs    []uint32
 	AllowCgroups []uint64
 	AllowComms   []string
+	AllowInodes  []SysInodeKey
+}
+
+// SysInodeKey identifies a binary by device and inode number.
+type SysInodeKey struct {
+	Dev uint64 `json:"dev"`
+	Ino uint64 `json:"ino"`
 }
 
 // SysStats holds aggregated per-CPU counters and runtime state for the sys tracer.
 type SysStats struct {
-	EventsTotal   uint64 `json:"events_total"`
-	EvalCount     uint64 `json:"eval_count"`
-	AlertCount    uint64 `json:"alert_count"`
-	LSMDeny       uint64 `json:"lsm_deny"`
-	SigStop       uint64 `json:"sig_stop"`
-	SigKill       uint64 `json:"sig_kill"`
-	AllowlistSkip uint64 `json:"allowlist_skip"`
-	ReentrantSkip uint64 `json:"reentrant_skip"`
-	RingEmit      uint64 `json:"ring_emit"`
-	RingDrop      uint64 `json:"ring_drop"`
-	SampleEmit    uint64 `json:"sample_emit"`
-	SampleDrop    uint64 `json:"sample_drop"`
-	CredDriftHits uint64 `json:"cred_drift_hits"`
-	MemAnomHits   uint64 `json:"mem_anom_hits"`
-	ProcInsert    uint64 `json:"proc_insert"`
-	ProcExit      uint64 `json:"proc_exit"`
-	ScopeBypass   uint64 `json:"scope_bypass"`
-	Err           uint64 `json:"err"`
+	EventsTotal    uint64 `json:"events_total"`
+	EvalCount      uint64 `json:"eval_count"`
+	AlertCount     uint64 `json:"alert_count"`
+	LSMDeny        uint64 `json:"lsm_deny"`
+	SigStop        uint64 `json:"sig_stop"`
+	SigKill        uint64 `json:"sig_kill"`
+	AllowlistSkip  uint64 `json:"allowlist_skip"`
+	ReentrantSkip  uint64 `json:"reentrant_skip"`
+	RingEmit       uint64 `json:"ring_emit"`
+	RingDrop       uint64 `json:"ring_drop"`
+	SampleEmit     uint64 `json:"sample_emit"`
+	SampleDrop     uint64 `json:"sample_drop"`
+	CredDriftHits  uint64 `json:"cred_drift_hits"`
+	MemAnomHits    uint64 `json:"mem_anom_hits"`
+	ProcInsert     uint64 `json:"proc_insert"`
+	ProcExit       uint64 `json:"proc_exit"`
+	ScopeBypass    uint64 `json:"scope_bypass"`
+	Err            uint64 `json:"err"`
+	InodeAllowSkip uint64 `json:"inode_allow_skip"`
+	CgroupTaint    uint64 `json:"cgroup_taint"`
 
 	ActiveSlot    uint32 `json:"active_slot"`
 	ActiveModelID uint8  `json:"active_model_id"`
@@ -295,6 +306,7 @@ type SysEvent struct {
 	PredName       string  `json:"pred_name"`
 	Confidence     uint8   `json:"confidence"`
 	EnforceApplied uint8   `json:"enforce_applied"`
+	PeerFamily     uint8   `json:"peer_family"`
 	Logits         [8]int8 `json:"logits"`
 	Comm           string  `json:"comm"`
 	PathHint       string  `json:"path_hint"`
@@ -340,9 +352,10 @@ type SysProcEntry struct {
 
 // SysAllowlistSnapshot lists allowlisted PIDs, cgroups and comms.
 type SysAllowlistSnapshot struct {
-	PIDs    []uint32 `json:"pids"`
-	Cgroups []uint64 `json:"cgroups"`
-	Comms   []string `json:"comms"`
+	PIDs    []uint32      `json:"pids"`
+	Cgroups []uint64      `json:"cgroups"`
+	Comms   []string      `json:"comms"`
+	Inodes  []SysInodeKey `json:"inodes"`
 }
 
 func trimCString(b []byte) string {
@@ -371,6 +384,17 @@ func DecodeSysEvent(raw []byte) (SysEvent, error) {
 	hook := raw[42]
 	act := raw[43]
 	pred := raw[46]
+	peerFamily := raw[49]
+	var peerIP string
+	if peerFamily == 10 { // AF_INET6
+		var v6 [16]byte
+		copy(v6[:], raw[112:128])
+		if v6 != ([16]byte{}) {
+			peerIP = net.IP(v6[:]).String()
+		}
+	} else {
+		peerIP = sysPeerIP(binary.LittleEndian.Uint32(raw[36:40]), raw[36:40])
+	}
 	return SysEvent{
 		TimestampNS:    binary.LittleEndian.Uint64(raw[0:8]),
 		CgroupID:       binary.LittleEndian.Uint64(raw[8:16]),
@@ -379,7 +403,7 @@ func DecodeSysEvent(raw []byte) (SysEvent, error) {
 		PPID:           binary.LittleEndian.Uint32(raw[24:28]),
 		UID:            binary.LittleEndian.Uint32(raw[28:32]),
 		EUID:           binary.LittleEndian.Uint32(raw[32:36]),
-		PeerIP:         sysPeerIP(binary.LittleEndian.Uint32(raw[36:40]), raw[36:40]),
+		PeerIP:         peerIP,
 		PeerPort:       binary.BigEndian.Uint16(raw[40:42]),
 		HookID:         hook,
 		HookName:       SysHookName(hook),
@@ -391,6 +415,7 @@ func DecodeSysEvent(raw []byte) (SysEvent, error) {
 		PredName:       SysClassName(pred),
 		Confidence:     raw[47],
 		EnforceApplied: raw[48],
+		PeerFamily:     peerFamily,
 		Logits:         logits,
 		Comm:           trimCString(raw[64:80]),
 		PathHint:       trimCString(raw[80:112]),

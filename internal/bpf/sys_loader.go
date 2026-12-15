@@ -8,6 +8,7 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -51,6 +52,27 @@ func ResolveCgroupID(cgroupPath string) (uint64, error) {
 		return 0, fmt.Errorf("cgroup path %q: no inode metadata", cgroupPath)
 	}
 	return st.Ino, nil
+}
+
+// ResolveBinaryInode resolves path (following symlinks) and returns its
+// (device, inode) key for the sys_allow_inode_map allowlist.
+func ResolveBinaryInode(path string) (SysInodeKey, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return SysInodeKey{}, fmt.Errorf("eval symlinks %q: %w", path, err)
+	}
+	fi, err := os.Stat(resolved)
+	if err != nil {
+		return SysInodeKey{}, fmt.Errorf("stat %q: %w", resolved, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return SysInodeKey{}, fmt.Errorf("%q is not a regular file", resolved)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return SysInodeKey{}, fmt.Errorf("%q: no inode metadata", resolved)
+	}
+	return SysInodeKey{Dev: uint64(st.Dev), Ino: st.Ino}, nil
 }
 
 // SysRunner manages the sys behavioral tracer's BPF programs, maps and links.
@@ -139,7 +161,9 @@ func sysCommFromKey(k sysv2SysCommKey) string {
 type sysv2Tier1Objects struct {
 	SysAllowCgroupMap *ebpf.Map `ebpf:"sys_allow_cgroup_map"`
 	SysAllowCommMap   *ebpf.Map `ebpf:"sys_allow_comm_map"`
+	SysAllowInodeMap  *ebpf.Map `ebpf:"sys_allow_inode_map"`
 	SysAllowPidMap    *ebpf.Map `ebpf:"sys_allow_pid_map"`
+	SysCgroupMap      *ebpf.Map `ebpf:"sys_cgroup_map"`
 	SysCtrlMap        *ebpf.Map `ebpf:"sys_ctrl_map"`
 	SysEventsRb       *ebpf.Map `ebpf:"sys_events_rb"`
 	SysLutMap         *ebpf.Map `ebpf:"sys_lut_map"`
@@ -154,9 +178,12 @@ type sysv2Tier1Objects struct {
 	SysTpExec            *ebpf.Program `ebpf:"sys_tp_exec"`
 	SysTpExit            *ebpf.Program `ebpf:"sys_tp_exit"`
 	SysTpFork            *ebpf.Program `ebpf:"sys_tp_fork"`
+	SysTpIoUring         *ebpf.Program `ebpf:"sys_tp_io_uring"`
 	SysTpMemfdCreate     *ebpf.Program `ebpf:"sys_tp_memfd_create"`
 	SysTpMprotect        *ebpf.Program `ebpf:"sys_tp_mprotect"`
+	SysTpProcessVmWritev *ebpf.Program `ebpf:"sys_tp_process_vm_writev"`
 	SysTpPtrace          *ebpf.Program `ebpf:"sys_tp_ptrace"`
+	SysTpSetns           *ebpf.Program `ebpf:"sys_tp_setns"`
 	SysTpSignal          *ebpf.Program `ebpf:"sys_tp_signal"`
 	SysTpUnshare         *ebpf.Program `ebpf:"sys_tp_unshare"`
 	SysTpUserfaultfd     *ebpf.Program `ebpf:"sys_tp_userfaultfd"`
@@ -192,7 +219,9 @@ func loadSysv2Tier1() (sysv2Tier1Objects, error) {
 func (o *sysv2Objects) assignTier1(t sysv2Tier1Objects) {
 	o.SysAllowCgroupMap = t.SysAllowCgroupMap
 	o.SysAllowCommMap = t.SysAllowCommMap
+	o.SysAllowInodeMap = t.SysAllowInodeMap
 	o.SysAllowPidMap = t.SysAllowPidMap
+	o.SysCgroupMap = t.SysCgroupMap
 	o.SysCtrlMap = t.SysCtrlMap
 	o.SysEventsRb = t.SysEventsRb
 	o.SysLutMap = t.SysLutMap
@@ -206,9 +235,12 @@ func (o *sysv2Objects) assignTier1(t sysv2Tier1Objects) {
 	o.SysTpExec = t.SysTpExec
 	o.SysTpExit = t.SysTpExit
 	o.SysTpFork = t.SysTpFork
+	o.SysTpIoUring = t.SysTpIoUring
 	o.SysTpMemfdCreate = t.SysTpMemfdCreate
 	o.SysTpMprotect = t.SysTpMprotect
+	o.SysTpProcessVmWritev = t.SysTpProcessVmWritev
 	o.SysTpPtrace = t.SysTpPtrace
+	o.SysTpSetns = t.SysTpSetns
 	o.SysTpSignal = t.SysTpSignal
 	o.SysTpUnshare = t.SysTpUnshare
 	o.SysTpUserfaultfd = t.SysTpUserfaultfd
@@ -319,6 +351,13 @@ func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) {
 			return fail(fmt.Errorf("init sys_allow_comm_map[%q]: %w", comm, err), nil)
 		}
 	}
+	for _, inode := range opts.AllowInodes {
+		k := sysv2SysInodeKey{Dev: inode.Dev, Ino: inode.Ino}
+		v := uint8(1)
+		if err := objs.SysAllowInodeMap.Update(&k, &v, ebpf.UpdateAny); err != nil {
+			return fail(fmt.Errorf("init sys_allow_inode_map[%d:%d]: %w", inode.Dev, inode.Ino, err), nil)
+		}
+	}
 
 	// 5. Pin maps if a pin directory was provided
 	if opts.PinDir != "" {
@@ -364,10 +403,17 @@ func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) {
 		{"syscalls", "sys_enter_unshare", objs.SysTpUnshare},
 		{"syscalls", "sys_enter_bpf", objs.SysTpBpf},
 		{"syscalls", "sys_enter_userfaultfd", objs.SysTpUserfaultfd},
+		{"syscalls", "sys_enter_setns", objs.SysTpSetns},
+		{"syscalls", "sys_enter_io_uring_setup", objs.SysTpIoUring},
+		{"syscalls", "sys_enter_process_vm_writev", objs.SysTpProcessVmWritev},
 	}
 	for _, a := range tpAttach {
 		l, err := link.Tracepoint(a.group, a.name, a.prog, nil)
 		if err != nil {
+			// Older kernels may lack the io_uring_setup tracepoint.
+			if a.name == "sys_enter_io_uring_setup" && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return fail(fmt.Errorf("attach %s/%s: %w", a.group, a.name, err), links)
 		}
 		links = append(links, l)
@@ -519,6 +565,30 @@ func (r *SysRunner) DelAllowComm(comm string) error {
 	return delAllowCommMap(r.objs.SysAllowCommMap, comm)
 }
 
+func (r *SysRunner) AddAllowInode(key SysInodeKey) error {
+	return addAllowInodeMap(r.objs.SysAllowInodeMap, key)
+}
+
+func (r *SysRunner) DelAllowInode(key SysInodeKey) error {
+	return delAllowInodeMap(r.objs.SysAllowInodeMap, key)
+}
+
+func addAllowInodeMap(m *ebpf.Map, key SysInodeKey) error {
+	k, v := sysv2SysInodeKey{Dev: key.Dev, Ino: key.Ino}, uint8(1)
+	if err := m.Update(&k, &v, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("add allow inode %d:%d: %w", key.Dev, key.Ino, err)
+	}
+	return nil
+}
+
+func delAllowInodeMap(m *ebpf.Map, key SysInodeKey) error {
+	k := sysv2SysInodeKey{Dev: key.Dev, Ino: key.Ino}
+	if err := m.Delete(&k); err != nil {
+		return fmt.Errorf("delete allow inode %d:%d: %w", key.Dev, key.Ino, err)
+	}
+	return nil
+}
+
 func addAllowCommMap(m *ebpf.Map, comm string) error {
 	k, v := sysCommKey(comm), uint8(1)
 	if err := m.Update(&k, &v, ebpf.UpdateAny); err != nil {
@@ -535,7 +605,7 @@ func delAllowCommMap(m *ebpf.Map, comm string) error {
 	return nil
 }
 
-func listAllowlistMaps(pm, cm, mm *ebpf.Map) (SysAllowlistSnapshot, error) {
+func listAllowlistMaps(pm, cm, mm, im *ebpf.Map) (SysAllowlistSnapshot, error) {
 	var snap SysAllowlistSnapshot
 	var pid uint32
 	var v uint8
@@ -567,12 +637,27 @@ func listAllowlistMaps(pm, cm, mm *ebpf.Map) (SysAllowlistSnapshot, error) {
 		return snap, fmt.Errorf("iterate sys_allow_comm_map: %w", err)
 	}
 	sort.Strings(snap.Comms)
+
+	var ik sysv2SysInodeKey
+	it = im.Iterate()
+	for it.Next(&ik, &v) {
+		snap.Inodes = append(snap.Inodes, SysInodeKey{Dev: ik.Dev, Ino: ik.Ino})
+	}
+	if err := it.Err(); err != nil {
+		return snap, fmt.Errorf("iterate sys_allow_inode_map: %w", err)
+	}
+	sort.Slice(snap.Inodes, func(i, j int) bool {
+		if snap.Inodes[i].Dev != snap.Inodes[j].Dev {
+			return snap.Inodes[i].Dev < snap.Inodes[j].Dev
+		}
+		return snap.Inodes[i].Ino < snap.Inodes[j].Ino
+	})
 	return snap, nil
 }
 
-// ListAllowlist returns the current PID, cgroup and comm allowlists.
+// ListAllowlist returns the current PID, cgroup, comm and inode allowlists.
 func (r *SysRunner) ListAllowlist() (SysAllowlistSnapshot, error) {
-	return listAllowlistMaps(r.objs.SysAllowPidMap, r.objs.SysAllowCgroupMap, r.objs.SysAllowCommMap)
+	return listAllowlistMaps(r.objs.SysAllowPidMap, r.objs.SysAllowCgroupMap, r.objs.SysAllowCommMap, r.objs.SysAllowInodeMap)
 }
 
 func listProcsMap(pm *ebpf.Map) ([]SysProcEntry, error) {
@@ -704,6 +789,8 @@ func pinSysMaps(m sysv2Maps, pinDir string) error {
 		sysv2MapSysAllowPidMap:    m.SysAllowPidMap,
 		sysv2MapSysAllowCgroupMap: m.SysAllowCgroupMap,
 		sysv2MapSysAllowCommMap:   m.SysAllowCommMap,
+		sysv2MapSysAllowInodeMap:  m.SysAllowInodeMap,
+		sysv2MapSysCgroupMap:      m.SysCgroupMap,
 		sysv2MapSysStatsMap:       m.SysStatsMap,
 		sysv2MapSysEventsRb:       m.SysEventsRb,
 		sysv2MapSysSamplesRb:      m.SysSamplesRb,
@@ -728,6 +815,8 @@ func unpinSysMaps(pinDir string) {
 		sysv2MapSysAllowPidMap,
 		sysv2MapSysAllowCgroupMap,
 		sysv2MapSysAllowCommMap,
+		sysv2MapSysAllowInodeMap,
+		sysv2MapSysCgroupMap,
 		sysv2MapSysStatsMap,
 		sysv2MapSysEventsRb,
 		sysv2MapSysSamplesRb,
@@ -803,6 +892,12 @@ func readSysStats(statsMap, ctrlMap *ebpf.Map) (SysStats, error) {
 		return s, err
 	}
 	if s.Err, err = sum(SysStatErr); err != nil {
+		return s, err
+	}
+	if s.InodeAllowSkip, err = sum(SysStatInodeAllowSkip); err != nil {
+		return s, err
+	}
+	if s.CgroupTaint, err = sum(SysStatCgroupTaint); err != nil {
 		return s, err
 	}
 
@@ -1002,6 +1097,24 @@ func DelSysAllowCommPinned(pinDir string, comm string) error {
 	return delAllowCommMap(m, comm)
 }
 
+func AddSysAllowInodePinned(pinDir string, key SysInodeKey) error {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, sysv2MapSysAllowInodeMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned sys_allow_inode_map: %w", err)
+	}
+	defer m.Close()
+	return addAllowInodeMap(m, key)
+}
+
+func DelSysAllowInodePinned(pinDir string, key SysInodeKey) error {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, sysv2MapSysAllowInodeMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned sys_allow_inode_map: %w", err)
+	}
+	defer m.Close()
+	return delAllowInodeMap(m, key)
+}
+
 // ListSysAllowlistPinned reads the allowlists from a pinned map directory.
 func ListSysAllowlistPinned(pinDir string) (SysAllowlistSnapshot, error) {
 	pm, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, sysv2MapSysAllowPidMap), nil)
@@ -1019,7 +1132,55 @@ func ListSysAllowlistPinned(pinDir string) (SysAllowlistSnapshot, error) {
 		return SysAllowlistSnapshot{}, fmt.Errorf("open pinned sys_allow_comm_map: %w", err)
 	}
 	defer mm.Close()
-	return listAllowlistMaps(pm, cm, mm)
+	im, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, sysv2MapSysAllowInodeMap), nil)
+	if err != nil {
+		return SysAllowlistSnapshot{}, fmt.Errorf("open pinned sys_allow_inode_map: %w", err)
+	}
+	defer im.Close()
+	return listAllowlistMaps(pm, cm, mm, im)
+}
+
+// QuarantineXDPPeerFromSysPinned marks peerIP as DROP in a pinned XDP
+// v2_flow_map in xdpPinDir, translating a sys anomaly into an XDP peer quarantine.
+// Loopback, unspecified, multicast and nil addresses are refused.
+func QuarantineXDPPeerFromSysPinned(xdpPinDir string, peerIP net.IP, pred uint8, conf uint8) error {
+	if len(peerIP) == 0 {
+		return fmt.Errorf("quarantine peer: nil IP")
+	}
+	var key xdpv2V2FlowKey
+	if ip4 := peerIP.To4(); ip4 != nil {
+		if ip4.IsLoopback() || ip4.IsUnspecified() || ip4.IsMulticast() {
+			return fmt.Errorf("quarantine peer: refusing non-routable IPv4 %s", ip4)
+		}
+		key.Family = 2 // AF_INET
+		copy(key.Addr[:4], ip4)
+	} else if ip16 := peerIP.To16(); ip16 != nil {
+		if ip16.IsLoopback() || ip16.IsUnspecified() || ip16.IsMulticast() {
+			return fmt.Errorf("quarantine peer: refusing non-routable IPv6 %s", ip16)
+		}
+		key.Family = 10 // AF_INET6
+		copy(key.Addr[:], ip16)
+	} else {
+		return fmt.Errorf("quarantine peer: invalid IP %v", peerIP)
+	}
+
+	fm, err := ebpf.LoadPinnedMap(filepath.Join(xdpPinDir, xdpv2MapV2FlowMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned XDP v2_flow_map in %q: %w (is an XDP node pinned there?)", xdpPinDir, err)
+	}
+	defer fm.Close()
+
+	var state xdpv2V2FlowState
+	if err := fm.Lookup(&key, &state); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("lookup v2_flow_map: %w", err)
+	}
+	state.Verdict = 1 // V2_VERDICT_DROP
+	state.LastPred = pred
+	state.LastConf = conf
+	if err := fm.Update(&key, &state, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("update v2_flow_map: %w", err)
+	}
+	return nil
 }
 
 // TightenXDPFromSysPinned raises conf_threshold (capped at 220) on a pinned XDP

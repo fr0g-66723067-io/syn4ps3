@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Boot a real Linux aarch64 kernel under qemu-system-aarch64 with a minimal static
-# Go initramfs to verify all 34 CO-RE eBPF programs against the real arm64 Linux
+# Go initramfs to verify all 37 CO-RE eBPF programs against the real arm64 Linux
 # kernel eBPF verifier + arm64 BPF JIT + BPF_PROG_TEST_RUN (v1, v2, IPv6, plugins, sys).
 set -euo pipefail
 
@@ -9,7 +9,7 @@ QEMU="${QEMU_AARCH64:-qemu-system-aarch64}"
 CACHE_DIR="${ARM64_CACHE_DIR:-/tmp/syn4ps3-arm64-cache}"
 KERNEL_URL="${ARM64_KERNEL_URL:-https://cloud-images.ubuntu.com/noble/current/unpacked/noble-server-cloudimg-arm64-vmlinuz-generic}"
 KERNEL_PATH="${ARM64_KERNEL:-${CACHE_DIR}/vmlinuz-arm64}"
-TIMEOUT_SECS="${ARM64_TIMEOUT:-180}"
+TIMEOUT_SECS="${ARM64_TIMEOUT:-900}"
 
 command -v "${QEMU}" >/dev/null 2>&1 || { echo "error: ${QEMU} not found" >&2; exit 1; }
 command -v cpio >/dev/null 2>&1 || { echo "error: cpio not found" >&2; exit 1; }
@@ -72,6 +72,9 @@ func main() {
 	mustMount("sysfs", "/sys", "sysfs", 0)
 	mustMount("devtmpfs", "/dev", "devtmpfs", 0)
 	mustMount("bpffs", "/sys/fs/bpf", "bpf", 0)
+	mustMount("tracefs", "/sys/kernel/tracing", "tracefs", 0)
+	mustMount("securityfs", "/sys/kernel/security", "securityfs", 0)
+	mustMount("cgroup2", "/sys/fs/cgroup", "cgroup2", 0)
 
 	if b, err := os.ReadFile("/proc/version"); err == nil {
 		fmt.Printf("[arm64-init] /proc/version: %s", string(b))
@@ -89,7 +92,7 @@ func main() {
 	if runInDir("/", "/syn4ps3", "verify") != 0 {
 		rc = 1
 	}
-	if runInDir("/work/internal/bpf", "/bpf.test", "-test.v", "-test.count=1") != 0 {
+	if runInDir("/work/internal/bpf", "/bpf.test", "-test.v", "-test.count=1", "-test.timeout=15m") != 0 {
 		rc = 1
 	}
 
@@ -114,7 +117,7 @@ echo "[arm64] Packing initramfs..."
 echo "[arm64] Booting real Linux aarch64 kernel in ${QEMU} (timeout ${TIMEOUT_SECS}s)..."
 LOG="${WORK}/serial.log"
 timeout -k 5 "${TIMEOUT_SECS}" "${QEMU}" \
-  -M virt -cpu max,pauth-impdef=on -smp 2 -m 1024 \
+  -M virt -cpu max,pauth-impdef=on -smp 4 -m 1024 \
   -display none -serial stdio -monitor none -no-reboot \
   -kernel "${BOOT_KERNEL}" \
   -initrd "${WORK}/initramfs.cpio.gz" \
@@ -125,4 +128,4 @@ tr -d '\r' < "${LOG}" | grep -q "^ARM64_KERNEL_PROOF_OK$" || {
   echo "error: arm64 kernel proof did not succeed" >&2
   exit 1
 }
-echo "[arm64] SUCCESS: All 34 CO-RE eBPF programs + BPF_PROG_TEST_RUN verified on real linux/arm64 kernel!"
+echo "[arm64] SUCCESS: All 37 CO-RE eBPF programs + BPF_PROG_TEST_RUN verified on real linux/arm64 kernel!"

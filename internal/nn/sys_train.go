@@ -236,7 +236,9 @@ func sysHistFromHooks(ps *SysSampleState, hooks []uint8, iatBase int, rng *rand.
 	}
 }
 
-func generateSysCalibratedDataset(seed int64, perClass int) []V2Sample {
+// GenerateSysCalibratedDataset produces a deterministic balanced 8-class dataset
+// on the exact 64-feature distribution emitted by SysStateToFeatures().
+func GenerateSysCalibratedDataset(seed int64, perClass int) []V2Sample {
 	if perClass <= 0 {
 		return nil
 	}
@@ -253,7 +255,40 @@ func generateSysCalibratedDataset(seed int64, perClass int) []V2Sample {
 
 			switch cls {
 			case 0: // benign_sys: shells/daemons, compilers, JIT runtimes, root daemons
-				switch rng.IntN(4) {
+				// Real workstation captures (Linux 7.0) show benign processes with:
+				//   - full root capability sets (last_caps popcount ~41 -> f11=124)
+				//   - benign bpf() syscalls (BPF_SEEN, bpf_kmod_count<=5, no KMOD_SEEN,
+				//     low severity and slow/cold-start cadence)
+				//   - idle daemons whose EWMA IAT saturates f10=-128, plus cold-start
+				//     first-event bursts where ewma_iat_us=0 -> f10=100
+				//   - saturated recent-event IAT history (127 = slow event gap)
+				// Cover all of these so the classifier does not mistake legitimate
+				// high-cap daemons or benign bpf/signal activity for kernel_tamper.
+				benignIATBase := func() int {
+					switch rng.IntN(4) {
+					case 0:
+						return 42
+					case 1:
+						return 100
+					case 2:
+						return 125
+					default:
+						return 127
+					}
+				}
+				benignSlowIAT := func() uint32 {
+					switch rng.IntN(4) {
+					case 0:
+						return 0 // cold start: first-event iat_us=0 -> f10=100
+					case 1:
+						return uint32(clampI(5+rng.Float64()*300, 1, 400))
+					case 2:
+						return uint32(clampI(15000+rng.Float64()*120000, 15000, 500000))
+					default:
+						return uint32(clampI(300+rng.Float64()*1200, 200, 2000))
+					}
+				}
+				switch rng.IntN(8) {
 				case 0: // normal shell/daemon
 					ps.StartEuid = uint32(1000 + rng.IntN(500))
 					ps.LastEuid = ps.StartEuid
@@ -264,13 +299,13 @@ func generateSysCalibratedDataset(seed int64, perClass int) []V2Sample {
 					if chance(0.3) {
 						ps.SockConnectCount = uint32(1 + rng.IntN(2))
 					}
-					ps.EwmaIATUs = uint32(clampI(40+rng.NormFloat64()*30, 12, 160))
+					ps.EwmaIATUs = benignSlowIAT()
 					ps.EwmaSeverity = uint32(clampI(8+rng.NormFloat64()*8, 0, 30))
 					ps.StartCaps, ps.LastCaps = 0, 0
 					ps.EventCount = uint64(clampI(8+rng.Float64()*20, 4, 40))
 					ps.SyscallCatMask = 0x1
 					hook = SysHookExec
-					sysHistFromHooks(&ps, []uint8{SysHookExec, SysHookExec, SysHookExec}, 40, rng)
+					sysHistFromHooks(&ps, []uint8{SysHookExec, SysHookExec, SysHookExec}, benignIATBase(), rng)
 				case 1: // compiler: high fork/exec, moderate IAT, no cred drift/RWX
 					ps.StartEuid = uint32(1000 + rng.IntN(500))
 					ps.LastEuid = ps.StartEuid
@@ -278,44 +313,130 @@ func generateSysCalibratedDataset(seed int64, perClass int) []V2Sample {
 					ps.ForkCount = uint32(clampI(25+rng.Float64()*60, 15, 110))
 					ps.CapableCount = uint32(clampI(2+rng.Float64()*4, 1, 8))
 					ps.SensitiveOpenCount = uint32(rng.IntN(2))
-					ps.EwmaIATUs = uint32(clampI(60+rng.NormFloat64()*35, 20, 200))
+					ps.EwmaIATUs = uint32(clampI(60+rng.Float64()*400, 20, 1200))
 					ps.EwmaSeverity = uint32(clampI(14+rng.NormFloat64()*10, 0, 40))
 					ps.StartCaps, ps.LastCaps = 0, 0
 					ps.EventCount = uint64(clampI(60+rng.Float64()*60, 30, 140))
 					ps.SyscallCatMask = 0x3
 					hook = SysHookFork
-					sysHistFromHooks(&ps, []uint8{SysHookFork, SysHookExec, SysHookFork, SysHookExec}, 55, rng)
+					sysHistFromHooks(&ps, []uint8{SysHookFork, SysHookExec, SysHookFork, SysHookExec}, benignIATBase(), rng)
 				case 2: // JIT runtime: occasional mprotect_exec <= 2, no crashes/cred drift
 					ps.StartEuid = uint32(1000 + rng.IntN(500))
 					ps.LastEuid = ps.StartEuid
 					ps.ExecCount = uint32(clampI(1+rng.Float64()*2, 1, 4))
 					ps.ForkCount = uint32(rng.IntN(3))
-					ps.MprotectExecCount = uint32(1 + rng.IntN(2))
-					if chance(0.35) {
+					ps.MprotectExecCount = uint32(1 + rng.IntN(3))
+					if chance(0.6) {
 						ps.Flags |= SysPFlagRwxSeen
 					}
+					if chance(0.5) {
+						ps.ExploitPrimCount = uint32(rng.IntN(3))
+					}
 					ps.CapableCount = uint32(rng.IntN(3))
-					ps.EwmaIATUs = uint32(clampI(50+rng.NormFloat64()*25, 18, 140))
+					ps.EwmaIATUs = benignSlowIAT()
 					ps.EwmaSeverity = uint32(clampI(16+rng.NormFloat64()*10, 0, 40))
 					ps.EventCount = uint64(clampI(15+rng.Float64()*25, 6, 60))
 					ps.SyscallCatMask = 0x7
 					hook = SysHookMprotect
-					sysHistFromHooks(&ps, []uint8{SysHookMmap, SysHookMprotect, SysHookExec}, 45, rng)
-				default: // legitimate root daemon
+					sysHistFromHooks(&ps, []uint8{SysHookMmap, SysHookMprotect, SysHookExec}, benignIATBase(), rng)
+				case 3: // legitimate root daemon (full realistic root capability set)
 					ps.StartEuid = 0
 					ps.LastEuid = 0
 					ps.ExecCount = uint32(clampI(1+rng.Float64()*2, 1, 4))
 					ps.ForkCount = uint32(rng.IntN(3))
 					ps.CapableCount = uint32(clampI(1+rng.Float64()*3, 0, 5))
-					ps.SensitiveOpenCount = 0
+					ps.SensitiveOpenCount = uint32(rng.IntN(2))
 					ps.StartCaps = 0x1
 					ps.LastCaps = 0x1 // unchanged caps -> gained=0
-					ps.EwmaIATUs = uint32(clampI(45+rng.NormFloat64()*30, 12, 160))
+					if chance(0.5) {
+						ps.LastCaps = 0x1FFFFFFFFFF // full root caps (popcount 41 -> f11=124)
+					}
+					ps.EwmaIATUs = benignSlowIAT()
 					ps.EwmaSeverity = uint32(clampI(10+rng.NormFloat64()*8, 0, 32))
 					ps.EventCount = uint64(clampI(10+rng.Float64()*30, 4, 60))
 					ps.SyscallCatMask = 0x1
 					hook = SysHookExec
-					sysHistFromHooks(&ps, []uint8{SysHookExec, SysHookFileOpen, SysHookExec}, 48, rng)
+					sysHistFromHooks(&ps, []uint8{SysHookExec, SysHookFileOpen, SysHookExec}, benignIATBase(), rng)
+				case 4: // root daemon issuing benign bpf() calls (no kmod load, low severity, slow cadence)
+					ps.StartEuid = 0
+					ps.LastEuid = 0
+					ps.ExecCount = uint32(clampI(1+rng.Float64()*2, 1, 4))
+					ps.ForkCount = uint32(rng.IntN(3))
+					ps.CapableCount = uint32(clampI(1+rng.Float64()*3, 0, 5))
+					ps.SensitiveOpenCount = uint32(rng.IntN(2))
+					ps.StartCaps = 0x1
+					ps.LastCaps = 0x1FFFFFFFFFF // full root caps
+					if chance(0.3) {
+						ps.LastCaps = 0x3FFFFFFFFF
+					}
+					ps.Flags = SysPFlagBpfSeen // no KMOD_SEEN
+					ps.BpfKmodCount = uint32(clampI(1+rng.Float64()*4, 1, 5))
+					ps.EwmaIATUs = benignSlowIAT()
+					ps.EwmaSeverity = uint32(clampI(9+rng.NormFloat64()*6, 0, 22))
+					ps.EventCount = uint64(clampI(4+rng.Float64()*18, 2, 30))
+					ps.SyscallCatMask = 0x5
+					if chance(0.5) {
+						hook = SysHookBpf
+					} else {
+						hook = SysHookFileOpen
+					}
+					sysHistFromHooks(&ps, []uint8{SysHookFileOpen, SysHookBpf, SysHookFileOpen, SysHookBpf}, benignIATBase(), rng)
+				case 5: // cold-start process: first event at iat_us=0 burst, few events
+					ps.StartEuid = uint32(1000 + rng.IntN(500))
+					ps.LastEuid = ps.StartEuid
+					ps.ExecCount = uint32(clampI(1+rng.Float64()*2, 1, 4))
+					ps.ForkCount = uint32(rng.IntN(3))
+					ps.CapableCount = uint32(rng.IntN(3))
+					ps.SensitiveOpenCount = uint32(rng.IntN(3))
+					ps.EwmaIATUs = 0 // first-event iat_us=0 -> f10=100
+					ps.EwmaSeverity = uint32(clampI(4+rng.NormFloat64()*5, 0, 18))
+					ps.EventCount = uint64(clampI(1+rng.Float64()*8, 1, 10))
+					ps.SyscallCatMask = 0x3
+					switch rng.IntN(3) {
+					case 0:
+						hook = SysHookExec
+					case 1:
+						hook = SysHookSignal
+					default:
+						hook = SysHookFileOpen
+					}
+					sysHistFromHooks(&ps, []uint8{hook, SysHookExec, SysHookFileOpen}, 127, rng)
+				case 6: // benign signal-heavy process (handler/supervisor), low severity
+					ps.StartEuid = uint32(1000 + rng.IntN(500))
+					ps.LastEuid = ps.StartEuid
+					ps.ExecCount = uint32(clampI(rng.Float64()*2, 0, 3))
+					ps.ForkCount = uint32(rng.IntN(3))
+					ps.CapableCount = uint32(rng.IntN(3))
+					ps.SensitiveOpenCount = uint32(rng.IntN(2))
+					ps.EwmaIATUs = benignSlowIAT()
+					ps.EwmaSeverity = uint32(clampI(11+rng.NormFloat64()*7, 0, 25))
+					ps.EventCount = uint64(clampI(8+rng.Float64()*20, 4, 40))
+					ps.SyscallCatMask = 0x1
+					hook = SysHookSignal
+					sysHistFromHooks(&ps, []uint8{SysHookSignal, SysHookFileOpen, SysHookSignal}, benignIATBase(), rng)
+				default: // benign JIT/loader with mprotect/RWX and exploit-prim-like counters, low severity
+					ps.StartEuid = uint32(1000 + rng.IntN(500))
+					ps.LastEuid = ps.StartEuid
+					ps.ExecCount = uint32(clampI(1+rng.Float64()*2, 1, 4))
+					ps.ForkCount = uint32(rng.IntN(3))
+					ps.MprotectExecCount = uint32(rng.IntN(3))
+					if chance(0.5) {
+						ps.ExploitPrimCount = uint32(clampI(1+rng.Float64()*3, 1, 4))
+					}
+					if chance(0.4) {
+						ps.Flags |= SysPFlagRwxSeen
+					}
+					ps.CapableCount = uint32(rng.IntN(3))
+					ps.EwmaIATUs = benignSlowIAT()
+					ps.EwmaSeverity = uint32(clampI(13+rng.NormFloat64()*8, 0, 28))
+					ps.EventCount = uint64(clampI(6+rng.Float64()*14, 3, 30))
+					ps.SyscallCatMask = 0x7
+					if chance(0.5) {
+						hook = SysHookExploitPrim
+					} else {
+						hook = SysHookMprotect
+					}
+					sysHistFromHooks(&ps, []uint8{SysHookMprotect, SysHookMmap, SysHookSignal}, benignIATBase(), rng)
 				}
 
 			case 1: // priv_escalation: non-root -> root jump, cred drift, gained caps
@@ -485,6 +606,9 @@ func generateSysCalibratedDataset(seed int64, perClass int) []V2Sample {
 				ps.ForkCount = uint32(rng.IntN(3))
 				ps.StartCaps = 0x1
 				ps.LastCaps = 0x1
+				if chance(0.4) {
+					ps.LastCaps = 0x1FFFFFFFFFF // root tamper with full caps is realistic
+				}
 				if chance(0.2) {
 					ps.SockConnectCount = uint32(rng.IntN(2))
 				}
@@ -543,14 +667,19 @@ func generateSysCalibratedDataset(seed int64, perClass int) []V2Sample {
 	return samples
 }
 
+// generateSysCalibratedDataset is retained as an internal alias.
+func generateSysCalibratedDataset(seed int64, perClass int) []V2Sample {
+	return GenerateSysCalibratedDataset(seed, perClass)
+}
+
 // TrainV2SysModel trains a 3-layer residual GELU MLP on the exact 64-feature
 // distribution emitted by bpf/sys_core.h sys_proc_to_features().
 func TrainV2SysModel(seed int64, epochs int) (V2Model, V2TrainReport, error) {
 	if epochs <= 0 {
 		epochs = 220
 	}
-	trainSet := generateSysCalibratedDataset(seed, 160)
-	testSet := generateSysCalibratedDataset(seed+1, 30)
+	trainSet := GenerateSysCalibratedDataset(seed, 160)
+	testSet := GenerateSysCalibratedDataset(seed+1, 30)
 	rep, err := trainV2OnDataset(seed, epochs, trainSet, testSet)
 	if err != nil {
 		return V2Model{}, V2TrainReport{}, err

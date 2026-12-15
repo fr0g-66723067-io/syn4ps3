@@ -141,6 +141,8 @@ func HasBPFLSM() bool { return false }
 
 func ResolveCgroupID(cgroupPath string) (uint64, error) { return 0, ErrLinuxOnly }
 
+func ResolveBinaryInode(path string) (SysInodeKey, error) { return SysInodeKey{}, ErrLinuxOnly }
+
 func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) { return nil, ErrLinuxOnly }
 
 func (r *SysRunner) LSMAttached() bool { return false }
@@ -157,6 +159,8 @@ func (r *SysRunner) AddAllowCgroup(cgid uint64) error          { return ErrLinux
 func (r *SysRunner) DelAllowCgroup(cgid uint64) error          { return ErrLinuxOnly }
 func (r *SysRunner) AddAllowComm(comm string) error            { return ErrLinuxOnly }
 func (r *SysRunner) DelAllowComm(comm string) error            { return ErrLinuxOnly }
+func (r *SysRunner) AddAllowInode(key SysInodeKey) error       { return ErrLinuxOnly }
+func (r *SysRunner) DelAllowInode(key SysInodeKey) error       { return ErrLinuxOnly }
 func (r *SysRunner) ListAllowlist() (SysAllowlistSnapshot, error) {
 	return SysAllowlistSnapshot{}, ErrLinuxOnly
 }
@@ -185,16 +189,21 @@ func SetSysCtrlPinned(pinDir string, modelID uint8, ctrl SysCtrl) error {
 func WatchSysEvents(ctx context.Context, pinDir string, handler func(SysEvent) bool) error {
 	return ErrLinuxOnly
 }
-func AddSysAllowPIDPinned(pinDir string, pid uint32) error     { return ErrLinuxOnly }
-func DelSysAllowPIDPinned(pinDir string, pid uint32) error     { return ErrLinuxOnly }
-func AddSysAllowCgroupPinned(pinDir string, cgid uint64) error { return ErrLinuxOnly }
-func DelSysAllowCgroupPinned(pinDir string, cgid uint64) error { return ErrLinuxOnly }
-func AddSysAllowCommPinned(pinDir string, comm string) error   { return ErrLinuxOnly }
-func DelSysAllowCommPinned(pinDir string, comm string) error   { return ErrLinuxOnly }
+func AddSysAllowPIDPinned(pinDir string, pid uint32) error        { return ErrLinuxOnly }
+func DelSysAllowPIDPinned(pinDir string, pid uint32) error        { return ErrLinuxOnly }
+func AddSysAllowCgroupPinned(pinDir string, cgid uint64) error    { return ErrLinuxOnly }
+func DelSysAllowCgroupPinned(pinDir string, cgid uint64) error    { return ErrLinuxOnly }
+func AddSysAllowCommPinned(pinDir string, comm string) error      { return ErrLinuxOnly }
+func DelSysAllowCommPinned(pinDir string, comm string) error      { return ErrLinuxOnly }
+func AddSysAllowInodePinned(pinDir string, key SysInodeKey) error { return ErrLinuxOnly }
+func DelSysAllowInodePinned(pinDir string, key SysInodeKey) error { return ErrLinuxOnly }
 func ListSysAllowlistPinned(pinDir string) (SysAllowlistSnapshot, error) {
 	return SysAllowlistSnapshot{}, ErrLinuxOnly
 }
 func TightenXDPFromSysPinned(xdpPinDir string, bump uint8) error { return ErrLinuxOnly }
+func QuarantineXDPPeerFromSysPinned(xdpPinDir string, peerIP net.IP, pred uint8, conf uint8) error {
+	return ErrLinuxOnly
+}
 
 // VerifySysAll performs static CO-RE ELF (.BTF/.BTF.ext + bytecode) verification on non-Linux hosts.
 func VerifySysAll() (VerifyReport, error) {

@@ -141,6 +141,10 @@ func TestSysFlagParsingAndValidation(t *testing.T) {
 		{"sys_serve_lsm_conflict", []string{"sys-serve", "--enforce", "lsm", "--no-lsm"}, 2},
 		{"sys_serve_bad_pid", []string{"sys-serve", "--allow-pid", "notapid"}, 2},
 		{"sys_serve_bad_cgroup", []string{"sys-serve", "--allow-cgroup", "notacgroup"}, 2},
+		{"sys_serve_bad_binary", []string{"sys-serve", "--allow-binary", filepath.Join(t.TempDir(), "no-such-binary")}, 2},
+		{"sys_allowlist_add_bad_binary", []string{"sys-allowlist", "add", "--binary", filepath.Join(t.TempDir(), "no-such-binary")}, 2},
+		{"sys_allowlist_dev_only", []string{"sys-allowlist", "add", "--dev", "1"}, 2},
+		{"sys_allowlist_ino_only", []string{"sys-allowlist", "del", "--ino", "2"}, 2},
 		{"sys_record_missing_out", []string{"sys-record"}, 2},
 		{"sys_record_bad_ext", []string{"sys-record", "--out", "/tmp/x.txt"}, 2},
 		{"sys_record_bad_label", []string{"sys-record", "--out", "/tmp/x.csv", "--label", "nope"}, 2},
@@ -204,8 +208,8 @@ func TestSysVerifyJSONAndHelp(t *testing.T) {
 	if !out.Sys.HasBTF || !out.Sys.HasBTFExt {
 		t.Fatalf("sys bundle missing BTF metadata: %+v", out.Sys)
 	}
-	if len(out.Sys.Programs) != 20 {
-		t.Fatalf("sys program count = %d, want 20", len(out.Sys.Programs))
+	if len(out.Sys.Programs) != 23 {
+		t.Fatalf("sys program count = %d, want 23", len(out.Sys.Programs))
 	}
 	for _, p := range out.Sys.Programs {
 		if p.FloatOps != 0 {

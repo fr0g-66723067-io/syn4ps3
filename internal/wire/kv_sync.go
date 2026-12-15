@@ -29,8 +29,9 @@ const (
 	KVSyncOpBlobAck      uint8 = 10 // Verified blob completion ACK
 	KVSyncOpFullSnapshot uint8 = 11 // Live entry sent during GC-watermark snapshot replacement
 
-	BlobKindFile  uint8 = 0 // Write reassembled blob atomically under sandbox blobs/<name>
-	BlobKindModel uint8 = 1 // Hot-swap reassembled 2,928-byte v2_model into live XDP v2_model_map
+	BlobKindFile     uint8 = 0 // Write reassembled blob atomically under sandbox blobs/<name>
+	BlobKindModel    uint8 = 1 // Hot-swap reassembled 2,928-byte v2_model into live XDP v2_model_map
+	BlobKindSysModel uint8 = 2 // Hot-swap reassembled 2,928-byte v2_model into live pinned sys_model_map
 
 	BlobChunkHeaderLen = 14
 	BlobChunkMaxData   = KVSyncMaxVal - BlobChunkHeaderLen // 162 bytes/chunk
@@ -175,7 +176,7 @@ type BlobChunkPayload struct {
 
 // EncodeBlobChunk validates and encodes a BlobChunkPayload into KVSyncMsg.Val bytes.
 func EncodeBlobChunk(c BlobChunkPayload) ([]byte, error) {
-	if c.Kind > BlobKindModel {
+	if c.Kind > BlobKindSysModel {
 		return nil, fmt.Errorf("wire: unknown blob kind %d", c.Kind)
 	}
 	if c.TotalChunks == 0 || int(c.TotalChunks) > MaxBlobChunks {
@@ -207,7 +208,7 @@ func DecodeBlobChunk(raw []byte) (BlobChunkPayload, error) {
 		return BlobChunkPayload{}, fmt.Errorf("wire: blob chunk data %d > %d", dataLen, BlobChunkMaxData)
 	}
 	kind := raw[0]
-	if kind > BlobKindModel {
+	if kind > BlobKindSysModel {
 		return BlobChunkPayload{}, fmt.Errorf("wire: unknown blob kind %d", kind)
 	}
 	chunkIdx := binary.BigEndian.Uint16(raw[2:4])

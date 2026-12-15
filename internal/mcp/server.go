@@ -49,32 +49,38 @@ type ServerOptions struct {
 // sysHooks wraps the pinned sys tracer BPF operations so tests can exercise the
 // MCP tools without root or live pinned maps.
 type sysHooks struct {
-	readStats      func(pinDir string) (bpf.SysStats, error)
-	readProcs      func(pinDir string) ([]bpf.SysProcEntry, error)
-	readCtrl       func(pinDir string, modelID uint8) (bpf.SysCtrl, error)
-	setCtrl        func(pinDir string, modelID uint8, ctrl bpf.SysCtrl) error
-	listAllowlist  func(pinDir string) (bpf.SysAllowlistSnapshot, error)
-	addAllowPID    func(pinDir string, pid uint32) error
-	delAllowPID    func(pinDir string, pid uint32) error
-	addAllowCgroup func(pinDir string, cgid uint64) error
-	delAllowCgroup func(pinDir string, cgid uint64) error
-	addAllowComm   func(pinDir string, comm string) error
-	delAllowComm   func(pinDir string, comm string) error
+	readStats          func(pinDir string) (bpf.SysStats, error)
+	readProcs          func(pinDir string) ([]bpf.SysProcEntry, error)
+	readCtrl           func(pinDir string, modelID uint8) (bpf.SysCtrl, error)
+	setCtrl            func(pinDir string, modelID uint8, ctrl bpf.SysCtrl) error
+	listAllowlist      func(pinDir string) (bpf.SysAllowlistSnapshot, error)
+	addAllowPID        func(pinDir string, pid uint32) error
+	delAllowPID        func(pinDir string, pid uint32) error
+	addAllowCgroup     func(pinDir string, cgid uint64) error
+	delAllowCgroup     func(pinDir string, cgid uint64) error
+	addAllowComm       func(pinDir string, comm string) error
+	delAllowComm       func(pinDir string, comm string) error
+	addAllowInode      func(pinDir string, key bpf.SysInodeKey) error
+	delAllowInode      func(pinDir string, key bpf.SysInodeKey) error
+	resolveBinaryInode func(path string) (bpf.SysInodeKey, error)
 }
 
 func defaultSysHooks() sysHooks {
 	return sysHooks{
-		readStats:      bpf.ReadSysStatsPinned,
-		readProcs:      bpf.ReadSysProcsPinned,
-		readCtrl:       bpf.ReadSysCtrlPinned,
-		setCtrl:        bpf.SetSysCtrlPinned,
-		listAllowlist:  bpf.ListSysAllowlistPinned,
-		addAllowPID:    bpf.AddSysAllowPIDPinned,
-		delAllowPID:    bpf.DelSysAllowPIDPinned,
-		addAllowCgroup: bpf.AddSysAllowCgroupPinned,
-		delAllowCgroup: bpf.DelSysAllowCgroupPinned,
-		addAllowComm:   bpf.AddSysAllowCommPinned,
-		delAllowComm:   bpf.DelSysAllowCommPinned,
+		readStats:          bpf.ReadSysStatsPinned,
+		readProcs:          bpf.ReadSysProcsPinned,
+		readCtrl:           bpf.ReadSysCtrlPinned,
+		setCtrl:            bpf.SetSysCtrlPinned,
+		listAllowlist:      bpf.ListSysAllowlistPinned,
+		addAllowPID:        bpf.AddSysAllowPIDPinned,
+		delAllowPID:        bpf.DelSysAllowPIDPinned,
+		addAllowCgroup:     bpf.AddSysAllowCgroupPinned,
+		delAllowCgroup:     bpf.DelSysAllowCgroupPinned,
+		addAllowComm:       bpf.AddSysAllowCommPinned,
+		delAllowComm:       bpf.DelSysAllowCommPinned,
+		addAllowInode:      bpf.AddSysAllowInodePinned,
+		delAllowInode:      bpf.DelSysAllowInodePinned,
+		resolveBinaryInode: bpf.ResolveBinaryInode,
 	}
 }
 
@@ -754,13 +760,13 @@ func (s *Server) toolSpecs() []toolSpec {
 		},
 		{
 			Name:        "swarm_blob_sync",
-			Description: "Stream a multi-KB binary blob (sandboxed file) or live 2,928-byte quantized v2_model from source_node to all peer nodes over SipHash-signed chunked SYNK frames, atomically hot-swapping received models.",
+			Description: "Stream a multi-KB binary blob (sandboxed file), live 2,928-byte quantized v2_model, or 2,928-byte sys_model from source_node to all peer nodes over SipHash-signed chunked SYNK frames, atomically hot-swapping received models.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"source_node", "kind"},
 				"properties": map[string]any{
 					"source_node": map[string]any{"type": "string"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"model", "file"}},
+					"kind":        map[string]any{"type": "string", "enum": []string{"model", "file", "sys_model"}},
 					"model_id":    map[string]any{"type": "integer", "default": 0},
 					"path":        map[string]any{"type": "string"},
 				},
@@ -804,7 +810,7 @@ func (s *Server) toolSpecs() []toolSpec {
 		},
 		{
 			Name:        "sys_allowlist",
-			Description: "List or modify the pinned sys tracer allowlist (PIDs, cgroup IDs, process comms). list is read-only; add/del are mutating.",
+			Description: "List or modify the pinned sys tracer allowlist (PIDs, cgroup IDs, process comms, binary paths, or dev+ino pairs). list is read-only; add/del are mutating.",
 			InputSchema: map[string]any{
 				"type":     "object",
 				"required": []string{"op"},
@@ -813,6 +819,9 @@ func (s *Server) toolSpecs() []toolSpec {
 					"pid":       map[string]any{"type": "integer", "minimum": 1},
 					"cgroup_id": map[string]any{"type": "integer", "minimum": 1},
 					"comm":      map[string]any{"type": "string"},
+					"binary":    map[string]any{"type": "string", "description": "executable path resolved to a (dev, ino) inode key"},
+					"dev":       map[string]any{"type": "integer", "minimum": 0},
+					"ino":       map[string]any{"type": "integer", "minimum": 1},
 					"pin_dir":   map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
 				},
 			},
@@ -1282,8 +1291,22 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 		if a.ModelID >= wire.V2MaxModels {
 			return nil, errInvalidParams("model_id %d out of range [0..%d]", a.ModelID, wire.V2MaxModels-1)
 		}
-		if a.Kind != "model" && a.Kind != "file" {
-			return nil, errInvalidParams("unsupported kind %q (use model or file)", a.Kind)
+		if a.Kind != "model" && a.Kind != "file" && a.Kind != "sys_model" {
+			return nil, errInvalidParams("unsupported kind %q (use model, file, or sys_model)", a.Kind)
+		}
+		if a.Kind == "sys_model" {
+			if a.ModelID >= bpf.SysMaxModels {
+				return nil, errInvalidParams("model_id %d out of range [0..%d] for sys_model", a.ModelID, bpf.SysMaxModels-1)
+			}
+			key := "sys_model"
+			if a.Path != "" {
+				key = "sys_model:" + a.Path
+			}
+			operand, err := wire.EncodeBinaryOperand([]byte(key), []byte{a.ModelID & (bpf.SysMaxModels - 1)})
+			if err != nil {
+				return nil, err
+			}
+			return s.coord.DispatchLatent([]string{a.SourceNode}, 0, wire.SwarmSubopBlobSync, nn.EncodeLatentIntent(nn.SwarmActNetPolicy, 0, 0), operand)
 		}
 		return s.coord.BlobSync(a.SourceNode, a.Kind, a.Path, a.ModelID)
 
@@ -1429,6 +1452,9 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			PID      *uint32 `json:"pid"`
 			CgroupID *uint64 `json:"cgroup_id"`
 			Comm     string  `json:"comm"`
+			Binary   string  `json:"binary"`
+			Dev      *uint64 `json:"dev"`
+			Ino      *uint64 `json:"ino"`
 			PinDir   string  `json:"pin_dir"`
 		}
 		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
@@ -1466,12 +1492,16 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			if snap.Comms == nil {
 				snap.Comms = []string{}
 			}
+			if snap.Inodes == nil {
+				snap.Inodes = []bpf.SysInodeKey{}
+			}
 			return map[string]any{
 				"pin_dir":   pinDir,
 				"allowlist": snap,
 			}, nil
 		}
 		// add / del: exactly one target selector must be provided.
+		hasDevIno := a.Dev != nil || a.Ino != nil
 		provided := 0
 		if a.PID != nil {
 			provided++
@@ -1482,8 +1512,17 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 		if a.Comm != "" {
 			provided++
 		}
+		if a.Binary != "" {
+			provided++
+		}
+		if hasDevIno {
+			provided++
+		}
 		if provided != 1 {
-			return nil, errInvalidParams("provide exactly one of pid, cgroup_id, comm for allowlist %s", a.Op)
+			return nil, errInvalidParams("provide exactly one of pid, cgroup_id, comm, binary, or dev+ino for allowlist %s", a.Op)
+		}
+		if hasDevIno && (a.Dev == nil || a.Ino == nil) {
+			return nil, errInvalidParams("both dev and ino must be provided")
 		}
 		var target map[string]any
 		switch {
@@ -1521,6 +1560,45 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 				return nil, err
 			}
 			target = map[string]any{"cgroup_id": *a.CgroupID}
+		case a.Binary != "":
+			if s.sys.resolveBinaryInode == nil {
+				return nil, fmt.Errorf("sys binary resolver not configured")
+			}
+			key, err := s.sys.resolveBinaryInode(a.Binary)
+			if err != nil {
+				return nil, err
+			}
+			var fn func(string, bpf.SysInodeKey) error
+			if a.Op == "add" {
+				fn = s.sys.addAllowInode
+			} else {
+				fn = s.sys.delAllowInode
+			}
+			if fn == nil {
+				return nil, fmt.Errorf("sys allowlist writer not configured")
+			}
+			if err := fn(pinDir, key); err != nil {
+				return nil, err
+			}
+			target = map[string]any{"binary": a.Binary, "dev": key.Dev, "ino": key.Ino}
+		case hasDevIno:
+			key := bpf.SysInodeKey{Dev: *a.Dev, Ino: *a.Ino}
+			if key.Ino == 0 {
+				return nil, errInvalidParams("ino must be non-zero")
+			}
+			var fn func(string, bpf.SysInodeKey) error
+			if a.Op == "add" {
+				fn = s.sys.addAllowInode
+			} else {
+				fn = s.sys.delAllowInode
+			}
+			if fn == nil {
+				return nil, fmt.Errorf("sys allowlist writer not configured")
+			}
+			if err := fn(pinDir, key); err != nil {
+				return nil, err
+			}
+			target = map[string]any{"dev": key.Dev, "ino": key.Ino}
 		default:
 			var fn func(string, string) error
 			if a.Op == "add" {

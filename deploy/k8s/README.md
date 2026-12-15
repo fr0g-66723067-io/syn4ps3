@@ -2,6 +2,8 @@
 
 This pack deploys `syn4ps3 v2-serve` across Linux (`amd64` and `arm64`) Kubernetes nodes (`k3s`, EKS, GKE, kubeadm) using least-privilege capabilities (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_NET_RAW`) rather than `privileged: true`, a `scratch` static container image, Secret-mounted `0400` SipHash-2-4 keys, `/healthz` probes, and Prometheus `/metrics` scraping.
 
+It also ships [`daemonset-sys.yaml`](daemonset-sys.yaml), a dedicated DaemonSet (`syn4ps3-sys`) for the host & kernel-event guard (`sys-serve`), running alongside the XDP dataplane.
+
 ## 1. Pull or Build the Multi-Arch Container Image
 
 Tagged releases (`vX.Y.Z`) automatically publish signed SLSA-attested multi-arch (`linux/amd64`, `linux/arm64`) `scratch` images via `.github/workflows/container.yml`:
@@ -23,7 +25,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
   -t <registry>/syn4ps3:v0.5.0 --push .
 ```
 
-## 2. Create Namespace, Secret Key, and Model ConfigMap
+## 2. Create Namespace, Secret Key, and Model ConfigMaps
 
 ```bash
 kubectl apply -f deploy/k8s/namespace.yaml
@@ -35,9 +37,13 @@ syn4ps3 keygen --stdout | tr -d '\n' | \
 # Mount your quantized v2 model weights JSON
 kubectl -n syn4ps3 create configmap syn4ps3-models \
   --from-file=v2_weights_0.json=testdata/v2_weights_0.json
+
+# Sys guard model config (mounted at /etc/syn4ps3/v2_sys_model.json)
+kubectl -n syn4ps3 create configmap syn4ps3-sys-model \
+  --from-file=v2_sys_model.json=testdata/v2_sys_model.json
 ```
 
-## 3. Deploy the DaemonSet & Metrics Service
+## 3. Deploy the DaemonSets & Metrics Services
 
 Update `SYN4PS3_IFACE` (default `eth0`) and `image:` in `deploy/k8s/daemonset.yaml` if needed, then apply:
 
@@ -46,6 +52,34 @@ kubectl apply -f deploy/k8s/daemonset.yaml
 kubectl apply -f deploy/k8s/service-metrics.yaml
 kubectl -n syn4ps3 rollout status ds/syn4ps3-v2
 ```
+
+Deploy the host & kernel-event guard (`sys`):
+
+```bash
+kubectl apply -f deploy/k8s/daemonset-sys.yaml
+kubectl -n syn4ps3 rollout status ds/syn4ps3-sys
+```
+
+`daemonset-sys.yaml` includes its own headless metrics Service `syn4ps3-sys-metrics` (port `9110`, `/metrics`, `/healthz`) and ships in **audit-first** mode:
+
+```yaml
+args:
+  - sys-serve
+  - --weights
+  - /etc/syn4ps3/v2_sys_model.json
+  - --enforce
+  - audit
+  - --pin-dir
+  - /sys/fs/bpf/syn4ps3_sys
+  - --metrics-listen
+  - 0.0.0.0:9110
+```
+
+### Audit-first rollout and scoped enforcement
+
+1. Deploy with `--enforce audit` and validate telemetry, dashboards (`syn4ps3-grafana-dashboard.json`), and alert noise.
+2. To enforce only on container workloads on the node, add `--scope-cgroup /sys/fs/cgroup/kubepods.slice` to the args and mount `/sys/fs/cgroup` read-write (for the scoped-cgroup configuration; the shipped audit manifest mounts it read-only). Keep `--enforce audit` until scoping is confirmed, then switch to `--enforce lsm`.
+3. The manifest requires `SYS_ADMIN` only because Linux requires it to attach BPF LSM trampolines (`/sys/kernel/security` mounted read-only). For a **tracepoint-only** deployment, add `--no-lsm` to args, remove `SYS_ADMIN` from `capabilities.add`, and drop the `securityfs` mount; `syn4ps3_sys_lsm_attached` will then report `0` (the `Syn4ps3SysLSMDetached` alert should be muted or excluded for nodes intentionally running `--no-lsm`). Note that `--no-lsm` conflicts with `--enforce lsm`, so tracepoint-only deployments must stay in `audit`, `signal-stop`, or `signal-kill` enforcement mode.
 
 ## 4. Zero-Downtime Key Rotation
 
@@ -59,4 +93,4 @@ kubectl -n syn4ps3 rollout status ds/syn4ps3-v2
 
 ## 5. Observability
 
-The DaemonSet exposes `/metrics` and `/healthz` on port `9108` with standard `prometheus.io/*` annotations and a headless `syn4ps3-v2-metrics` Service. Import `deploy/observability/syn4ps3-alerts.yml` and `deploy/observability/syn4ps3-grafana-dashboard.json` directly into Prometheus and Grafana.
+The XDP DaemonSet exposes `/metrics` and `/healthz` on port `9108` (headless Service `syn4ps3-v2-metrics`); the sys DaemonSet exposes the same paths on port `9110` (headless Service `syn4ps3-sys-metrics`). Both carry standard `prometheus.io/*` annotations. Import `deploy/observability/syn4ps3-alerts.yml` and `deploy/observability/syn4ps3-grafana-dashboard.json` directly into Prometheus and Grafana, and add `9110` as a scrape target (see `deploy/observability/README.md`).

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
@@ -28,6 +30,9 @@ const (
 	DefaultMaxSandboxFileBytes int64 = 64 * 1024
 	// DefaultMaxSandboxDiskBytes bounds total bytes stored inside the sandbox root (64 MiB).
 	DefaultMaxSandboxDiskBytes int64 = 64 * 1024 * 1024
+	// DefaultSysPinDir is the pinned BPF map directory of a live sys tracer used for
+	// distributed sys_model hot-swaps when WorkerConfig.SysPinDir is empty.
+	DefaultSysPinDir = "/sys/fs/bpf/syn4ps3_sys"
 )
 
 // Worker executes XDP-decoded binary swarm intents inside a kernel-enforced os.Root
@@ -46,6 +51,8 @@ type Worker struct {
 	allowHostMetric bool
 	maxFileBytes    int64
 	maxDiskBytes    int64
+	sysPinDir       string
+	sysHotSwapFn    func(pinDir string, modelID uint8, model nn.V2Model) (uint32, error)
 
 	resMu   sync.Mutex
 	resSock *net.UDPConn
@@ -57,6 +64,23 @@ type Worker struct {
 	closeOnce sync.Once
 }
 
+// WorkerConfig configures a Worker wired into the binary SYNK peer mesh.
+type WorkerConfig struct {
+	NodeID     string
+	RootDir    string
+	Runner     Runner
+	K0, K1     uint64
+	SyncListen string
+	Peers      []PeerSyncEndpoint
+	AutoAdapt  bool
+	// SysPinDir is the pinned BPF map directory used for distributed sys_model hot-swaps.
+	// Empty defaults to DefaultSysPinDir ("/sys/fs/bpf/syn4ps3_sys").
+	SysPinDir string
+	// SysHotSwapFn optionally overrides the sys_model hot-swap hook (tests / custom backends).
+	// Nil defaults to bpf.HotSwapSysPinned.
+	SysHotSwapFn func(pinDir string, modelID uint8, m nn.V2Model) (uint32, error)
+}
+
 // NewWorker constructs a local-only Worker (single-node KV/lock mesh, no peer sync socket).
 func NewWorker(nodeID, rootDir string, runner Runner, k0, k1 uint64) (*Worker, error) {
 	return NewWorkerWithMesh(nodeID, rootDir, runner, k0, k1, "", nil, false)
@@ -65,10 +89,24 @@ func NewWorker(nodeID, rootDir string, runner Runner, k0, k1 uint64) (*Worker, e
 // NewWorkerWithMesh constructs a Worker wired into a peer-to-peer binary SYNK replication &
 // distributed locking mesh with optional background plugin-to-model autonomous adaptation.
 func NewWorkerWithMesh(nodeID, rootDir string, runner Runner, k0, k1 uint64, syncListen string, peers []PeerSyncEndpoint, autoAdapt bool) (*Worker, error) {
-	if rootDir == "" {
+	return NewWorkerWithConfig(WorkerConfig{
+		NodeID:     nodeID,
+		RootDir:    rootDir,
+		Runner:     runner,
+		K0:         k0,
+		K1:         k1,
+		SyncListen: syncListen,
+		Peers:      peers,
+		AutoAdapt:  autoAdapt,
+	})
+}
+
+// NewWorkerWithConfig constructs a Worker from a WorkerConfig.
+func NewWorkerWithConfig(cfg WorkerConfig) (*Worker, error) {
+	if cfg.RootDir == "" {
 		return nil, fmt.Errorf("sandbox root directory must not be empty")
 	}
-	absRoot, err := filepath.Abs(rootDir)
+	absRoot, err := filepath.Abs(cfg.RootDir)
 	if err != nil {
 		return nil, fmt.Errorf("resolve sandbox root: %w", err)
 	}
@@ -80,25 +118,34 @@ func NewWorkerWithMesh(nodeID, rootDir string, runner Runner, k0, k1 uint64, syn
 	if err != nil {
 		return nil, fmt.Errorf("open sandbox root %s: %w", absRoot, err)
 	}
-	mesh, err := NewKVMesh(nodeID, syncListen, peers, k0, k1)
+	mesh, err := NewKVMesh(cfg.NodeID, cfg.SyncListen, cfg.Peers, cfg.K0, cfg.K1)
 	if err != nil {
 		_ = root.Close()
 		return nil, fmt.Errorf("init binary KV/lock mesh: %w", err)
 	}
+	sysPinDir := cfg.SysPinDir
+	if sysPinDir == "" {
+		sysPinDir = DefaultSysPinDir
+	}
 	resSock, _ := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
 	w := &Worker{
-		nodeID:          nodeID,
+		nodeID:          cfg.NodeID,
 		rootDir:         absRoot,
 		root:            root,
-		runner:          runner,
-		k0:              k0,
-		k1:              k1,
+		runner:          cfg.Runner,
+		k0:              cfg.K0,
+		k1:              cfg.K1,
 		mesh:            mesh,
-		autoAdapt:       autoAdapt,
+		autoAdapt:       cfg.AutoAdapt,
 		allowHostMetric: true,
 		maxFileBytes:    DefaultMaxSandboxFileBytes,
 		maxDiskBytes:    DefaultMaxSandboxDiskBytes,
+		sysPinDir:       sysPinDir,
+		sysHotSwapFn:    cfg.SysHotSwapFn,
 		resSock:         resSock,
+	}
+	if w.sysHotSwapFn == nil {
+		w.sysHotSwapFn = synbpf.HotSwapSysPinned
 	}
 	mesh.SetBlobHandler(w.handleIncomingBlob)
 	return w, nil
@@ -120,6 +167,124 @@ func (w *Worker) SetSandboxLimits(maxFileBytes, maxDiskBytes int64) {
 	}
 }
 
+// decodeV2ModelRaw decodes the deterministic 2,928-byte little-endian binary v2_model
+// layout produced by ExportModelRaw/v2_core.h into an nn.V2Model and validates it.
+func decodeV2ModelRaw(raw []byte) (nn.V2Model, error) {
+	if len(raw) != synbpf.V2ModelRawSize {
+		return nn.V2Model{}, fmt.Errorf("raw v2_model must be %d bytes, got %d", synbpf.V2ModelRawSize, len(raw))
+	}
+	var m nn.V2Model
+	off := 0
+	for h := range nn.V2H1Dim {
+		for i := range wire.V2InDim {
+			m.W1[h][i] = int8(raw[off])
+			off++
+		}
+	}
+	for h := range nn.V2H1Dim {
+		m.B1[h] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	for j := range nn.V2H2Dim {
+		for h := range nn.V2H1Dim {
+			m.W2[j][h] = int8(raw[off])
+			off++
+		}
+	}
+	for j := range nn.V2H2Dim {
+		m.B2[j] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	for o := range wire.V2OutDim {
+		for j := range nn.V2H2Dim {
+			m.W3[o][j] = int8(raw[off])
+			off++
+		}
+	}
+	for o := range wire.V2OutDim {
+		m.B3[o] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	m.Shift1 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Shift2 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Shift3 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Flags = binary.LittleEndian.Uint32(raw[off : off+4])
+	if err := m.Validate(); err != nil {
+		return nn.V2Model{}, err
+	}
+	return m, nil
+}
+
+// encodeV2ModelRaw serializes m into the exact 2,928-byte little-endian v2_model layout.
+func encodeV2ModelRaw(m nn.V2Model) ([]byte, error) {
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, synbpf.V2ModelRawSize)
+	for h := range nn.V2H1Dim {
+		for i := range wire.V2InDim {
+			out = append(out, byte(m.W1[h][i]))
+		}
+	}
+	var tmp [4]byte
+	putU32 := func(v uint32) {
+		binary.LittleEndian.PutUint32(tmp[:], v)
+		out = append(out, tmp[:]...)
+	}
+	for h := range nn.V2H1Dim {
+		putU32(uint32(m.B1[h]))
+	}
+	for j := range nn.V2H2Dim {
+		for h := range nn.V2H1Dim {
+			out = append(out, byte(m.W2[j][h]))
+		}
+	}
+	for j := range nn.V2H2Dim {
+		putU32(uint32(m.B2[j]))
+	}
+	for o := range wire.V2OutDim {
+		for j := range nn.V2H2Dim {
+			out = append(out, byte(m.W3[o][j]))
+		}
+	}
+	for o := range wire.V2OutDim {
+		putU32(uint32(m.B3[o]))
+	}
+	putU32(m.Shift1)
+	putU32(m.Shift2)
+	putU32(m.Shift3)
+	putU32(m.Flags)
+	if len(out) != synbpf.V2ModelRawSize {
+		return nil, fmt.Errorf("encoded v2_model size %d != %d", len(out), synbpf.V2ModelRawSize)
+	}
+	return out, nil
+}
+
+// loadSysModelRaw accepts either raw 2,928-byte binary or JSON-encoded nn.V2Model bytes
+// and returns validated 2,928-byte raw v2_model bytes.
+func loadSysModelRaw(data []byte) ([]byte, error) {
+	if len(data) == synbpf.V2ModelRawSize {
+		if _, err := decodeV2ModelRaw(data); err == nil {
+			return data, nil
+		}
+	}
+	trimmed := strings.TrimSpace(string(data))
+	if strings.HasPrefix(trimmed, "{") {
+		var m nn.V2Model
+		if err := json.Unmarshal(data, &m); err != nil {
+			return nil, fmt.Errorf("decode sys_model JSON: %w", err)
+		}
+		return encodeV2ModelRaw(m)
+	}
+	if _, err := decodeV2ModelRaw(data); err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
 func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byte) error {
 	switch kind {
 	case wire.BlobKindModel:
@@ -132,6 +297,28 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 		}
 		sum := sha256.Sum256(data)
 		w.mesh.Put(shortKVKey("blob:model:"+w.nodeID), []byte(fmt.Sprintf("model=%d,slot=%d,bytes=%d,sha=%x", modelID, nextSlot, len(data), sum[:4])))
+		return nil
+
+	case wire.BlobKindSysModel:
+		m, err := decodeV2ModelRaw(data)
+		if err != nil {
+			return err
+		}
+		swapFn := w.sysHotSwapFn
+		if swapFn == nil {
+			swapFn = synbpf.HotSwapSysPinned
+		}
+		pinDir := w.sysPinDir
+		if pinDir == "" {
+			pinDir = DefaultSysPinDir
+		}
+		nextSlot, err := swapFn(pinDir, modelID, m)
+		if err != nil {
+			return err
+		}
+		sum := sha256.Sum256(data)
+		w.mesh.Put(shortKVKey(fmt.Sprintf("blob:sys_model:%s:%d", w.nodeID, modelID)),
+			[]byte(fmt.Sprintf("model=%d,slot=%d,bytes=%d,sha=%x", modelID, nextSlot, len(data), sum[:4])))
 		return nil
 
 	default: // wire.BlobKindFile
@@ -713,6 +900,38 @@ func (w *Worker) ExecuteContext(ctx context.Context, ev wire.SwarmEvent) wire.Sw
 					copyData(&res, []byte(err.Error()))
 					return res
 				}
+			} else if kStr == "sys_model" || strings.HasPrefix(kStr, "sys_model:") {
+				blobKind = wire.BlobKindSysModel
+				if len(val) >= 1 {
+					modelID = val[0] & (synbpf.SysMaxModels - 1)
+				}
+				var rel string
+				if strings.HasPrefix(kStr, "sys_model:") {
+					rel = strings.TrimPrefix(kStr, "sys_model:")
+				} else if len(val) > 1 {
+					rel = string(val[1:])
+				}
+				if rel == "" {
+					res.Status = wire.SwarmStatusInvalid
+					return res
+				}
+				cleanRel, rerr := cleanSandboxRelPath(rel, false)
+				if rerr != nil {
+					res.Status = wire.SwarmStatusSandbox
+					return res
+				}
+				fileBytes, _, rerr := w.readFileBounded(cleanRel, w.maxFileBytes)
+				if rerr != nil {
+					res.Status = classifySandboxErr(rerr)
+					return res
+				}
+				payload, err = loadSysModelRaw(fileBytes)
+				if err != nil {
+					res.Status = wire.SwarmStatusInvalid
+					copyData(&res, []byte(err.Error()))
+					return res
+				}
+				blobName = fmt.Sprintf("sys_model-%d.bin", modelID)
 			} else if strings.HasPrefix(kStr, "file:") {
 				rel := strings.TrimPrefix(kStr, "file:")
 				cleanRel, rerr := cleanSandboxRelPath(rel, false)

@@ -18,7 +18,7 @@ Traditional agent frameworks serialize JSON/Markdown over HTTP/TLS, parse text, 
    - *How it works*: Autonomous coding, infrastructure, or remediation agents sharing edge hosts acquire distributed quorum lease locks (`swarm_lock`) with strictly monotonic fencing tokens (`token`) before mutating shared configs, models, or sandboxed files.
    - *Why `syn4ps3`*: Prevents race conditions between concurrent AI agents; TTL expiry guarantees a crashed LLM/agent cannot deadlock the fleet.
 4. **Federated / Swarm-Wide Live Weight Synchronization**
-   - *How it works*: When one edge node adapts to local drift (`--auto-adapt` or `swarm_adapt`), an orchestrator or peer calls `swarm_blob_sync(kind="model", model_id=0)` to stream the updated 2,928-byte quantized `v2_model` over signed `SYNK` chunks; receiving peers verify SHA-256 and atomically hot-swap into their inactive `v2_model_map` slot with zero dropped packets.
+   - *How it works*: When one edge node adapts to local drift (`--auto-adapt` or `swarm_adapt`), an orchestrator or peer calls `swarm_blob_sync(kind="model", model_id=0)` to stream the updated 2,928-byte quantized `v2_model` over signed `SYNK` chunks; receiving peers verify SHA-256 and atomically hot-swap into their inactive `v2_model_map` slot with zero dropped packets. Host-event models use the same path with `kind="sys_model"` (`BlobKindSysModel = 2`) into peers' pinned `sys_model_map` (`--sys-pin-dir`).
 5. **Instant Fleet-Wide Emergency Kill-Switch & State Snapshot**
    - *How it works*: Parallel `swarm_ping` (34–57 µs), `swarm_sys_metrics`, and `OP_POLICY_SET` broadcast tighten confidence gates or halt actuation across every node simultaneously before a misbehaving job can propagate.
 
@@ -150,14 +150,14 @@ Traditional agent frameworks serialize JSON/Markdown over HTTP/TLS, parse text, 
 ## Domain 11: Host & Kernel-Event Behavioral Guard (`sys-*` tracepoint/`fentry`/BPF LSM)
 
 45. **Audit-First Host Behavioral Triage**
-    - *How it works*: `sys-serve` attaches 11 always-on tracepoint/`fentry` programs (fork/exec/exit/signal/mprotect/memfd/ptrace/unshare/bpf/userfaultfd + `commit_creds`), scores each process with the 8-class 3-layer MLP, and emits alerts to `sys_events_rb` (`sys-watch`, `sys-procs`, `sys-stats`) without blocking anything in the default `audit` mode.
+    - *How it works*: `sys-serve` attaches 14 always-on tracepoint/`fentry` programs (fork/exec/exit/signal/mprotect/memfd/ptrace/unshare/bpf/userfaultfd/setns/io_uring/process_vm_writev + `commit_creds`) plus 9 optional BPF LSM hooks, scores each process with the 8-class 3-layer MLP, and emits alerts to `sys_events_rb` (`sys-watch`, `sys-procs`, `sys-stats`) without blocking anything in the default `audit` mode. IPv6 `socket_connect` peers are recorded in the sys event records.
     - *Why `syn4ps3`*: Fixed-point `float_ops=0` classification runs in kernel hooks, giving per-process behavioral context (e.g. `fileless_exec`, `code_injection`, `priv_escalation`) with no userspace polling.
 46. **Scoped Rollout Before Enforcement (`--scope-cgroup` + allowlists)**
-    - *How it works*: Limit the monitored/enforced blast radius with `--scope-cgroup`, `--allow-pid`, `--allow-cgroup`, and `--allow-comm`; PID 1, kernel threads, and the tracer itself are hard-exempted in kernel space. Promote from `audit` to `lsm`/`signal-stop`/`signal-kill` only after validating telemetry.
+    - *How it works*: Limit the monitored/enforced blast radius with `--scope-cgroup`, `--allow-pid`, `--allow-cgroup`, `--allow-comm`, and `--allow-binary`; PID 1, kernel threads, and the tracer itself are hard-exempted in kernel space. The `(dev, ino)` binary identity allowlist closes `PR_SET_NAME` comm spoofing, and parent→child taint inherits across `sched_process_fork` via a shared per-cgroup taint map. Promote from `audit` to `lsm`/`signal-stop`/`signal-kill` only after validating telemetry. On high-confidence `c2_exfil`/`memory_corrupt`/`kernel_tamper` alerts, `--xdp-pin-dir` can auto-quarantine the peer in a pinned XDP `v2_flow_map`.
 47. **Live Failsafe Revert & Closed-Loop Record-Retrain-Swap**
-    - *How it works*: `sys-record` captures labeled feature samples for `sys-train --dataset`, `sys-swap` atomically hot-swaps a pinned model slot (0..3), and `sys-policy --enforce audit` (or MCP `sys_policy_set`) reverts enforcement live without detaching BPF programs.
+    - *How it works*: `sys-record` captures labeled feature samples for `sys-train --dataset`; the committed 600-vector real-host baseline (`testdata/v2_sys_benign_baseline.csv`) plus PyTorch QAT recalibration (`tools/qat_v2.py` → `export_weights.py` → `v2-quantize`) holds **0/600 (0.000%)** benign false positives with **640/640 (100.00%)** unseen 8-class recall, enforced by `TestSysModelRealBenignFalsePositiveGate` and `TestSysModelAnomalyRecallGate`. `sys-swap` atomically hot-swaps a pinned model slot (0..3), `sys-policy --enforce audit` (or MCP `sys_policy_set`) reverts enforcement live without detaching BPF programs, `--eval-stride` bounds inference cost on bursty syscalls, and `make bench-sys` measures the per-syscall overlay cost (e.g. `open_close` +189 ns/op, `mprotect` +31.9–38.5 µs/op with zero ring drops).
 48. **LLM/Agent-Driven Host Security Operations via MCP**
-    - *How it works*: An MCP client reads `sys_stats`, `sys_procs`, and `sys_allowlist list` read-only by default; mutating `sys_policy_set` and `sys_allowlist add/del` require `--allow-mutations` or explicit `--tools` opt-in, with structured JSON audit logs on `stderr`.
+    - *How it works*: An MCP client reads `sys_stats`, `sys_procs`, and `sys_allowlist list` read-only by default; mutating `sys_policy_set` and `sys_allowlist add/del` (including `binary`/`dev`/`ino` inode entries) require `--allow-mutations` or explicit `--tools` opt-in, with structured JSON audit logs on `stderr`. Agents can also fan out sys models across nodes via `swarm_blob_sync(kind="sys_model")`.
     - *Why `syn4ps3`*: Exposes host behavioral telemetry and bounded policy controls to agents without granting raw shell access.
 
 ---
@@ -171,9 +171,9 @@ Traditional agent frameworks serialize JSON/Markdown over HTTP/TLS, parse text, 
 | `OP_SWARM_INTENT` + `mcp-serve` (18 tools) | 34–340 µs end-to-end, zero text on wire | LLM-to-swarm orchestration, sandboxed FS/metrics actuation, model-to-model relay |
 | `OP_PLUGIN_EXEC` + `v2_plugins[0..7]` | 28–79 µs RTT, zero-detach hot-plug | Ad-hoc dual-sig DPI, entropy triage, XOR/FNV hashing, kernel clock/CPU beacons |
 | `OP_SWARM_FORWARD` (`bpf_fib_lookup` + `v2_fwd_rb`) | 69–96 µs L2/L3 (8–13× vs userspace), strict `rp_filter=1` | Split-layer distributed AI, cross-subnet inspection chains, sensor-fusion relay |
-| `"SYNK"` KV + Quorum Locks + Blobs | 16-bucket anti-entropy (30% loss), GC watermark, 64 KiB blobs | Distributed locks, self-healing edge config, federated 2,928B model rollout |
+| `"SYNK"` KV + Quorum Locks + Blobs | 16-bucket anti-entropy (30% loss), GC watermark, 64 KiB blobs, `model` + `sys_model` kinds | Distributed locks, self-healing edge config, federated 2,928B XDP/sys model rollout |
 | `xdp_nn_offload_prog` | Hardware-offloadable (`netdevsim` verified) | SmartNIC line-rate telecom/CDN scrubbing |
-| `sys` tracepoint/`fentry`/BPF LSM (20 CO-RE progs) | 8 behavioral classes, `float_ops=0`, default `audit` | Host behavioral triage, scoped enforcement, record/retrain loops, MCP sys ops |
+| `sys` tracepoint/`fentry`/BPF LSM (23 CO-RE progs) | 8 behavioral classes, `float_ops=0`, default `audit`, 0/600 benign FP, +189 ns–38.5 µs syscall overhead | Host behavioral triage, scoped enforcement with inode allowlist, XDP peer quarantine, record/retrain loops, MCP sys ops |
 
 ---
 

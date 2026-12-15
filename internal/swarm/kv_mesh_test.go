@@ -234,6 +234,61 @@ func TestKVMeshAntiEntropyColdRejoinAndBlobSync(t *testing.T) {
 	}
 }
 
+func TestKVMeshSysModelBlobSync(t *testing.T) {
+	k0, k1, err := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	addrs := allocDistinctUDPAddrs(t, 2)
+	peers := []PeerSyncEndpoint{{ID: "n1", Addr: addrs[0]}, {ID: "n2", Addr: addrs[1]}}
+	m1, err := NewKVMesh("n1", addrs[0], peers, k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m1.Close()
+	m2, err := NewKVMesh("n2", addrs[1], peers, k0, k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+
+	raw := make([]byte, 2928)
+	for i := range raw {
+		raw[i] = byte((i*53 + 7) & 0xFF)
+	}
+	received := make(chan struct {
+		name string
+		kind uint8
+		mid  uint8
+		data []byte
+	}, 1)
+	m2.SetBlobHandler(func(name string, kind, modelID uint8, data []byte) error {
+		received <- struct {
+			name string
+			kind uint8
+			mid  uint8
+			data []byte
+		}{name, kind, modelID, append([]byte(nil), data...)}
+		return nil
+	})
+
+	acked, hashHex, chunks, err := m1.SendBlob(context.Background(), "sys_model-2.bin", wire.BlobKindSysModel, 2, raw)
+	if err != nil || acked != 1 || len(hashHex) != 16 {
+		t.Fatalf("SendBlob sys_model failed: acked=%d chunks=%d hash=%s err=%v", acked, chunks, hashHex, err)
+	}
+	if chunks != (2928+wire.BlobChunkMaxData-1)/wire.BlobChunkMaxData {
+		t.Fatalf("unexpected chunk count: %d", chunks)
+	}
+	select {
+	case got := <-received:
+		if got.name != "sys_model-2.bin" || got.kind != wire.BlobKindSysModel || got.mid != 2 || !bytes.Equal(got.data, raw) {
+			t.Fatalf("received sys_model blob mismatch: name=%q kind=%d model=%d len=%d", got.name, got.kind, got.mid, len(got.data))
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sys_model blob handler")
+	}
+}
+
 func TestKVMeshBucketedAntiEntropyAndBoundedGC(t *testing.T) {
 	k0, k1, err := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
 	if err != nil {

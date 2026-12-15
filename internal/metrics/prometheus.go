@@ -180,6 +180,8 @@ func WritePrometheus(w io.Writer, snap Snapshot) {
 		writeCounter("syn4ps3_sys_sig_stop_total", "Sys events stopped via SIGSTOP", s.SigStop)
 		writeCounter("syn4ps3_sys_sig_kill_total", "Sys events killed via SIGKILL", s.SigKill)
 		writeCounter("syn4ps3_sys_allowlist_skip_total", "Sys events skipped by allowlist", s.AllowlistSkip)
+		writeCounter("syn4ps3_sys_inode_allow_skip_total", "Sys events skipped by inode allowlist", s.InodeAllowSkip)
+		writeCounter("syn4ps3_sys_cgroup_taint_total", "Sys events tainted by cgroup mismatch", s.CgroupTaint)
 		writeCounter("syn4ps3_sys_reentrant_skip_total", "Sys events skipped as reentrant/self", s.ReentrantSkip)
 		writeCounter("syn4ps3_sys_ring_emit_total", "Sys ringbuf events emitted", s.RingEmit)
 		writeCounter("syn4ps3_sys_ring_drop_total", "Sys ringbuf events dropped", s.RingDrop)

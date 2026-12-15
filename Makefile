@@ -16,7 +16,7 @@ RELEASE_LDFLAGS ?= -s -w $(LDFLAGS)
 
 .PHONY: all vmlinux generate build train v2-train sys-train python-env check verify-static verify-kernel verify verify-arm64 \
 	test test-bpf test-sys test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
-	bench-e2e bench-v2 test-all release-gate release-binaries verify-release release clean
+	bench-e2e bench-v2 bench-sys test-all release-gate release-binaries verify-release release clean
 
 all: build
 
@@ -79,7 +79,7 @@ verify-static: build
 	./$(BIN) verify
 
 verify-kernel: build
-	@echo "[4/4] Auditing CO-RE BTF metadata and Linux kernel eBPF verifier proofs (34 programs)..."
+	@echo "[4/4] Auditing CO-RE BTF metadata and Linux kernel eBPF verifier proofs (37 programs)..."
 	sudo ./$(BIN) verify
 
 verify: verify-static verify-kernel
@@ -119,6 +119,9 @@ bench-e2e: build
 
 bench-v2: build
 	sudo ./scripts/bench_v2_netns.sh
+
+bench-sys: build
+	sudo ./scripts/bench_sys.sh
 
 test-all: verify test test-bpf test-sys test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 bench-e2e
 
