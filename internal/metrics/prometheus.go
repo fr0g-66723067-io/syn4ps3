@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
@@ -19,12 +20,20 @@ type Snapshot struct {
 	V2      synbpf.V2Stats
 	Plugins []synbpf.PluginSlotTelemetry
 	Sys     *synbpf.SysStats
+	// SysModelSHA256 is the active sys_model digest exposed as syn4ps3_sys_model_info.
+	SysModelSHA256 string
+	// SysCanaryRollbacks is the cumulative automatic sys_model canary rollback count.
+	SysCanaryRollbacks uint64
 }
 
 // Server serves Prometheus text exposition format (0.0.4) at /metrics and health at /healthz.
 type Server struct {
 	ln  net.Listener
 	srv *http.Server
+
+	mu                 sync.RWMutex
+	sysModelSHA256     string
+	sysCanaryRollbacks uint64
 }
 
 // Start binds an HTTP listener on addr (e.g. "127.0.0.1:9108") and serves /metrics until ctx is cancelled.
@@ -36,6 +45,7 @@ func Start(ctx context.Context, addr string, collect func() (Snapshot, error)) (
 	if err != nil {
 		return nil, fmt.Errorf("listen metrics %q: %w", addr, err)
 	}
+	s := &Server{ln: ln}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -55,6 +65,10 @@ func Start(ctx context.Context, addr string, collect func() (Snapshot, error)) (
 			http.Error(w, fmt.Sprintf("collect metrics: %v", err), http.StatusInternalServerError)
 			return
 		}
+		s.mu.RLock()
+		snap.SysModelSHA256 = s.sysModelSHA256
+		snap.SysCanaryRollbacks = s.sysCanaryRollbacks
+		s.mu.RUnlock()
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		WritePrometheus(w, snap)
 	})
@@ -65,7 +79,7 @@ func Start(ctx context.Context, addr string, collect func() (Snapshot, error)) (
 		WriteTimeout:      5 * time.Second,
 		IdleTimeout:       30 * time.Second,
 	}
-	s := &Server{ln: ln, srv: srv}
+	s.srv = srv
 
 	go func() {
 		<-ctx.Done()
@@ -85,6 +99,36 @@ func (s *Server) Addr() string {
 		return ""
 	}
 	return s.ln.Addr().String()
+}
+
+// SetSysModelSHA256 updates the active sys_model SHA-256 digest exposed on /metrics.
+func (s *Server) SetSysModelSHA256(hash string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.sysModelSHA256 = hash
+	s.mu.Unlock()
+}
+
+// SetSysCanaryRollbacks sets the cumulative sys_model canary rollback counter.
+func (s *Server) SetSysCanaryRollbacks(n uint64) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.sysCanaryRollbacks = n
+	s.mu.Unlock()
+}
+
+// IncSysCanaryRollback increments the sys_model canary rollback counter by one.
+func (s *Server) IncSysCanaryRollback() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.sysCanaryRollbacks++
+	s.mu.Unlock()
 }
 
 // Close stops the HTTP server immediately.
@@ -189,6 +233,9 @@ func WritePrometheus(w io.Writer, snap Snapshot) {
 		writeCounter("syn4ps3_sys_mem_anom_total", "Sys memory anomaly hits", s.MemAnomHits)
 		writeCounter("syn4ps3_sys_scope_bypass_total", "Sys scope bypass events", s.ScopeBypass)
 		writeCounter("syn4ps3_sys_errors_total", "Sys tracer internal errors", s.Err)
+		writeCounter("syn4ps3_sys_fast_filter_skip_total", "Sys events skipped by the fast pre-filter", s.FastFilterSkip)
+		writeCounter("syn4ps3_sys_xdp_peer_taint_total", "Sys events tainted by XDP suspect peer map", s.XDPPeerTaint)
+		writeCounter("syn4ps3_sys_canary_rollback_total", "Automatic sys_model canary rollbacks", snap.SysCanaryRollbacks)
 
 		lsm := 0
 		if s.LSMAttached {
@@ -197,5 +244,11 @@ func WritePrometheus(w io.Writer, snap Snapshot) {
 		fmt.Fprintln(w, "# HELP syn4ps3_sys_lsm_attached Whether the sys LSM program is attached (1=attached, 0=not)")
 		fmt.Fprintln(w, "# TYPE syn4ps3_sys_lsm_attached gauge")
 		fmt.Fprintf(w, "syn4ps3_sys_lsm_attached{%s} %d\n", baseLabels, lsm)
+
+		if snap.SysModelSHA256 != "" {
+			fmt.Fprintln(w, "# HELP syn4ps3_sys_model_info Active sys_model SHA-256 digest")
+			fmt.Fprintln(w, "# TYPE syn4ps3_sys_model_info gauge")
+			fmt.Fprintf(w, "syn4ps3_sys_model_info{%s,sha256=\"%s\"} 1\n", baseLabels, escapeLabel(snap.SysModelSHA256))
+		}
 	}
 }

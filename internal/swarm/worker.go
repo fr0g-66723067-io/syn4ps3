@@ -2,6 +2,7 @@ package swarm
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -10,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -40,19 +42,36 @@ const (
 // replication mesh ("SYNK"), runs optional plugin-driven autonomous model micro-updates,
 // and returns SipHash-signed 264-byte binary SwarmResult frames directly over UDP.
 type Worker struct {
-	nodeID          string
-	rootDir         string
-	root            *os.Root
-	runner          Runner
-	keyMu           sync.RWMutex
-	k0, k1          uint64
-	mesh            *KVMesh
-	autoAdapt       bool
-	allowHostMetric bool
-	maxFileBytes    int64
-	maxDiskBytes    int64
-	sysPinDir       string
-	sysHotSwapFn    func(pinDir string, modelID uint8, model nn.V2Model) (uint32, error)
+	nodeID                string
+	rootDir               string
+	root                  *os.Root
+	runner                Runner
+	keyMu                 sync.RWMutex
+	k0, k1                uint64
+	mesh                  *KVMesh
+	autoAdapt             bool
+	allowHostMetric       bool
+	maxFileBytes          int64
+	maxDiskBytes          int64
+	sysPinDir             string
+	sysHotSwapFn          func(pinDir string, modelID uint8, model nn.V2Model) (uint32, error)
+	sysModelPubKey        ed25519.PublicKey
+	sysModelPrivKey       ed25519.PrivateKey
+	sysCanaryWindow       time.Duration
+	sysCanaryMaxDenySpike uint64
+	sysReadStatsFn        func(pinDir string) (synbpf.SysStats, error)
+	sysModelFallbackPath  string
+
+	sysSwapMu         sync.Mutex
+	sysModelMu        sync.RWMutex
+	activeSysModel    *nn.V2Model
+	activeSysModelSHA string
+	sysModelGen       atomic.Uint64
+	canaryRollbacks   atomic.Uint64
+	sysSigRejects     atomic.Uint64
+
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	resMu   sync.Mutex
 	resSock *net.UDPConn
@@ -79,6 +98,23 @@ type WorkerConfig struct {
 	// SysHotSwapFn optionally overrides the sys_model hot-swap hook (tests / custom backends).
 	// Nil defaults to bpf.HotSwapSysPinned.
 	SysHotSwapFn func(pinDir string, modelID uint8, m nn.V2Model) (uint32, error)
+	// SysModelPubKey, when non-nil, enforces fail-closed Ed25519 SYNS envelope
+	// verification on incoming BlobKindSysModel payloads.
+	SysModelPubKey ed25519.PublicKey
+	// SysModelPrivKey, when non-nil, signs outgoing 2,928-byte sys_model payloads
+	// in a SYNS envelope before broadcasting over SYNK.
+	SysModelPrivKey ed25519.PrivateKey
+	// SysCanaryWindow, when > 0, watches LSM deny deltas for this duration after
+	// a sys_model hot-swap and automatically rolls back to the previous model on a spike.
+	SysCanaryWindow time.Duration
+	// SysCanaryMaxDenySpike is the maximum tolerated LSMDeny increase during the
+	// canary window (defaults to 5 when 0).
+	SysCanaryMaxDenySpike uint64
+	// SysReadStatsFn optionally overrides bpf.ReadSysStatsPinned for canary sampling.
+	SysReadStatsFn func(pinDir string) (synbpf.SysStats, error)
+	// SysModelFallbackPath optionally names a model file used as rollback target
+	// when no prior in-memory model is available.
+	SysModelFallbackPath string
 }
 
 // NewWorker constructs a local-only Worker (single-node KV/lock mesh, no peer sync socket).
@@ -128,24 +164,36 @@ func NewWorkerWithConfig(cfg WorkerConfig) (*Worker, error) {
 		sysPinDir = DefaultSysPinDir
 	}
 	resSock, _ := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	w := &Worker{
-		nodeID:          cfg.NodeID,
-		rootDir:         absRoot,
-		root:            root,
-		runner:          cfg.Runner,
-		k0:              cfg.K0,
-		k1:              cfg.K1,
-		mesh:            mesh,
-		autoAdapt:       cfg.AutoAdapt,
-		allowHostMetric: true,
-		maxFileBytes:    DefaultMaxSandboxFileBytes,
-		maxDiskBytes:    DefaultMaxSandboxDiskBytes,
-		sysPinDir:       sysPinDir,
-		sysHotSwapFn:    cfg.SysHotSwapFn,
-		resSock:         resSock,
+		nodeID:                cfg.NodeID,
+		rootDir:               absRoot,
+		root:                  root,
+		runner:                cfg.Runner,
+		k0:                    cfg.K0,
+		k1:                    cfg.K1,
+		mesh:                  mesh,
+		autoAdapt:             cfg.AutoAdapt,
+		allowHostMetric:       true,
+		maxFileBytes:          DefaultMaxSandboxFileBytes,
+		maxDiskBytes:          DefaultMaxSandboxDiskBytes,
+		sysPinDir:             sysPinDir,
+		sysHotSwapFn:          cfg.SysHotSwapFn,
+		sysModelPubKey:        cfg.SysModelPubKey,
+		sysModelPrivKey:       cfg.SysModelPrivKey,
+		sysCanaryWindow:       cfg.SysCanaryWindow,
+		sysCanaryMaxDenySpike: cfg.SysCanaryMaxDenySpike,
+		sysReadStatsFn:        cfg.SysReadStatsFn,
+		sysModelFallbackPath:  cfg.SysModelFallbackPath,
+		ctx:                   baseCtx,
+		cancel:                baseCancel,
+		resSock:               resSock,
 	}
 	if w.sysHotSwapFn == nil {
 		w.sysHotSwapFn = synbpf.HotSwapSysPinned
+	}
+	if w.sysReadStatsFn == nil {
+		w.sysReadStatsFn = synbpf.ReadSysStatsPinned
 	}
 	mesh.SetBlobHandler(w.handleIncomingBlob)
 	return w, nil
@@ -263,26 +311,48 @@ func encodeV2ModelRaw(m nn.V2Model) ([]byte, error) {
 	return out, nil
 }
 
-// loadSysModelRaw accepts either raw 2,928-byte binary or JSON-encoded nn.V2Model bytes
-// and returns validated 2,928-byte raw v2_model bytes.
-func loadSysModelRaw(data []byte) ([]byte, error) {
-	if len(data) == synbpf.V2ModelRawSize {
-		if _, err := decodeV2ModelRaw(data); err == nil {
-			return data, nil
+// loadSysModelRaw accepts signed "SYNS" envelopes, raw 2,928-byte binary, or
+// JSON-encoded nn.V2Model bytes and returns validated 2,928-byte raw v2_model
+// bytes. When SysModelPrivKey is configured the raw model is returned wrapped
+// in a fresh SYNS envelope ready for broadcast over SYNK.
+func (w *Worker) loadSysModelRaw(data []byte) ([]byte, error) {
+	payload := data
+	if nn.IsSignedSysModelEnvelope(data) {
+		raw, _, _, err := nn.UnwrapSysModelPayload(data, w.sysModelPubKey)
+		if err != nil {
+			return nil, err
+		}
+		payload = raw
+	}
+	var raw []byte
+	if len(payload) == synbpf.V2ModelRawSize {
+		if _, err := decodeV2ModelRaw(payload); err == nil {
+			raw = payload
 		}
 	}
-	trimmed := strings.TrimSpace(string(data))
-	if strings.HasPrefix(trimmed, "{") {
-		var m nn.V2Model
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, fmt.Errorf("decode sys_model JSON: %w", err)
+	if raw == nil {
+		trimmed := strings.TrimSpace(string(payload))
+		if strings.HasPrefix(trimmed, "{") {
+			var m nn.V2Model
+			if err := json.Unmarshal(payload, &m); err != nil {
+				return nil, fmt.Errorf("decode sys_model JSON: %w", err)
+			}
+			enc, err := encodeV2ModelRaw(m)
+			if err != nil {
+				return nil, err
+			}
+			raw = enc
+		} else {
+			if _, err := decodeV2ModelRaw(payload); err != nil {
+				return nil, err
+			}
+			raw = payload
 		}
-		return encodeV2ModelRaw(m)
 	}
-	if _, err := decodeV2ModelRaw(data); err != nil {
-		return nil, err
+	if len(w.sysModelPrivKey) > 0 {
+		return nn.SignSysModelRaw(raw, w.sysModelPrivKey)
 	}
-	return data, nil
+	return raw, nil
 }
 
 func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byte) error {
@@ -300,7 +370,13 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 		return nil
 
 	case wire.BlobKindSysModel:
-		m, err := decodeV2ModelRaw(data)
+		payload, _, _, err := nn.UnwrapSysModelPayload(data, w.sysModelPubKey)
+		if err != nil {
+			w.sysSigRejects.Add(1)
+			log.Printf("swarm worker %s: rejecting sys_model blob %q: %v", w.nodeID, name, err)
+			return fmt.Errorf("sys_model signature verification failed: %w", err)
+		}
+		m, err := decodeV2ModelRaw(payload)
 		if err != nil {
 			return err
 		}
@@ -312,13 +388,39 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 		if pinDir == "" {
 			pinDir = DefaultSysPinDir
 		}
+		readStats := w.sysReadStatsFn
+		if readStats == nil {
+			readStats = synbpf.ReadSysStatsPinned
+		}
+		var before synbpf.SysStats
+		haveBefore := false
+		w.sysSwapMu.Lock()
+		if w.sysCanaryWindow > 0 {
+			if st, serr := readStats(pinDir); serr == nil {
+				before = st
+				haveBefore = true
+			}
+		}
+		prevModel, prevSHA := w.sysModelState()
 		nextSlot, err := swapFn(pinDir, modelID, m)
 		if err != nil {
+			w.sysSwapMu.Unlock()
 			return err
 		}
-		sum := sha256.Sum256(data)
+		newSHA := nn.SHA256Hex(payload)
+		gen := w.sysModelGen.Add(1)
+		mCopy := m
+		w.sysModelMu.Lock()
+		w.activeSysModel = &mCopy
+		w.activeSysModelSHA = newSHA
+		w.sysModelMu.Unlock()
+		w.sysSwapMu.Unlock()
+		if w.sysCanaryWindow > 0 && haveBefore {
+			go w.watchSysCanary(pinDir, modelID, swapFn, readStats, before, prevModel, prevSHA, gen)
+		}
+		sum := sha256.Sum256(payload)
 		w.mesh.Put(shortKVKey(fmt.Sprintf("blob:sys_model:%s:%d", w.nodeID, modelID)),
-			[]byte(fmt.Sprintf("model=%d,slot=%d,bytes=%d,sha=%x", modelID, nextSlot, len(data), sum[:4])))
+			[]byte(fmt.Sprintf("model=%d,slot=%d,bytes=%d,sha=%x", modelID, nextSlot, len(payload), sum[:4])))
 		return nil
 
 	default: // wire.BlobKindFile
@@ -334,6 +436,107 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 		w.mesh.Put(shortKVKey("blob:file:"+w.nodeID+":"+base), []byte(fmt.Sprintf("bytes=%d,sha=%x", len(data), sum[:4])))
 		return nil
 	}
+}
+
+func (w *Worker) sysModelState() (*nn.V2Model, string) {
+	w.sysModelMu.RLock()
+	defer w.sysModelMu.RUnlock()
+	if w.activeSysModel == nil {
+		return nil, ""
+	}
+	m := *w.activeSysModel
+	return &m, w.activeSysModelSHA
+}
+
+// ActiveSysModelSHA256 returns the SHA-256 hex digest of the currently active sys_model.
+func (w *Worker) ActiveSysModelSHA256() string {
+	w.sysModelMu.RLock()
+	defer w.sysModelMu.RUnlock()
+	return w.activeSysModelSHA
+}
+
+// CanaryRollbacks returns the number of automatic sys_model canary rollbacks performed.
+func (w *Worker) CanaryRollbacks() uint64 {
+	return w.canaryRollbacks.Load()
+}
+
+// SysSigRejects returns the number of incoming sys_model blobs rejected for signature failure.
+func (w *Worker) SysSigRejects() uint64 {
+	return w.sysSigRejects.Load()
+}
+
+// watchSysCanary monitors LSMDeny growth after a sys_model hot-swap and rolls back
+// to the previous model on a spike beyond SysCanaryMaxDenySpike.
+func (w *Worker) watchSysCanary(
+	pinDir string,
+	modelID uint8,
+	swapFn func(string, uint8, nn.V2Model) (uint32, error),
+	readStats func(string) (synbpf.SysStats, error),
+	before synbpf.SysStats,
+	prevModel *nn.V2Model,
+	prevSHA string,
+	gen uint64,
+) {
+	timer := time.NewTimer(w.sysCanaryWindow)
+	defer timer.Stop()
+	select {
+	case <-w.ctx.Done():
+		return
+	case <-timer.C:
+	}
+	after, err := readStats(pinDir)
+	if err != nil {
+		return
+	}
+	maxSpike := w.sysCanaryMaxDenySpike
+	if maxSpike == 0 {
+		maxSpike = 5
+	}
+	if after.LSMDeny < before.LSMDeny || after.LSMDeny-before.LSMDeny <= maxSpike {
+		return
+	}
+	if prevModel == nil {
+		fallbackPath := w.sysModelFallbackPath
+		if fallbackPath == "" {
+			return
+		}
+		data, rerr := os.ReadFile(fallbackPath)
+		if rerr != nil {
+			return
+		}
+		raw, _, _, rerr := nn.UnwrapSysModelPayload(data, w.sysModelPubKey)
+		if rerr != nil {
+			return
+		}
+		fm, derr := decodeV2ModelRaw(raw)
+		if derr != nil {
+			return
+		}
+		prevModel = &fm
+		prevSHA = nn.SHA256Hex(raw)
+	}
+	// Serialize rollback with incoming swaps; only roll back if a newer swap has
+	// not superseded this generation.
+	w.sysSwapMu.Lock()
+	if w.sysModelGen.Load() != gen {
+		w.sysSwapMu.Unlock()
+		return
+	}
+	if _, err := swapFn(pinDir, modelID, *prevModel); err != nil {
+		w.sysSwapMu.Unlock()
+		log.Printf("swarm worker %s: sys_model canary rollback failed: %v", w.nodeID, err)
+		return
+	}
+	pm := *prevModel
+	w.sysModelMu.Lock()
+	w.activeSysModel = &pm
+	w.activeSysModelSHA = prevSHA
+	w.sysModelMu.Unlock()
+	w.sysModelGen.Add(1)
+	w.sysSwapMu.Unlock()
+	w.canaryRollbacks.Add(1)
+	log.Printf("swarm worker %s: sys_model canary rollback (lsm_deny %d -> %d, spike=%d > %d)",
+		w.nodeID, before.LSMDeny, after.LSMDeny, after.LSMDeny-before.LSMDeny, maxSpike)
 }
 
 func shortKVKey(k string) string {
@@ -369,6 +572,9 @@ func (w *Worker) RotateAuthKey(newK0, newK1 uint64, keepPrev bool) error {
 func (w *Worker) Close() error {
 	var firstErr error
 	w.closeOnce.Do(func() {
+		if w.cancel != nil {
+			w.cancel()
+		}
 		if w.mesh != nil {
 			if err := w.mesh.Close(); err != nil && firstErr == nil {
 				firstErr = err
@@ -925,7 +1131,7 @@ func (w *Worker) ExecuteContext(ctx context.Context, ev wire.SwarmEvent) wire.Sw
 					res.Status = classifySandboxErr(rerr)
 					return res
 				}
-				payload, err = loadSysModelRaw(fileBytes)
+				payload, err = w.loadSysModelRaw(fileBytes)
 				if err != nil {
 					res.Status = wire.SwarmStatusInvalid
 					copyData(&res, []byte(err.Error()))

@@ -33,6 +33,7 @@
 /* Control flags. */
 #define SYS_FLAG_AUDIT_ALL      (1U << 0)
 #define SYS_FLAG_RECORD_FEATURES (1U << 1)
+#define SYS_FLAG_FAST_FILTER    (1U << 4)
 
 /* Hook IDs (1..16). */
 #define SYS_HOOK_FORK           1
@@ -72,6 +73,24 @@
 #define SYS_PFLAG_NS_CHANGE          (1U << 9)
 #define SYS_PFLAG_IN_CONTAINER       (1U << 10)
 #define SYS_PFLAG_PARENT_PRIV_JUMP   (1U << 11)
+#define SYS_PFLAG_XDP_PEER_TAINT     (1U << 12)
+
+/* Normalized peer address key (IPv4 as ::ffff:a.b.c.d, IPv6 raw 16 bytes). */
+struct sys_peer_key {
+    __u8 addr[16];
+};
+
+_Static_assert(sizeof(struct sys_peer_key) == 16,
+               "sys_peer_key must be 16 bytes");
+
+struct sys_suspect_peer {
+    __u64 expires_ns;
+    __u32 score;
+    __u32 hits;
+};
+
+_Static_assert(sizeof(struct sys_suspect_peer) == 16,
+               "sys_suspect_peer must be 16 bytes");
 
 /* Executable binary identity key: userspace stat(2) (dev, ino). */
 struct sys_inode_key {
@@ -82,7 +101,7 @@ struct sys_inode_key {
 _Static_assert(sizeof(struct sys_inode_key) == 16,
                "sys_inode_key must be 16 bytes");
 
-/* Stats array indices (20 entries; backing map max_entries = 20). */
+/* Stats array indices (22 entries; backing map max_entries = 22). */
 #define SYS_STAT_EVENTS_TOTAL       0
 #define SYS_STAT_EVAL_COUNT         1
 #define SYS_STAT_ALERT_COUNT        2
@@ -103,7 +122,9 @@ _Static_assert(sizeof(struct sys_inode_key) == 16,
 #define SYS_STAT_ERR                17
 #define SYS_STAT_INODE_ALLOW_SKIP   18
 #define SYS_STAT_CGROUP_TAINT       19
-#define SYS_STAT_MAX                20
+#define SYS_STAT_FAST_FILTER_SKIP   20
+#define SYS_STAT_XDP_PEER_TAINT     21
+#define SYS_STAT_MAX                22
 
 struct sys_ctrl {
     __u32 active_slot;
@@ -161,8 +182,9 @@ struct sys_proc_state {
     __u8 last_conf;
     __u8 last_verdict;
     __u8 hist_idx;
-    __u8 pad[3];
-    __u32 pad2;
+    __u8 eval_skip_streak;
+    __u8 pad[2];
+    __u32 last_eval_risk_sig;
 
     char comm[SYS_COMM_LEN];
     __s8 recent_ev_types[SYS_HIST_LEN];
@@ -233,6 +255,69 @@ static __always_inline __s8 sys_scale_u32(__u32 v, __u32 shift, __s64 bias) {
     return v2_clamp_s8_s64(((__s64)(cap << shift)) + bias);
 }
 
+/* Coarse log2-style counter bucket used by the fast pre-filter signature. */
+static __always_inline __u32 sys_u32_bucket(__u32 v) {
+    if (v == 0U)
+        return 0U;
+    if (v == 1U)
+        return 1U;
+    if (v < 4U)
+        return 2U;
+    if (v < 8U)
+        return 3U;
+    if (v < 16U)
+        return 4U;
+    return 5U;
+}
+
+static __always_inline __u32 sys_risk_mix(__u32 h, __u32 v) {
+    h ^= v;
+    h *= 16777619U;
+    h ^= h >> 13;
+    return h;
+}
+
+static __always_inline __u32 sys_risk_sig_part1(
+    const struct sys_proc_state *ps, __u32 h) {
+    h = sys_risk_mix(h, ps->flags);
+    h = sys_risk_mix(h, (ps->last_euid != ps->start_euid) ? 1U : 0U);
+    h = sys_risk_mix(h, (ps->last_caps != ps->start_caps) ? 1U : 0U);
+    h = sys_risk_mix(h, sys_u32_bucket(ps->setuid_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->ns_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->sigsegv_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->sigabort_count));
+    return h;
+}
+
+static __always_inline __u32 sys_risk_sig_part2(
+    const struct sys_proc_state *ps, __u32 h) {
+    h = sys_risk_mix(h, sys_u32_bucket(ps->mprotect_exec_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->mmap_rwx_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->memfd_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->ptrace_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->exploit_prim_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->sensitive_open_count));
+    return h;
+}
+
+static __always_inline __u32 sys_risk_sig_part3(
+    const struct sys_proc_state *ps, __u32 h) {
+    h = sys_risk_mix(h, sys_u32_bucket(ps->bpf_kmod_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->crash_respawn_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->rwx_seq_count));
+    h = sys_risk_mix(h, (ps->ewma_severity >= 128U) ? 1U : 0U);
+    return h;
+}
+
+/* Coarse risk-state signature: 0 means never evaluated, so always OR 1. */
+static __always_inline __u32 sys_proc_risk_sig(const struct sys_proc_state *ps) {
+    __u32 h = 2166136261U;
+    h = sys_risk_sig_part1(ps, h);
+    h = sys_risk_sig_part2(ps, h);
+    h = sys_risk_sig_part3(ps, h);
+    return h | 1U;
+}
+
 /*
  * Map per-process state into the 64-wide int8 feature vector consumed by the
  * v2 MLP.
@@ -292,6 +377,8 @@ static __always_inline void sys_proc_to_features(const struct sys_proc_state *ps
                 (flags & (SYS_PFLAG_RWX_SEEN | SYS_PFLAG_CRED_DRIFT |
                           SYS_PFLAG_MEMFD_EXEC | SYS_PFLAG_SENSITIVE_OPEN))))
                   ? 120 : -40;
+    if (flags & SYS_PFLAG_XDP_PEER_TAINT)
+        out[29] = 120;
     out[30] = sys_scale_u32(sys_popcount64((__u64)ps->syscall_cat_mask), 4, -40);
     out[31] = v2_clamp_s8_s64((__s64)(ps->ewma_severity > 1024U ? 1024U
                                                                     : ps->ewma_severity) - 40LL);

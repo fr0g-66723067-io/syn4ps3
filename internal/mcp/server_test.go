@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -254,14 +255,14 @@ func TestMCPToolCatalogIncludesSysTools(t *testing.T) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.Tools) != 18 {
-		t.Fatalf("expected 18 tools with AllowMutations, got %d", len(parsed.Tools))
+	if len(parsed.Tools) != 19 {
+		t.Fatalf("expected 19 tools with AllowMutations, got %d", len(parsed.Tools))
 	}
 	names := make(map[string]bool, len(parsed.Tools))
 	for _, tool := range parsed.Tools {
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"sys_stats", "sys_procs", "sys_policy_set", "sys_allowlist"} {
+	for _, want := range []string{"sys_stats", "sys_procs", "sys_policy_set", "sys_allowlist", "sys_quarantine"} {
 		if !names[want] {
 			t.Fatalf("missing tool %q in catalog", want)
 		}
@@ -274,7 +275,7 @@ func TestMCPToolCatalogIncludesSysTools(t *testing.T) {
 	if strings.Contains(string(roRaw), `"sys_policy_set"`) {
 		t.Fatalf("read-only tools/list must not advertise sys_policy_set: %s", roRaw)
 	}
-	if !strings.Contains(string(roRaw), `"sys_stats"`) || !strings.Contains(string(roRaw), `"sys_procs"`) || !strings.Contains(string(roRaw), `"sys_allowlist"`) {
+	if !strings.Contains(string(roRaw), `"sys_stats"`) || !strings.Contains(string(roRaw), `"sys_procs"`) || !strings.Contains(string(roRaw), `"sys_allowlist"`) || !strings.Contains(string(roRaw), `"sys_quarantine"`) {
 		t.Fatalf("read-only tools/list missing sys read tools: %s", roRaw)
 	}
 }
@@ -648,6 +649,134 @@ func TestMCPSysAllowlistBinaryAndInodeSelectors(t *testing.T) {
 	r = callToolRPC(t, mut, 21, "sys_allowlist", map[string]any{"op": "add", "binary": "/bin/sh", "pid": 1})
 	if r.Error == nil || r.Error.Code != -32602 {
 		t.Fatalf("expected -32602 for binary with pid, got %+v", r)
+	}
+}
+
+func TestMCPSysQuarantine(t *testing.T) {
+	coord := newTestCoord(t)
+	var roAudit bytes.Buffer
+	ro := NewServerWithOptions(coord, ServerOptions{AuditLog: &roAudit})
+	var (
+		sysAdded     []netip.Addr
+		sysRemoved   []netip.Addr
+		xdpAdded     []netip.Addr
+		xdpRemoved   []netip.Addr
+		lastScore    uint32
+		lastTTL      time.Duration
+		xdpListCalls int
+	)
+	ro.sys.listSuspectPeers = func(sysPinDir string) ([]bpf.SysSuspectPeerEntry, error) {
+		return []bpf.SysSuspectPeerEntry{{IP: "203.0.113.9", Score: 250, Hits: 2}}, nil
+	}
+	ro.sys.listXDPQuarantine = func(xdpPinDir string) ([]bpf.XDPQuarantineEntry, error) {
+		xdpListCalls++
+		return []bpf.XDPQuarantineEntry{{PeerIP: "203.0.113.10", LastConf: 240, Verdict: 1}}, nil
+	}
+	ro.sys.addSuspectPeer = func(sysPinDir string, ip netip.Addr, score uint32, ttl time.Duration) error {
+		sysAdded = append(sysAdded, ip)
+		lastScore = score
+		lastTTL = ttl
+		return nil
+	}
+	ro.sys.removeSuspectPeer = func(sysPinDir string, ip netip.Addr) error {
+		sysRemoved = append(sysRemoved, ip)
+		return nil
+	}
+	ro.sys.quarantineXDPPeer = func(xdpPinDir string, ip net.IP, pred uint8, conf uint8) error {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			t.Fatalf("invalid xdp ip %v", ip)
+		}
+		xdpAdded = append(xdpAdded, addr.Unmap())
+		return nil
+	}
+	ro.sys.unquarantineXDPPeer = func(xdpPinDir string, ip netip.Addr) error {
+		xdpRemoved = append(xdpRemoved, ip)
+		return nil
+	}
+
+	// list is read-only and allowed in default read-only mode.
+	r := callToolRPC(t, ro, 1, "sys_quarantine", map[string]any{"op": "list"})
+	text := toolResultText(t, r)
+	if !strings.Contains(text, `"203.0.113.9"`) || !strings.Contains(text, `"203.0.113.10"`) {
+		t.Fatalf("unexpected quarantine list result: %s", text)
+	}
+	if xdpListCalls != 1 {
+		t.Fatalf("xdp list calls = %d, want 1", xdpListCalls)
+	}
+	if len(sysAdded)+len(sysRemoved)+len(xdpAdded)+len(xdpRemoved) != 0 {
+		t.Fatalf("list must not mutate")
+	}
+
+	// add/remove are blocked in read-only mode.
+	for i, args := range []map[string]any{
+		{"op": "add", "ip": "203.0.113.7"},
+		{"op": "remove", "ip": "203.0.113.7"},
+	} {
+		r = callToolRPC(t, ro, 2+i, "sys_quarantine", args)
+		if msg := toolIsError(t, r); !strings.Contains(msg, "allow-mutations") {
+			t.Fatalf("expected read-only denial for %v, got %q (%+v)", args, msg, r)
+		}
+	}
+	if len(sysAdded)+len(sysRemoved)+len(xdpAdded)+len(xdpRemoved) != 0 {
+		t.Fatalf("blocked ops must not mutate")
+	}
+	if !strings.Contains(roAudit.String(), `"target":"sys_quarantine"`) {
+		t.Fatalf("expected audit entries for sys_quarantine calls, got: %s", roAudit.String())
+	}
+
+	// Mutating server allows add/remove and dispatches both targets.
+	var audit bytes.Buffer
+	mut := NewServerWithOptions(coord, ServerOptions{AllowMutations: true, AuditLog: &audit})
+	mut.sys.addSuspectPeer = ro.sys.addSuspectPeer
+	mut.sys.removeSuspectPeer = ro.sys.removeSuspectPeer
+	mut.sys.quarantineXDPPeer = ro.sys.quarantineXDPPeer
+	mut.sys.unquarantineXDPPeer = ro.sys.unquarantineXDPPeer
+
+	r = callToolRPC(t, mut, 10, "sys_quarantine", map[string]any{
+		"op": "add", "ip": "203.0.113.7", "ttl": "2m", "score": 200,
+	})
+	if out := toolResultText(t, r); !strings.Contains(out, `"ip":"203.0.113.7"`) || !strings.Contains(out, `"ttl":"2m0s"`) {
+		t.Fatalf("unexpected add result: %s", out)
+	}
+	if len(sysAdded) != 1 || sysAdded[0] != netip.MustParseAddr("203.0.113.7") || lastScore != 200 || lastTTL != 2*time.Minute {
+		t.Fatalf("unexpected sys add: added=%v score=%d ttl=%s", sysAdded, lastScore, lastTTL)
+	}
+	if len(xdpAdded) != 1 || xdpAdded[0] != netip.MustParseAddr("203.0.113.7") {
+		t.Fatalf("unexpected xdp add: %v", xdpAdded)
+	}
+
+	r = callToolRPC(t, mut, 11, "sys_quarantine", map[string]any{
+		"op": "remove", "ip": "203.0.113.7", "target": "xdp",
+	})
+	toolResultText(t, r)
+	if len(sysRemoved) != 0 {
+		t.Fatalf("xdp-only remove must not touch sys map: %v", sysRemoved)
+	}
+	if len(xdpRemoved) != 1 || xdpRemoved[0] != netip.MustParseAddr("203.0.113.7") {
+		t.Fatalf("unexpected xdp remove: %v", xdpRemoved)
+	}
+
+	r = callToolRPC(t, mut, 12, "sys_quarantine", map[string]any{
+		"op": "remove", "ip": "203.0.113.7", "target": "sys",
+	})
+	toolResultText(t, r)
+	if len(sysRemoved) != 1 || sysRemoved[0] != netip.MustParseAddr("203.0.113.7") {
+		t.Fatalf("unexpected sys remove: %v", sysRemoved)
+	}
+
+	// Validation errors.
+	for i, args := range []map[string]any{
+		{"op": "add"},
+		{"op": "add", "ip": "not-an-ip"},
+		{"op": "add", "ip": "203.0.113.7", "ttl": "notaduration"},
+		{"op": "add", "ip": "203.0.113.7", "target": "bogus"},
+		{"op": "bogus"},
+	} {
+		r = callToolRPC(t, mut, 20+i, "sys_quarantine", args)
+		if r.Error == nil || r.Error.Code != -32602 {
+			t.Fatalf("expected -32602 for %v, got %+v", args, r)
+		}
 	}
 }
 

@@ -81,6 +81,7 @@ struct sys_scratch {
     struct sys_inode_key tmp_inode;
     struct sys_comm_key tmp_comm;
     struct sys_cgroup_state tmp_cg;
+    struct sys_peer_key tmp_peer;
     struct sys_proc_state init_proc;
 };
 
@@ -158,6 +159,13 @@ struct {
 } sys_cgroup_map SEC(".maps");
 
 struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct sys_peer_key);
+    __type(value, struct sys_suspect_peer);
+} sys_suspect_peer_map SEC(".maps");
+
+struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, SYS_STAT_MAX);
     __type(key, __u32);
@@ -192,6 +200,63 @@ static __always_inline void sys_inc_stat(__u32 idx) {
 static __always_inline struct sys_scratch *sys_scratch(void) {
     __u32 zero = 0;
     return bpf_map_lookup_elem(&sys_scratch_map, &zero);
+}
+
+static __attribute__((noinline)) void
+sys_check_suspect_peer(struct sys_proc_state *ps, struct sys_scratch *sc) {
+    struct sys_suspect_peer *sp =
+        bpf_map_lookup_elem(&sys_suspect_peer_map, &sc->tmp_peer);
+    if (!sp)
+        return;
+    __u64 now = bpf_ktime_get_ns();
+    if (sp->expires_ns != 0ULL && now > sp->expires_ns)
+        return;
+    ps->flags |= SYS_PFLAG_XDP_PEER_TAINT;
+    sp->hits++;
+    sys_inc_stat(SYS_STAT_XDP_PEER_TAINT);
+}
+
+static __attribute__((noinline)) int
+sys_fast_filter_skip(struct sys_ctrl *ctrl, struct sys_proc_state *ps,
+                     __u32 hook_id) {
+    if (hook_id != SYS_HOOK_MPROTECT && hook_id != SYS_HOOK_MMAP &&
+        hook_id != SYS_HOOK_FILE_OPEN && hook_id != SYS_HOOK_SOCK_CONNECT)
+        return 0;
+    if (!(ctrl->flags & SYS_FLAG_FAST_FILTER))
+        return 0;
+    if (ctrl->flags & (SYS_FLAG_AUDIT_ALL | SYS_FLAG_RECORD_FEATURES))
+        return 0;
+    if (ps->last_pred != 0U || ps->last_eval_risk_sig == 0U)
+        return 0;
+    __u32 sig = sys_proc_risk_sig(ps);
+    if (sig != ps->last_eval_risk_sig || ps->eval_skip_streak >= 15U)
+        return 0;
+    ps->eval_skip_streak++;
+    sys_inc_stat(SYS_STAT_FAST_FILTER_SKIP);
+    return 1;
+}
+
+static __attribute__((noinline)) __u32
+sys_risk_sig_1(const struct sys_proc_state *ps) {
+    return sys_risk_sig_part1(ps, 2166136261U);
+}
+
+static __attribute__((noinline)) __u32
+sys_risk_sig_2(const struct sys_proc_state *ps, __u32 h) {
+    return sys_risk_sig_part2(ps, h);
+}
+
+static __attribute__((noinline)) __u32
+sys_risk_sig_3(const struct sys_proc_state *ps, __u32 h) {
+    return sys_risk_sig_part3(ps, h);
+}
+
+static __attribute__((noinline)) void
+sys_update_risk_sig(struct sys_proc_state *ps) {
+    __u32 h = sys_risk_sig_1(ps);
+    h = sys_risk_sig_2(ps, h);
+    h = sys_risk_sig_3(ps, h);
+    ps->last_eval_risk_sig = h | 1U;
 }
 
 static __always_inline const struct cred *sys_current_cred(void) {
@@ -857,9 +922,14 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
             return;
     }
 
+    if (sys_fast_filter_skip(ctrl, ps, hook_id))
+        return;
+    ps->eval_skip_streak = 0;
+
     int res = sys_eval_mlp_core(ps, hook_id);
     if (res < 0)
         return;
+    sys_update_risk_sig(ps);
     __u8 pred = (__u8)(res & 0xFF);
     __u8 conf = (__u8)((res >> 8) & 0xFF);
     __u8 hk = (__u8)hook_id;
@@ -929,19 +999,24 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
 static __attribute__((noinline)) int
 sys_eval_lsm(struct sys_proc_state *ps, __u32 hook_id, __u32 peer_ip4,
              __u16 peer_port) {
-    int res = sys_eval_mlp_core(ps, hook_id);
-    if (res < 0)
-        return 0;
-    __u8 pred = (__u8)(res & 0xFF);
-    __u8 conf = (__u8)((res >> 8) & 0xFF);
-    __u8 hk = (__u8)hook_id;
-
     __u32 zero = 0;
     struct sys_ctrl *ctrl = bpf_map_lookup_elem(&sys_ctrl_map, &zero);
     if (!ctrl) {
         sys_inc_stat(SYS_STAT_ERR);
         return 0;
     }
+    if (sys_fast_filter_skip(ctrl, ps, hook_id))
+        return 0;
+    ps->eval_skip_streak = 0;
+
+    int res = sys_eval_mlp_core(ps, hook_id);
+    if (res < 0)
+        return 0;
+    sys_update_risk_sig(ps);
+    __u8 pred = (__u8)(res & 0xFF);
+    __u8 conf = (__u8)((res >> 8) & 0xFF);
+    __u8 hk = (__u8)hook_id;
+
     __u32 model_id = (__u32)(ctrl->active_model_id & (SYS_MAX_MODELS - 1));
 
     __u32 pbit = 1U << (__u32)(pred & 7U);
@@ -1390,14 +1465,24 @@ int SYS_BPF_PROG(sys_lsm_socket_connect, struct socket *sock,
         sc->peer_family = AF_INET;
         peer_ip4 = (__u32)ip;
         peer_port = bpf_ntohs(port);
+#pragma unroll
+        for (int i = 0; i < 10; i++)
+            sc->tmp_peer.addr[i] = 0;
+        sc->tmp_peer.addr[10] = 0xff;
+        sc->tmp_peer.addr[11] = 0xff;
+        bpf_probe_read_kernel(&sc->tmp_peer.addr[12], 4,
+                              &sin->sin_addr.s_addr);
     } else {
         if (addrlen < (int)sizeof(struct sockaddr_in6))
             return 0;
         struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)address;
         __be16 port = 0;
         bpf_probe_read_kernel(&port, sizeof(port), &sin6->sin6_port);
-        bpf_probe_read_kernel(sc->peer_ip6, sizeof(sc->peer_ip6),
+        bpf_probe_read_kernel(sc->tmp_peer.addr, sizeof(sc->tmp_peer.addr),
                               &sin6->sin6_addr);
+#pragma unroll
+        for (int i = 0; i < 16; i++)
+            sc->peer_ip6[i] = sc->tmp_peer.addr[i];
         sc->peer_family = AF_INET6;
         peer_port = bpf_ntohs(port);
     }
@@ -1406,6 +1491,7 @@ int SYS_BPF_PROG(sys_lsm_socket_connect, struct socket *sock,
     if (!ps)
         return 0;
     ps->sock_connect_count++;
+    sys_check_suspect_peer(ps, sc);
     if (ps->flags & SYS_PFLAG_RWX_SEEN)
         ps->rwx_seq_count++;
     sys_clear_path_hint();

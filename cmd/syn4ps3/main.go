@@ -120,6 +120,14 @@ func run(args []string) int {
 		err = cmdSysPolicy(args[1:])
 	case "sys-allowlist":
 		err = cmdSysAllowlist(args[1:])
+	case "sys-quarantine":
+		err = cmdSysQuarantine(args[1:])
+	case "sys-keygen":
+		err = cmdSysKeygen(args[1:])
+	case "sys-sign":
+		err = cmdSysSign(args[1:])
+	case "sys-verify-sig":
+		err = cmdSysVerifySig(args[1:])
 	case "swarm-node":
 		err = cmdSwarmNode(args[1:])
 	case "swarm-exec":
@@ -192,6 +200,10 @@ sys Host/Kernel-Event Engine (64->32->16->8 CO-RE tracepoint/fentry/LSM):
   sys-swap       Atomically hot-swap a pinned sys model slot (0..3)
   sys-policy     Update pinned sys enforcement policy live (e.g. --enforce audit)
   sys-allowlist  Manage sys PID/cgroup/comm allowlists (add|del|list)
+  sys-quarantine List/enforce bidirectional sys<->XDP peer quarantine (--list|--add|--remove)
+  sys-keygen     Generate an Ed25519 keypair for signed sys_model SYNS envelopes
+  sys-sign       Sign a sys model (2,928-byte raw payload) into a SYNS envelope
+  sys-verify-sig Verify a SYNS signed sys model envelope and print its SHA-256
 
 Swarm & MCP:
   swarm-node     Run an XDP-backed sandboxed swarm worker + KVMesh node

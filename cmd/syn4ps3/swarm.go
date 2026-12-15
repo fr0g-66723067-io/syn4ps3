@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -66,8 +67,15 @@ func cmdSwarmNode(args []string) error {
 	allowHostMetrics := fs.Bool("allow-host-metrics", false, "expose host hostname, PID, and RSS in sys_metrics responses")
 	metricsListen := fs.String("metrics-listen", "", "optional Prometheus /metrics HTTP listen address (e.g. 127.0.0.1:9108)")
 	sysPinDir := fs.String("sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys", "pinned sys tracer map directory for distributed sys_model hot-swaps")
+	sysModelPubkey := fs.String("sys-model-pubkey", "", "optional Ed25519 public key (path or hex) enforcing fail-closed SYNS verification on incoming sys_model blobs")
+	sysModelPrivkey := fs.String("sys-model-privkey", "", "optional Ed25519 private key (path or hex) signing outgoing sys_model SYNS envelopes")
+	canaryWindow := fs.Duration("canary-window", 0, "post-swap LSM deny-delta canary window (0 disables automatic rollback)")
+	canaryMaxDenySpike := fs.Uint64("canary-max-deny-spike", 5, "maximum tolerated LSMDeny increase during the canary window")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if *canaryWindow < 0 {
+		return errUsage("--canary-window must be >= 0")
 	}
 	if *iface == "" || *swarmModel == "" {
 		return errUsage("swarm-node requires --iface and --swarm-model")
@@ -87,6 +95,21 @@ func cmdSwarmNode(args []string) error {
 	k0, k1, err := authFlags.resolve()
 	if err != nil {
 		return err
+	}
+
+	var sysModelPub ed25519.PublicKey
+	if strings.TrimSpace(*sysModelPubkey) != "" {
+		sysModelPub, err = nn.LoadEd25519PublicKey(*sysModelPubkey)
+		if err != nil {
+			return fmt.Errorf("load --sys-model-pubkey: %w", err)
+		}
+	}
+	var sysModelPriv ed25519.PrivateKey
+	if strings.TrimSpace(*sysModelPrivkey) != "" {
+		sysModelPriv, err = nn.LoadEd25519PrivateKey(*sysModelPrivkey)
+		if err != nil {
+			return fmt.Errorf("load --sys-model-privkey: %w", err)
+		}
 	}
 
 	m0, err := nn.LoadV2JSON(*swarmModel)
@@ -171,15 +194,19 @@ func cmdSwarmNode(args []string) error {
 	}
 
 	worker, err := swarm.NewWorkerWithConfig(swarm.WorkerConfig{
-		NodeID:     *nodeID,
-		RootDir:    rootDir,
-		Runner:     runner,
-		K0:         k0,
-		K1:         k1,
-		SyncListen: *syncListen,
-		Peers:      peers,
-		AutoAdapt:  *autoAdapt,
-		SysPinDir:  *sysPinDir,
+		NodeID:                *nodeID,
+		RootDir:               rootDir,
+		Runner:                runner,
+		K0:                    k0,
+		K1:                    k1,
+		SyncListen:            *syncListen,
+		Peers:                 peers,
+		AutoAdapt:             *autoAdapt,
+		SysPinDir:             *sysPinDir,
+		SysModelPubKey:        sysModelPub,
+		SysModelPrivKey:       sysModelPriv,
+		SysCanaryWindow:       *canaryWindow,
+		SysCanaryMaxDenySpike: *canaryMaxDenySpike,
 	})
 	if err != nil {
 		return err

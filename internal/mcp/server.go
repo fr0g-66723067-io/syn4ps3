@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +28,7 @@ const (
 	defaultMaxLineBytes  = 4 * 1024 * 1024 // 4 MiB
 	defaultMaxConcurrent = 8
 	defaultSysPinDir     = "/sys/fs/bpf/syn4ps3_sys"
+	defaultSysXDPPinDir  = "/sys/fs/bpf/syn4ps3_v2"
 	sysBPFPinRoot        = "/sys/fs/bpf/"
 )
 
@@ -49,38 +52,50 @@ type ServerOptions struct {
 // sysHooks wraps the pinned sys tracer BPF operations so tests can exercise the
 // MCP tools without root or live pinned maps.
 type sysHooks struct {
-	readStats          func(pinDir string) (bpf.SysStats, error)
-	readProcs          func(pinDir string) ([]bpf.SysProcEntry, error)
-	readCtrl           func(pinDir string, modelID uint8) (bpf.SysCtrl, error)
-	setCtrl            func(pinDir string, modelID uint8, ctrl bpf.SysCtrl) error
-	listAllowlist      func(pinDir string) (bpf.SysAllowlistSnapshot, error)
-	addAllowPID        func(pinDir string, pid uint32) error
-	delAllowPID        func(pinDir string, pid uint32) error
-	addAllowCgroup     func(pinDir string, cgid uint64) error
-	delAllowCgroup     func(pinDir string, cgid uint64) error
-	addAllowComm       func(pinDir string, comm string) error
-	delAllowComm       func(pinDir string, comm string) error
-	addAllowInode      func(pinDir string, key bpf.SysInodeKey) error
-	delAllowInode      func(pinDir string, key bpf.SysInodeKey) error
-	resolveBinaryInode func(path string) (bpf.SysInodeKey, error)
+	readStats           func(pinDir string) (bpf.SysStats, error)
+	readProcs           func(pinDir string) ([]bpf.SysProcEntry, error)
+	readCtrl            func(pinDir string, modelID uint8) (bpf.SysCtrl, error)
+	setCtrl             func(pinDir string, modelID uint8, ctrl bpf.SysCtrl) error
+	listAllowlist       func(pinDir string) (bpf.SysAllowlistSnapshot, error)
+	addAllowPID         func(pinDir string, pid uint32) error
+	delAllowPID         func(pinDir string, pid uint32) error
+	addAllowCgroup      func(pinDir string, cgid uint64) error
+	delAllowCgroup      func(pinDir string, cgid uint64) error
+	addAllowComm        func(pinDir string, comm string) error
+	delAllowComm        func(pinDir string, comm string) error
+	addAllowInode       func(pinDir string, key bpf.SysInodeKey) error
+	delAllowInode       func(pinDir string, key bpf.SysInodeKey) error
+	resolveBinaryInode  func(path string) (bpf.SysInodeKey, error)
+	listSuspectPeers    func(sysPinDir string) ([]bpf.SysSuspectPeerEntry, error)
+	addSuspectPeer      func(sysPinDir string, ip netip.Addr, score uint32, ttl time.Duration) error
+	removeSuspectPeer   func(sysPinDir string, ip netip.Addr) error
+	listXDPQuarantine   func(xdpPinDir string) ([]bpf.XDPQuarantineEntry, error)
+	quarantineXDPPeer   func(xdpPinDir string, ip net.IP, pred uint8, conf uint8) error
+	unquarantineXDPPeer func(xdpPinDir string, ip netip.Addr) error
 }
 
 func defaultSysHooks() sysHooks {
 	return sysHooks{
-		readStats:          bpf.ReadSysStatsPinned,
-		readProcs:          bpf.ReadSysProcsPinned,
-		readCtrl:           bpf.ReadSysCtrlPinned,
-		setCtrl:            bpf.SetSysCtrlPinned,
-		listAllowlist:      bpf.ListSysAllowlistPinned,
-		addAllowPID:        bpf.AddSysAllowPIDPinned,
-		delAllowPID:        bpf.DelSysAllowPIDPinned,
-		addAllowCgroup:     bpf.AddSysAllowCgroupPinned,
-		delAllowCgroup:     bpf.DelSysAllowCgroupPinned,
-		addAllowComm:       bpf.AddSysAllowCommPinned,
-		delAllowComm:       bpf.DelSysAllowCommPinned,
-		addAllowInode:      bpf.AddSysAllowInodePinned,
-		delAllowInode:      bpf.DelSysAllowInodePinned,
-		resolveBinaryInode: bpf.ResolveBinaryInode,
+		readStats:           bpf.ReadSysStatsPinned,
+		readProcs:           bpf.ReadSysProcsPinned,
+		readCtrl:            bpf.ReadSysCtrlPinned,
+		setCtrl:             bpf.SetSysCtrlPinned,
+		listAllowlist:       bpf.ListSysAllowlistPinned,
+		addAllowPID:         bpf.AddSysAllowPIDPinned,
+		delAllowPID:         bpf.DelSysAllowPIDPinned,
+		addAllowCgroup:      bpf.AddSysAllowCgroupPinned,
+		delAllowCgroup:      bpf.DelSysAllowCgroupPinned,
+		addAllowComm:        bpf.AddSysAllowCommPinned,
+		delAllowComm:        bpf.DelSysAllowCommPinned,
+		addAllowInode:       bpf.AddSysAllowInodePinned,
+		delAllowInode:       bpf.DelSysAllowInodePinned,
+		resolveBinaryInode:  bpf.ResolveBinaryInode,
+		listSuspectPeers:    bpf.ListSuspectPeersPinned,
+		addSuspectPeer:      bpf.AddSuspectPeerPinned,
+		removeSuspectPeer:   bpf.RemoveSuspectPeerPinned,
+		listXDPQuarantine:   bpf.ListQuarantinedXDPPeersPinned,
+		quarantineXDPPeer:   bpf.QuarantineXDPPeerFromSysPinned,
+		unquarantineXDPPeer: bpf.UnquarantineXDPPeerPinned,
 	}
 }
 
@@ -823,6 +838,22 @@ func (s *Server) toolSpecs() []toolSpec {
 					"dev":       map[string]any{"type": "integer", "minimum": 0},
 					"ino":       map[string]any{"type": "integer", "minimum": 1},
 					"pin_dir":   map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
+				},
+			},
+		},
+		{
+			Name:        "sys_quarantine",
+			Description: "List or modify bidirectional sys<->XDP peer quarantine entries with TTL. list is read-only; add/remove are mutating.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"op"},
+				"properties": map[string]any{
+					"op":      map[string]any{"type": "string", "enum": []string{"list", "add", "remove"}},
+					"ip":      map[string]any{"type": "string", "description": "peer IP address for add/remove"},
+					"target":  map[string]any{"type": "string", "enum": []string{"sys", "xdp", "both"}, "default": "both"},
+					"ttl":     map[string]any{"type": "string", "default": "5m", "description": "quarantine TTL duration (e.g. 5m)"},
+					"score":   map[string]any{"type": "integer", "minimum": 0, "default": 250},
+					"pin_dir": map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
 				},
 			},
 		},
@@ -1618,6 +1649,155 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 			"pin_dir": pinDir,
 			"op":      a.Op,
 			"updated": target,
+		}, nil
+
+	case "sys_quarantine":
+		var a struct {
+			Op     string  `json:"op"`
+			IP     string  `json:"ip"`
+			Target string  `json:"target"`
+			TTL    string  `json:"ttl"`
+			Score  *uint32 `json:"score"`
+			PinDir string  `json:"pin_dir"`
+		}
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		if a.Op == "" {
+			return nil, errInvalidParams("op is required (list, add, remove)")
+		}
+		isMutating := false
+		switch a.Op {
+		case "list":
+		case "add", "remove":
+			isMutating = true
+		default:
+			return nil, errInvalidParams("unsupported quarantine op %q (use list, add, remove)", a.Op)
+		}
+		if err := s.toolPermitted(name, isMutating); err != nil {
+			return nil, err
+		}
+		pinDir, err := s.resolveSysPinDir(a.PinDir)
+		if err != nil {
+			return nil, err
+		}
+		target := a.Target
+		if target == "" {
+			target = "both"
+		}
+		switch target {
+		case "sys", "xdp", "both":
+		default:
+			return nil, errInvalidParams("unsupported quarantine target %q (use sys, xdp, both)", a.Target)
+		}
+		wantSys := target == "sys" || target == "both"
+		wantXDP := target == "xdp" || target == "both"
+		if a.Op == "list" {
+			resp := map[string]any{
+				"pin_dir": pinDir,
+				"target":  target,
+			}
+			if wantSys {
+				if s.sys.listSuspectPeers == nil {
+					return nil, fmt.Errorf("sys quarantine reader not configured")
+				}
+				peers, err := s.sys.listSuspectPeers(pinDir)
+				if err != nil {
+					return nil, err
+				}
+				if peers == nil {
+					peers = []bpf.SysSuspectPeerEntry{}
+				}
+				resp["sys_peers"] = peers
+			}
+			if wantXDP {
+				if s.sys.listXDPQuarantine == nil {
+					return nil, fmt.Errorf("xdp quarantine reader not configured")
+				}
+				peers, err := s.sys.listXDPQuarantine(defaultSysXDPPinDir)
+				if err != nil {
+					return nil, err
+				}
+				if peers == nil {
+					peers = []bpf.XDPQuarantineEntry{}
+				}
+				resp["xdp_peers"] = peers
+			}
+			return resp, nil
+		}
+		if a.IP == "" {
+			return nil, errInvalidParams("ip is required for quarantine %s", a.Op)
+		}
+		addr, err := netip.ParseAddr(a.IP)
+		if err != nil {
+			return nil, errInvalidParams("invalid ip %q: %v", a.IP, err)
+		}
+		addr = addr.Unmap()
+		ttl := 5 * time.Minute
+		if a.TTL != "" {
+			ttl, err = time.ParseDuration(a.TTL)
+			if err != nil {
+				return nil, errInvalidParams("invalid ttl %q: %v", a.TTL, err)
+			}
+		}
+		if ttl <= 0 {
+			return nil, errInvalidParams("ttl must be > 0")
+		}
+		score := uint32(250)
+		if a.Score != nil {
+			score = *a.Score
+		}
+		if a.Op == "add" {
+			if wantSys {
+				if s.sys.addSuspectPeer == nil {
+					return nil, fmt.Errorf("sys quarantine writer not configured")
+				}
+				if err := s.sys.addSuspectPeer(pinDir, addr, score, ttl); err != nil {
+					return nil, err
+				}
+			}
+			if wantXDP {
+				if s.sys.quarantineXDPPeer == nil {
+					return nil, fmt.Errorf("xdp quarantine writer not configured")
+				}
+				conf := uint8(255)
+				if score < 255 {
+					conf = uint8(score)
+				}
+				if err := s.sys.quarantineXDPPeer(defaultSysXDPPinDir, net.IP(addr.AsSlice()), 0, conf); err != nil {
+					return nil, err
+				}
+			}
+			return map[string]any{
+				"pin_dir": pinDir,
+				"op":      a.Op,
+				"ip":      addr.String(),
+				"target":  target,
+				"ttl":     ttl.String(),
+				"score":   score,
+			}, nil
+		}
+		if wantSys {
+			if s.sys.removeSuspectPeer == nil {
+				return nil, fmt.Errorf("sys quarantine writer not configured")
+			}
+			if err := s.sys.removeSuspectPeer(pinDir, addr); err != nil {
+				return nil, err
+			}
+		}
+		if wantXDP {
+			if s.sys.unquarantineXDPPeer == nil {
+				return nil, fmt.Errorf("xdp quarantine writer not configured")
+			}
+			if err := s.sys.unquarantineXDPPeer(defaultSysXDPPinDir, addr); err != nil {
+				return nil, err
+			}
+		}
+		return map[string]any{
+			"pin_dir": pinDir,
+			"op":      a.Op,
+			"ip":      addr.String(),
+			"target":  target,
 		}, nil
 
 	default:

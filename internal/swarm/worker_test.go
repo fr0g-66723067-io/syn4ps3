@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -411,5 +413,167 @@ func TestWorkerBlobSyncSysModelEndToEnd(t *testing.T) {
 	res = send.Execute(wire.SwarmEvent{TaskSeq: 3, PredClass: nn.SwarmActNetPolicy, Subop: wire.SwarmSubopBlobSync, Operand: opEsc})
 	if res.Status != wire.SwarmStatusSandbox {
 		t.Fatalf("expected SwarmStatusSandbox for escape, got %d", res.Status)
+	}
+}
+
+func TestWorkerSysModelSignedVerifyAndRejectUnsigned(t *testing.T) {
+	k0, k1, _ := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	pub, priv, err := nn.GenerateSysModelKeypair()
+	if err != nil {
+		t.Fatalf("GenerateSysModelKeypair: %v", err)
+	}
+	m := testSysModel()
+	raw, err := encodeV2ModelRaw(m)
+	if err != nil {
+		t.Fatalf("encodeV2ModelRaw: %v", err)
+	}
+	envelope, err := nn.SignSysModelRaw(raw, priv)
+	if err != nil {
+		t.Fatalf("SignSysModelRaw: %v", err)
+	}
+	var mu sync.Mutex
+	calls := 0
+	w, err := NewWorkerWithConfig(WorkerConfig{
+		NodeID:         "signed-node",
+		RootDir:        t.TempDir(),
+		K0:             k0,
+		K1:             k1,
+		SysPinDir:      "/tmp/signed-sys-pin",
+		SysModelPubKey: pub,
+		SysHotSwapFn: func(pinDir string, modelID uint8, got nn.V2Model) (uint32, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			if got != m {
+				t.Errorf("hot-swap model mismatch")
+			}
+			return 1, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerWithConfig: %v", err)
+	}
+	defer w.Close()
+
+	if err := w.handleIncomingBlob("sys_model-2.bin", wire.BlobKindSysModel, 2, envelope); err != nil {
+		t.Fatalf("valid signed sys_model rejected: %v", err)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("hot-swap calls = %d, want 1", gotCalls)
+	}
+	if got, want := w.ActiveSysModelSHA256(), nn.SHA256Hex(raw); got != want {
+		t.Fatalf("ActiveSysModelSHA256 = %q, want %q", got, want)
+	}
+	if w.SysSigRejects() != 0 {
+		t.Fatalf("SysSigRejects = %d, want 0", w.SysSigRejects())
+	}
+
+	// Unsigned raw payload must be rejected fail-closed.
+	if err := w.handleIncomingBlob("sys_model-0.bin", wire.BlobKindSysModel, 0, raw); err == nil {
+		t.Fatal("unsigned sys_model accepted with pub key configured")
+	}
+	if w.SysSigRejects() != 1 {
+		t.Fatalf("SysSigRejects = %d, want 1", w.SysSigRejects())
+	}
+
+	// 1-bit tampered signed envelope must be rejected.
+	tampered := append([]byte(nil), envelope...)
+	tampered[nn.SysModelSignedHeaderBytes] ^= 0x01
+	if err := w.handleIncomingBlob("sys_model-1.bin", wire.BlobKindSysModel, 1, tampered); err == nil {
+		t.Fatal("tampered signed sys_model accepted")
+	}
+	if w.SysSigRejects() != 2 {
+		t.Fatalf("SysSigRejects = %d, want 2", w.SysSigRejects())
+	}
+	mu.Lock()
+	gotCalls = calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("hot-swap invoked for rejected payload: calls=%d", gotCalls)
+	}
+}
+
+func TestWorkerSysModelCanaryAutoRollback(t *testing.T) {
+	k0, k1, _ := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	m1 := testSysModel()
+	m2 := testSysModel()
+	m2.W1[0][0] = 5
+	raw1, err := encodeV2ModelRaw(m1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw2, err := encodeV2ModelRaw(m2)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var denyVal atomic.Uint64
+	denyVal.Store(1)
+	var mu sync.Mutex
+	type swapCall struct {
+		modelID uint8
+		model   nn.V2Model
+	}
+	var calls []swapCall
+	w, err := NewWorkerWithConfig(WorkerConfig{
+		NodeID:                "canary-node",
+		RootDir:               t.TempDir(),
+		K0:                    k0,
+		K1:                    k1,
+		SysPinDir:             "/tmp/canary-sys-pin",
+		SysCanaryWindow:       40 * time.Millisecond,
+		SysCanaryMaxDenySpike: 3,
+		SysReadStatsFn: func(pinDir string) (synbpf.SysStats, error) {
+			return synbpf.SysStats{LSMDeny: denyVal.Load()}, nil
+		},
+		SysHotSwapFn: func(pinDir string, modelID uint8, m nn.V2Model) (uint32, error) {
+			mu.Lock()
+			calls = append(calls, swapCall{modelID: modelID, model: m})
+			mu.Unlock()
+			return 1, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerWithConfig: %v", err)
+	}
+	defer w.Close()
+
+	if err := w.handleIncomingBlob("sys_model-1.bin", wire.BlobKindSysModel, 1, raw1); err != nil {
+		t.Fatalf("swap M1: %v", err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	if w.CanaryRollbacks() != 0 {
+		t.Fatalf("unexpected rollback after M1: %d", w.CanaryRollbacks())
+	}
+	if got := w.ActiveSysModelSHA256(); got != nn.SHA256Hex(raw1) {
+		t.Fatalf("active sha after M1 = %q, want %q", got, nn.SHA256Hex(raw1))
+	}
+
+	// Swap M2 with baseline deny=1, then raise deny to 10 during the canary window.
+	if err := w.handleIncomingBlob("sys_model-2.bin", wire.BlobKindSysModel, 2, raw2); err != nil {
+		t.Fatalf("swap M2: %v", err)
+	}
+	denyVal.Store(10)
+	deadline := time.Now().Add(2 * time.Second)
+	for w.CanaryRollbacks() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if w.CanaryRollbacks() != 1 {
+		t.Fatalf("CanaryRollbacks = %d, want 1", w.CanaryRollbacks())
+	}
+	if got := w.ActiveSysModelSHA256(); got != nn.SHA256Hex(raw1) {
+		t.Fatalf("active sha after rollback = %q, want %q", got, nn.SHA256Hex(raw1))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(calls) < 3 {
+		t.Fatalf("expected 3 swap calls (M1, M2, rollback M1), got %d: %+v", len(calls), calls)
+	}
+	last := calls[len(calls)-1]
+	if last.model != m1 {
+		t.Fatalf("rollback did not invoke hot-swap with M1: %+v", last)
 	}
 }
