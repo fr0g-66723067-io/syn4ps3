@@ -22,7 +22,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
@@ -35,7 +34,15 @@ const (
 	// DefaultSysPinDir is the pinned BPF map directory of a live sys tracer used for
 	// distributed sys_model hot-swaps when WorkerConfig.SysPinDir is empty.
 	DefaultSysPinDir = "/sys/fs/bpf/syn4ps3_sys"
+	v2ModelRawSize   = 2928
+	sysMaxModels     = 4
 )
+
+// SysCanaryStats is the subset of pinned sys-tracer statistics used by the
+// sys_model canary watcher (decoupled from internal/bpf).
+type SysCanaryStats struct {
+	LSMDeny uint64
+}
 
 // Worker executes XDP-decoded binary swarm intents inside a kernel-enforced os.Root
 // filesystem sandbox, participates in the SipHash-authenticated binary KV/lock
@@ -59,7 +66,7 @@ type Worker struct {
 	sysModelPrivKey       ed25519.PrivateKey
 	sysCanaryWindow       time.Duration
 	sysCanaryMaxDenySpike uint64
-	sysReadStatsFn        func(pinDir string) (synbpf.SysStats, error)
+	sysReadStatsFn        func(pinDir string) (SysCanaryStats, error)
 	sysModelFallbackPath  string
 
 	sysSwapMu         sync.Mutex
@@ -95,8 +102,8 @@ type WorkerConfig struct {
 	// SysPinDir is the pinned BPF map directory used for distributed sys_model hot-swaps.
 	// Empty defaults to DefaultSysPinDir ("/sys/fs/bpf/syn4ps3_sys").
 	SysPinDir string
-	// SysHotSwapFn optionally overrides the sys_model hot-swap hook (tests / custom backends).
-	// Nil defaults to bpf.HotSwapSysPinned.
+	// SysHotSwapFn overrides the sys_model hot-swap hook (tests / custom backends).
+	// Nil disables sys_model hot-swapping (incoming sys_model blobs are ignored).
 	SysHotSwapFn func(pinDir string, modelID uint8, m nn.V2Model) (uint32, error)
 	// SysModelPubKey, when non-nil, enforces fail-closed Ed25519 SYNS envelope
 	// verification on incoming BlobKindSysModel payloads.
@@ -110,8 +117,8 @@ type WorkerConfig struct {
 	// SysCanaryMaxDenySpike is the maximum tolerated LSMDeny increase during the
 	// canary window (defaults to 5 when 0).
 	SysCanaryMaxDenySpike uint64
-	// SysReadStatsFn optionally overrides bpf.ReadSysStatsPinned for canary sampling.
-	SysReadStatsFn func(pinDir string) (synbpf.SysStats, error)
+	// SysReadStatsFn optionally supplies canary stats sampling; nil skips the canary watcher.
+	SysReadStatsFn func(pinDir string) (SysCanaryStats, error)
 	// SysModelFallbackPath optionally names a model file used as rollback target
 	// when no prior in-memory model is available.
 	SysModelFallbackPath string
@@ -190,10 +197,7 @@ func NewWorkerWithConfig(cfg WorkerConfig) (*Worker, error) {
 		resSock:               resSock,
 	}
 	if w.sysHotSwapFn == nil {
-		w.sysHotSwapFn = synbpf.HotSwapSysPinned
-	}
-	if w.sysReadStatsFn == nil {
-		w.sysReadStatsFn = synbpf.ReadSysStatsPinned
+		log.Printf("swarm worker %s: SysHotSwapFn not configured; sys_model blobs will be ignored", cfg.NodeID)
 	}
 	mesh.SetBlobHandler(w.handleIncomingBlob)
 	return w, nil
@@ -218,8 +222,8 @@ func (w *Worker) SetSandboxLimits(maxFileBytes, maxDiskBytes int64) {
 // decodeV2ModelRaw decodes the deterministic 2,928-byte little-endian binary v2_model
 // layout produced by ExportModelRaw/v2_core.h into an nn.V2Model and validates it.
 func decodeV2ModelRaw(raw []byte) (nn.V2Model, error) {
-	if len(raw) != synbpf.V2ModelRawSize {
-		return nn.V2Model{}, fmt.Errorf("raw v2_model must be %d bytes, got %d", synbpf.V2ModelRawSize, len(raw))
+	if len(raw) != v2ModelRawSize {
+		return nn.V2Model{}, fmt.Errorf("raw v2_model must be %d bytes, got %d", v2ModelRawSize, len(raw))
 	}
 	var m nn.V2Model
 	off := 0
@@ -271,7 +275,7 @@ func encodeV2ModelRaw(m nn.V2Model) ([]byte, error) {
 	if err := m.Validate(); err != nil {
 		return nil, err
 	}
-	out := make([]byte, 0, synbpf.V2ModelRawSize)
+	out := make([]byte, 0, v2ModelRawSize)
 	for h := range nn.V2H1Dim {
 		for i := range wire.V2InDim {
 			out = append(out, byte(m.W1[h][i]))
@@ -305,8 +309,8 @@ func encodeV2ModelRaw(m nn.V2Model) ([]byte, error) {
 	putU32(m.Shift2)
 	putU32(m.Shift3)
 	putU32(m.Flags)
-	if len(out) != synbpf.V2ModelRawSize {
-		return nil, fmt.Errorf("encoded v2_model size %d != %d", len(out), synbpf.V2ModelRawSize)
+	if len(out) != v2ModelRawSize {
+		return nil, fmt.Errorf("encoded v2_model size %d != %d", len(out), v2ModelRawSize)
 	}
 	return out, nil
 }
@@ -325,7 +329,7 @@ func (w *Worker) loadSysModelRaw(data []byte) ([]byte, error) {
 		payload = raw
 	}
 	var raw []byte
-	if len(payload) == synbpf.V2ModelRawSize {
+	if len(payload) == v2ModelRawSize {
 		if _, err := decodeV2ModelRaw(payload); err == nil {
 			raw = payload
 		}
@@ -382,20 +386,18 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 		}
 		swapFn := w.sysHotSwapFn
 		if swapFn == nil {
-			swapFn = synbpf.HotSwapSysPinned
+			log.Printf("swarm worker %s: ignoring sys_model blob %q: no SysHotSwapFn configured", w.nodeID, name)
+			return nil
 		}
 		pinDir := w.sysPinDir
 		if pinDir == "" {
 			pinDir = DefaultSysPinDir
 		}
 		readStats := w.sysReadStatsFn
-		if readStats == nil {
-			readStats = synbpf.ReadSysStatsPinned
-		}
-		var before synbpf.SysStats
+		var before SysCanaryStats
 		haveBefore := false
 		w.sysSwapMu.Lock()
-		if w.sysCanaryWindow > 0 {
+		if w.sysCanaryWindow > 0 && readStats != nil {
 			if st, serr := readStats(pinDir); serr == nil {
 				before = st
 				haveBefore = true
@@ -471,8 +473,8 @@ func (w *Worker) watchSysCanary(
 	pinDir string,
 	modelID uint8,
 	swapFn func(string, uint8, nn.V2Model) (uint32, error),
-	readStats func(string) (synbpf.SysStats, error),
-	before synbpf.SysStats,
+	readStats func(string) (SysCanaryStats, error),
+	before SysCanaryStats,
 	prevModel *nn.V2Model,
 	prevSHA string,
 	gen uint64,
@@ -1109,7 +1111,7 @@ func (w *Worker) ExecuteContext(ctx context.Context, ev wire.SwarmEvent) wire.Sw
 			} else if kStr == "sys_model" || strings.HasPrefix(kStr, "sys_model:") {
 				blobKind = wire.BlobKindSysModel
 				if len(val) >= 1 {
-					modelID = val[0] & (synbpf.SysMaxModels - 1)
+					modelID = val[0] & (sysMaxModels - 1)
 				}
 				var rel string
 				if strings.HasPrefix(kStr, "sys_model:") {

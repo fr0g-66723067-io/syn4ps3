@@ -194,15 +194,20 @@ func cmdSwarmNode(args []string) error {
 	}
 
 	worker, err := swarm.NewWorkerWithConfig(swarm.WorkerConfig{
-		NodeID:                *nodeID,
-		RootDir:               rootDir,
-		Runner:                runner,
-		K0:                    k0,
-		K1:                    k1,
-		SyncListen:            *syncListen,
-		Peers:                 peers,
-		AutoAdapt:             *autoAdapt,
-		SysPinDir:             *sysPinDir,
+		NodeID:       *nodeID,
+		RootDir:      rootDir,
+		Runner:       runner,
+		K0:           k0,
+		K1:           k1,
+		SyncListen:   *syncListen,
+		Peers:        peers,
+		AutoAdapt:    *autoAdapt,
+		SysPinDir:    *sysPinDir,
+		SysHotSwapFn: synbpf.HotSwapSysPinned,
+		SysReadStatsFn: func(pinDir string) (swarm.SysCanaryStats, error) {
+			st, err := synbpf.ReadSysStatsPinned(pinDir)
+			return swarm.SysCanaryStats{LSMDeny: st.LSMDeny}, err
+		},
 		SysModelPubKey:        sysModelPub,
 		SysModelPrivKey:       sysModelPriv,
 		SysCanaryWindow:       *canaryWindow,

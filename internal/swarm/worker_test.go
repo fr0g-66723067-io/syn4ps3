@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
@@ -232,8 +231,8 @@ func TestWorkerSysModelHotSwapBlob(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encodeV2ModelRaw: %v", err)
 	}
-	if len(raw) != synbpf.V2ModelRawSize {
-		t.Fatalf("raw length = %d, want %d", len(raw), synbpf.V2ModelRawSize)
+	if len(raw) != v2ModelRawSize {
+		t.Fatalf("raw length = %d, want %d", len(raw), v2ModelRawSize)
 	}
 	got, err := decodeV2ModelRaw(raw)
 	if err != nil {
@@ -299,7 +298,7 @@ func TestWorkerSysModelHotSwapBlob(t *testing.T) {
 		t.Fatal("short sys_model accepted")
 	}
 	badShift := append([]byte(nil), raw...)
-	binary.LittleEndian.PutUint32(badShift[synbpf.V2ModelRawSize-16:synbpf.V2ModelRawSize-12], nn.V2MaxShift+1)
+	binary.LittleEndian.PutUint32(badShift[v2ModelRawSize-16:v2ModelRawSize-12], nn.V2MaxShift+1)
 	if err := w.handleIncomingBlob("bad-shift.bin", wire.BlobKindSysModel, 0, badShift); err == nil {
 		t.Fatal("corrupt shift sys_model accepted")
 	}
@@ -526,8 +525,8 @@ func TestWorkerSysModelCanaryAutoRollback(t *testing.T) {
 		SysPinDir:             "/tmp/canary-sys-pin",
 		SysCanaryWindow:       40 * time.Millisecond,
 		SysCanaryMaxDenySpike: 3,
-		SysReadStatsFn: func(pinDir string) (synbpf.SysStats, error) {
-			return synbpf.SysStats{LSMDeny: denyVal.Load()}, nil
+		SysReadStatsFn: func(pinDir string) (SysCanaryStats, error) {
+			return SysCanaryStats{LSMDeny: denyVal.Load()}, nil
 		},
 		SysHotSwapFn: func(pinDir string, modelID uint8, m nn.V2Model) (uint32, error) {
 			mu.Lock()
