@@ -570,3 +570,125 @@ func TestMCPSysAllowlistReadVsMutatingOps(t *testing.T) {
 		t.Fatalf("expected audit entries for allowed allowlist ops, got: %s", audit.String())
 	}
 }
+
+func TestMCPSysAllowlistBinaryAndInodeSelectors(t *testing.T) {
+	coord := newTestCoord(t)
+	var roAudit bytes.Buffer
+	ro := NewServerWithOptions(coord, ServerOptions{AuditLog: &roAudit})
+	resolveKey := bpf.SysInodeKey{Dev: 5, Ino: 99}
+	var resolved []string
+	var added []bpf.SysInodeKey
+	var removed []bpf.SysInodeKey
+	ro.sys.resolveBinary = func(path string) (bpf.SysInodeKey, error) {
+		resolved = append(resolved, path)
+		return resolveKey, nil
+	}
+	ro.sys.addAllowInode = func(pinDir string, key bpf.SysInodeKey) error {
+		added = append(added, key)
+		return nil
+	}
+	ro.sys.delAllowInode = func(pinDir string, key bpf.SysInodeKey) error {
+		removed = append(removed, key)
+		return nil
+	}
+
+	// Read-only mode rejects binary and dev+ino mutations before resolution.
+	for i, args := range []map[string]any{
+		{"op": "add", "binary": "/usr/bin/curl"},
+		{"op": "del", "binary": "/usr/bin/curl"},
+		{"op": "add", "dev": 7, "ino": 123},
+		{"op": "del", "dev": 7, "ino": 123},
+	} {
+		r := callToolRPC(t, ro, 1+i, "sys_allowlist", args)
+		if msg := toolIsError(t, r); !strings.Contains(msg, "allow-mutations") {
+			t.Fatalf("expected read-only denial for %v, got %q (%+v)", args, msg, r)
+		}
+	}
+	if len(resolved) != 0 || len(added) != 0 || len(removed) != 0 {
+		t.Fatalf("read-only calls must not resolve or mutate: resolved=%v added=%v removed=%v", resolved, added, removed)
+	}
+
+	var audit bytes.Buffer
+	mut := NewServerWithOptions(coord, ServerOptions{AllowMutations: true, AuditLog: &audit})
+	mut.sys.resolveBinary = ro.sys.resolveBinary
+	mut.sys.addAllowInode = ro.sys.addAllowInode
+	mut.sys.delAllowInode = ro.sys.delAllowInode
+
+	r := callToolRPC(t, mut, 10, "sys_allowlist", map[string]any{"op": "add", "binary": "/usr/bin/curl"})
+	if text := toolResultText(t, r); !strings.Contains(text, `"binary":"/usr/bin/curl"`) || !strings.Contains(text, `"ino":99`) {
+		t.Fatalf("unexpected binary add result: %s", text)
+	}
+	r = callToolRPC(t, mut, 11, "sys_allowlist", map[string]any{"op": "del", "binary": "/usr/bin/curl"})
+	toolResultText(t, r)
+	r = callToolRPC(t, mut, 12, "sys_allowlist", map[string]any{"op": "add", "dev": 7, "ino": 123})
+	if text := toolResultText(t, r); !strings.Contains(text, `"dev":7`) || !strings.Contains(text, `"ino":123`) {
+		t.Fatalf("unexpected dev+ino add result: %s", text)
+	}
+	r = callToolRPC(t, mut, 13, "sys_allowlist", map[string]any{"op": "del", "dev": 7, "ino": 123})
+	toolResultText(t, r)
+
+	if strings.Join(resolved, ",") != "/usr/bin/curl,/usr/bin/curl" {
+		t.Fatalf("unexpected binary resolution calls: %v", resolved)
+	}
+	wantAdded := []bpf.SysInodeKey{resolveKey, {Dev: 7, Ino: 123}}
+	if len(added) != 2 || added[0] != wantAdded[0] || added[1] != wantAdded[1] {
+		t.Fatalf("unexpected inode adds: %+v", added)
+	}
+	if len(removed) != 2 || removed[0] != wantAdded[0] || removed[1] != wantAdded[1] {
+		t.Fatalf("unexpected inode dels: %+v", removed)
+	}
+
+	// dev without ino is rejected, and selectors remain mutually exclusive.
+	r = callToolRPC(t, mut, 20, "sys_allowlist", map[string]any{"op": "add", "dev": 7})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for dev without ino, got %+v", r)
+	}
+	r = callToolRPC(t, mut, 21, "sys_allowlist", map[string]any{"op": "add", "binary": "/bin/sh", "pid": 1})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for binary with pid, got %+v", r)
+	}
+}
+
+func TestMCPSwarmBlobSyncSysModelKind(t *testing.T) {
+	coord := newTestCoord(t)
+	var audit bytes.Buffer
+	mut := NewServerWithOptions(coord, ServerOptions{AllowMutations: true, AuditLog: &audit})
+
+	// sys_model with an explicit name is accepted and dispatched (no peer reply expected).
+	r := callToolRPC(t, mut, 1, "swarm_blob_sync", map[string]any{
+		"source_node": "n1",
+		"kind":        "sys_model",
+		"path":        "v2_sys_model.json",
+		"model_id":    1,
+	})
+	toolResultText(t, r)
+
+	// sys_model without a path falls back to the bare operand key.
+	r = callToolRPC(t, mut, 2, "swarm_blob_sync", map[string]any{
+		"source_node": "n1",
+		"kind":        "sys_model",
+	})
+	toolResultText(t, r)
+
+	// sys_model model_id must stay within SysMaxModels.
+	r = callToolRPC(t, mut, 3, "swarm_blob_sync", map[string]any{
+		"source_node": "n1",
+		"kind":        "sys_model",
+		"path":        "v2_sys_model.json",
+		"model_id":    4,
+	})
+	if r.Error == nil || r.Error.Code != -32602 {
+		t.Fatalf("expected -32602 for sys_model model_id out of range, got %+v", r)
+	}
+
+	// Read-only mode still blocks sys_model blob sync.
+	ro := NewServerWithOptions(coord, ServerOptions{AuditLog: &audit})
+	r = callToolRPC(t, ro, 4, "swarm_blob_sync", map[string]any{
+		"source_node": "n1",
+		"kind":        "sys_model",
+		"path":        "v2_sys_model.json",
+	})
+	if msg := toolIsError(t, r); !strings.Contains(msg, "allow-mutations") {
+		t.Fatalf("expected read-only denial for sys_model blob sync, got %q (%+v)", msg, r)
+	}
+}

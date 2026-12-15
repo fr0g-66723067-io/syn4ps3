@@ -64,6 +64,8 @@ struct sys_scratch {
     __s8 out[V2_OUT_DIM];
     char path_hint[SYS_PATH_HINT_LEN];
     char parent_name[SYS_PATH_HINT_LEN];
+    __u8 peer_family;
+    __u8 peer_ip6[16];
     struct sys_proc_state init_proc;
 };
 
@@ -129,6 +131,28 @@ struct {
     __type(key, struct sys_comm_key);
     __type(value, __u8);
 } sys_allow_comm_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, SYS_ALLOW_MAX_ENTRIES);
+    __type(key, struct sys_inode_key);
+    __type(value, __u8);
+} sys_allow_inode_map SEC(".maps");
+
+struct sys_cgroup_state {
+    __u64 last_ns;
+    __u32 anom_score;
+    __u32 crash_count;
+    __u32 priv_count;
+    __u32 rwx_count;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, __u64);
+    __type(value, struct sys_cgroup_state);
+} sys_cgroup_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -208,6 +232,45 @@ static __always_inline __u64 sys_cred_caps(const struct cred *c) {
     return ((__u64)cap.cap[1] << 32) | cap.cap[0];
 }
 
+/*
+ * Resolve the current task's executable identity as userspace stat(2)
+ * (st_dev, st_ino), matching sys_allow_inode_map keys.
+ */
+static __always_inline int sys_current_exe_inode(struct sys_inode_key *out) {
+    struct task_struct *t = bpf_get_current_task_btf();
+    if (!t)
+        return 0;
+    struct mm_struct *mm = 0;
+    SYS_CORE_READ_INTO(&mm, t, mm);
+    if (!mm)
+        return 0;
+    struct file *exe = 0;
+    SYS_CORE_READ_INTO(&exe, mm, exe_file);
+    if (!exe)
+        return 0;
+    struct inode *inode = 0;
+    SYS_CORE_READ_INTO(&inode, exe, f_inode);
+    if (!inode)
+        return 0;
+    struct super_block *sb = 0;
+    SYS_CORE_READ_INTO(&sb, inode, i_sb);
+    if (!sb)
+        return 0;
+    dev_t kdev = 0;
+    SYS_CORE_READ_INTO(&kdev, sb, s_dev);
+    __u64 ino = 0;
+    SYS_CORE_READ_INTO(&ino, inode, i_ino);
+
+    __u32 kmajor = (__u32)(((__u64)kdev >> 20) & 0xFFFULL);
+    __u32 kminor = (__u32)((__u64)kdev & 0xFFFFFULL);
+    __u64 udev = (((__u64)(kmajor & 0xFFFU)) << 8) |
+                 (__u64)(kminor & 0xFFU) |
+                 (((__u64)(kminor & 0xFFF00U)) << 12);
+    out->dev = udev;
+    out->ino = ino;
+    return 1;
+}
+
 static __always_inline __u32 sys_current_ppid(void) {
     struct task_struct *t = bpf_get_current_task_btf();
     if (!t)
@@ -263,7 +326,25 @@ static __always_inline struct sys_proc_state *sys_current_proc(void) {
             if ((parent->sigsegv_count + parent->sigabort_count) > 0U)
                 init->crash_respawn_count = parent->crash_respawn_count + 1U;
             init->pid_ns_level = parent->pid_ns_level;
+            /* Cross-process lineage: inherit critical anomaly flags. */
+            init->flags |= parent->flags &
+                (SYS_PFLAG_RWX_SEEN | SYS_PFLAG_CRED_DRIFT |
+                 SYS_PFLAG_MEMFD_EXEC | SYS_PFLAG_SENSITIVE_OPEN |
+                 SYS_PFLAG_PTRACE_SEEN | SYS_PFLAG_IN_CONTAINER);
+            init->ewma_severity = parent->ewma_severity >> 1;
+            if ((parent->start_euid != 0U && parent->last_euid == 0U) ||
+                (parent->flags & SYS_PFLAG_CRED_DRIFT))
+                init->flags |= SYS_PFLAG_PARENT_PRIV_JUMP;
         }
+    }
+
+    struct sys_cgroup_state *cgs =
+        bpf_map_lookup_elem(&sys_cgroup_map, &init->cgroup_id);
+    if (cgs && now >= cgs->last_ns &&
+        (now - cgs->last_ns) < 10000000000ULL && cgs->anom_score > 0U) {
+        __u32 boosted = init->ewma_severity + (cgs->anom_score >> 1);
+        init->ewma_severity = boosted > 255U ? 255U : boosted;
+        sys_inc_stat(SYS_STAT_CGROUP_TAINT);
     }
 
     if (bpf_map_update_elem(&sys_proc_map, &tgid, init, BPF_NOEXIST) < 0) {
@@ -347,6 +428,15 @@ static __always_inline int sys_is_exempt(const struct sys_ctrl *ctrl,
         return 1;
     if (ctrl && tgid == ctrl->self_tgid)
         return 1;
+
+    struct sys_inode_key ik = {};
+    if (sys_current_exe_inode(&ik)) {
+        __u8 *iv = bpf_map_lookup_elem(&sys_allow_inode_map, &ik);
+        if (iv && *iv != 0) {
+            sys_inc_stat(SYS_STAT_INODE_ALLOW_SKIP);
+            return 1;
+        }
+    }
 
     __u8 *v = bpf_map_lookup_elem(&sys_allow_pid_map, &tgid);
     if (v && *v != 0)
@@ -449,8 +539,9 @@ static __always_inline void sys_emit_event(struct sys_proc_state *ps,
     ev->pred = pred;
     ev->conf = conf;
     ev->enforce_applied = enforce_applied;
+    ev->peer_family = 0;
 #pragma unroll
-    for (int i = 0; i < 7; i++)
+    for (int i = 0; i < 6; i++)
         ev->pad[i] = 0;
 #pragma unroll
     for (int i = 0; i < SYS_COMM_LEN; i++)
@@ -458,6 +549,21 @@ static __always_inline void sys_emit_event(struct sys_proc_state *ps,
 
     struct sys_scratch *sc = sys_scratch();
     if (sc) {
+        if (hook_id == SYS_HOOK_SOCK_CONNECT) {
+            ev->peer_family = sc->peer_family;
+#pragma unroll
+            for (int i = 0; i < 16; i++)
+                ev->peer_ip6[i] = sc->peer_ip6[i];
+        } else {
+            ev->peer_family = 0;
+#pragma unroll
+            for (int i = 0; i < 16; i++)
+                ev->peer_ip6[i] = 0;
+        }
+        sc->peer_family = 0;
+#pragma unroll
+        for (int i = 0; i < 16; i++)
+            sc->peer_ip6[i] = 0;
 #pragma unroll
         for (int i = 0; i < V2_OUT_DIM; i++)
             ev->out[i] = sc->out[i];
@@ -465,6 +571,10 @@ static __always_inline void sys_emit_event(struct sys_proc_state *ps,
         for (int i = 0; i < SYS_PATH_HINT_LEN; i++)
             ev->path_hint[i] = sc->path_hint[i];
     } else {
+        ev->peer_family = 0;
+#pragma unroll
+        for (int i = 0; i < 16; i++)
+            ev->peer_ip6[i] = 0;
 #pragma unroll
         for (int i = 0; i < V2_OUT_DIM; i++)
             ev->out[i] = 0;
@@ -472,9 +582,6 @@ static __always_inline void sys_emit_event(struct sys_proc_state *ps,
         for (int i = 0; i < SYS_PATH_HINT_LEN; i++)
             ev->path_hint[i] = 0;
     }
-#pragma unroll
-    for (int i = 0; i < 16; i++)
-        ev->reserved[i] = 0;
 
     bpf_ringbuf_submit(ev, 0);
     sys_inc_stat(SYS_STAT_RING_EMIT);
@@ -593,11 +700,60 @@ sys_eval_mlp_core(struct sys_proc_state *ps, __u32 hook_id) {
     return (int)(((__u32)conf << 8) | (__u32)pred);
 }
 
+/* Record a high-confidence anomaly into the per-cgroup aggregate map. */
+static __always_inline void sys_cgroup_observe(const struct sys_proc_state *ps,
+                                               __u8 conf) {
+    __u64 cgid = ps->cgroup_id;
+    if (!cgid)
+        return;
+    struct sys_cgroup_state st = {};
+    struct sys_cgroup_state *cg = bpf_map_lookup_elem(&sys_cgroup_map, &cgid);
+    if (cg) {
+        st.last_ns = cg->last_ns;
+        st.anom_score = cg->anom_score;
+        st.crash_count = cg->crash_count;
+        st.priv_count = cg->priv_count;
+        st.rwx_count = cg->rwx_count;
+    }
+    st.last_ns = bpf_ktime_get_ns();
+    __u32 add = (__u32)(conf >> 2);
+    if (add == 0U)
+        add = 1U;
+    __u32 score = st.anom_score + add;
+    st.anom_score = score > 255U ? 255U : score;
+    if (ps->sigsegv_count > 0U || ps->sigabort_count > 0U)
+        st.crash_count++;
+    if ((ps->start_euid != 0U && ps->last_euid == 0U) ||
+        (ps->flags & SYS_PFLAG_CRED_DRIFT))
+        st.priv_count++;
+    if (ps->flags & SYS_PFLAG_RWX_SEEN)
+        st.rwx_count++;
+    bpf_map_update_elem(&sys_cgroup_map, &cgid, &st, BPF_ANY);
+}
+
 /*
  * Tier 1 (tracepoint / fentry) enforcement path: signal-based actions only.
  */
 static __attribute__((noinline)) void
 sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
+    __u32 zero = 0;
+    struct sys_ctrl *ctrl = bpf_map_lookup_elem(&sys_ctrl_map, &zero);
+    if (!ctrl) {
+        sys_inc_stat(SYS_STAT_ERR);
+        return;
+    }
+
+    __u8 stride = ctrl->eval_stride;
+    if (stride > 1U) {
+        int critical = (hook_id == SYS_HOOK_COMMIT_CREDS ||
+                        hook_id == SYS_HOOK_SETUID ||
+                        hook_id == SYS_HOOK_SIGNAL ||
+                        hook_id == SYS_HOOK_BPF ||
+                        hook_id == SYS_HOOK_KMOD);
+        if (!critical && (ps->event_count % (__u64)stride) != 0ULL)
+            return;
+    }
+
     int res = sys_eval_mlp_core(ps, hook_id);
     if (res < 0)
         return;
@@ -605,12 +761,6 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
     __u8 conf = (__u8)((res >> 8) & 0xFF);
     __u8 hk = (__u8)hook_id;
 
-    __u32 zero = 0;
-    struct sys_ctrl *ctrl = bpf_map_lookup_elem(&sys_ctrl_map, &zero);
-    if (!ctrl) {
-        sys_inc_stat(SYS_STAT_ERR);
-        return;
-    }
     __u32 model_id = (__u32)(ctrl->active_model_id & (SYS_MAX_MODELS - 1));
 
     __u32 pbit = 1U << (__u32)(pred & 7U);
@@ -634,6 +784,9 @@ sys_eval_tp(struct sys_proc_state *ps, __u32 hook_id) {
         sys_inc_stat(SYS_STAT_ALLOWLIST_SKIP);
         return;
     }
+
+    if (pred != 0U && conf >= ctrl->conf_threshold)
+        sys_cgroup_observe(ps, conf);
 
     if (match) {
         sys_inc_stat(SYS_STAT_ALERT_COUNT);
@@ -708,6 +861,9 @@ sys_eval_lsm(struct sys_proc_state *ps, __u32 hook_id, __u32 peer_ip4,
         sys_inc_stat(SYS_STAT_ALLOWLIST_SKIP);
         return 0;
     }
+
+    if (pred != 0U && conf >= ctrl->conf_threshold)
+        sys_cgroup_observe(ps, conf);
 
     if (match && !scope_out && ctrl->enforce_mode == SYS_ENFORCE_LSM) {
         sys_inc_stat(SYS_STAT_ALERT_COUNT);
@@ -920,6 +1076,41 @@ int sys_tp_userfaultfd(struct trace_event_raw_sys_enter *ctx) {
     return 0;
 }
 
+SEC("tracepoint/syscalls/sys_enter_setns")
+int sys_tp_setns(struct trace_event_raw_sys_enter *ctx) {
+    struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_NS);
+    if (!ps)
+        return 0;
+    ps->ns_count++;
+    ps->flags |= SYS_PFLAG_NS_CHANGE;
+    sys_clear_path_hint();
+    sys_eval_tp(ps, SYS_HOOK_NS);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_io_uring_setup")
+int sys_tp_io_uring(struct trace_event_raw_sys_enter *ctx) {
+    struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_EXPLOIT_PRIM);
+    if (!ps)
+        return 0;
+    ps->exploit_prim_count++;
+    sys_clear_path_hint();
+    sys_eval_tp(ps, SYS_HOOK_EXPLOIT_PRIM);
+    return 0;
+}
+
+SEC("tracepoint/syscalls/sys_enter_process_vm_writev")
+int sys_tp_process_vm_writev(struct trace_event_raw_sys_enter *ctx) {
+    struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_PTRACE);
+    if (!ps)
+        return 0;
+    ps->ptrace_count++;
+    ps->flags |= SYS_PFLAG_PTRACE_SEEN;
+    sys_clear_path_hint();
+    sys_eval_tp(ps, SYS_HOOK_PTRACE);
+    return 0;
+}
+
 /* -------------------------------------------------------------------------
  * Tier 2: Synchronous BPF LSM
  * ------------------------------------------------------------------------- */
@@ -1067,18 +1258,44 @@ int SYS_BPF_PROG(sys_lsm_socket_connect, struct socket *sock,
                  struct sockaddr *address, int addrlen, int ret) {
     if (ret != 0)
         return sys_lsm_ret(ret);
+    struct sys_scratch *sc = sys_scratch();
+    if (!sc)
+        return 0;
+    sc->peer_family = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++)
+        sc->peer_ip6[i] = 0;
     if (!address || addrlen < (int)sizeof(struct sockaddr_in))
         return 0;
     __u16 family = 0;
     bpf_probe_read_kernel(&family, sizeof(family), &address->sa_family);
-    if (family != AF_INET)
+    if (family != AF_INET && family != AF_INET6)
         return 0;
 
-    struct sockaddr_in *sin = (struct sockaddr_in *)address;
-    __be32 ip = 0;
-    __be16 port = 0;
-    bpf_probe_read_kernel(&ip, sizeof(ip), &sin->sin_addr.s_addr);
-    bpf_probe_read_kernel(&port, sizeof(port), &sin->sin_port);
+    __u32 peer_ip4 = 0;
+    __u16 peer_port = 0;
+    if (family == AF_INET) {
+        if (addrlen < (int)sizeof(struct sockaddr_in))
+            return 0;
+        struct sockaddr_in *sin = (struct sockaddr_in *)address;
+        __be32 ip = 0;
+        __be16 port = 0;
+        bpf_probe_read_kernel(&ip, sizeof(ip), &sin->sin_addr.s_addr);
+        bpf_probe_read_kernel(&port, sizeof(port), &sin->sin_port);
+        sc->peer_family = AF_INET;
+        peer_ip4 = (__u32)ip;
+        peer_port = bpf_ntohs(port);
+    } else {
+        if (addrlen < (int)sizeof(struct sockaddr_in6))
+            return 0;
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)address;
+        __be16 port = 0;
+        bpf_probe_read_kernel(&port, sizeof(port), &sin6->sin6_port);
+        bpf_probe_read_kernel(sc->peer_ip6, sizeof(sc->peer_ip6),
+                              &sin6->sin6_addr);
+        sc->peer_family = AF_INET6;
+        peer_port = bpf_ntohs(port);
+    }
 
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_SOCK_CONNECT);
     if (!ps)
@@ -1087,8 +1304,13 @@ int SYS_BPF_PROG(sys_lsm_socket_connect, struct socket *sock,
     if (ps->flags & SYS_PFLAG_RWX_SEEN)
         ps->rwx_seq_count++;
     sys_clear_path_hint();
-    return sys_eval_lsm(ps, SYS_HOOK_SOCK_CONNECT, (__u32)ip,
-                        bpf_ntohs(port)) ? -EPERM : 0;
+    int verdict = sys_eval_lsm(ps, SYS_HOOK_SOCK_CONNECT, peer_ip4,
+                               peer_port) ? -EPERM : 0;
+    sc->peer_family = 0;
+#pragma unroll
+    for (int i = 0; i < 16; i++)
+        sc->peer_ip6[i] = 0;
+    return verdict;
 }
 
 SEC("lsm/bpf")

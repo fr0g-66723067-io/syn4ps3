@@ -201,6 +201,27 @@ func TestDecodeSysEvent(t *testing.T) {
 	}
 }
 
+func TestDecodeSysEventIPv6(t *testing.T) {
+	raw := make([]byte, SysEventSize)
+	raw[42] = SysHookSockConnect
+	raw[49] = 10
+	binary.BigEndian.PutUint16(raw[40:42], 8443)
+	copy(raw[112:128], net.ParseIP("2001:db8::42").To16())
+	ev, err := DecodeSysEvent(raw)
+	if err != nil {
+		t.Fatalf("DecodeSysEvent: %v", err)
+	}
+	if ev.PeerFamily != 10 {
+		t.Fatalf("PeerFamily = %d, want 10", ev.PeerFamily)
+	}
+	if ev.PeerIP != "2001:db8::42" {
+		t.Fatalf("PeerIP = %q, want 2001:db8::42", ev.PeerIP)
+	}
+	if ev.PeerPort != 8443 {
+		t.Fatalf("PeerPort = %d, want 8443", ev.PeerPort)
+	}
+}
+
 func TestDecodeSysSampleEvent(t *testing.T) {
 	if _, err := DecodeSysSampleEvent(make([]byte, SysSampleEventSize-1)); err == nil {
 		t.Fatalf("expected error on short sys sample event")

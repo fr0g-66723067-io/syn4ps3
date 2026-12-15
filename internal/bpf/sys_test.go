@@ -16,8 +16,8 @@ func TestVerifySysAll(t *testing.T) {
 	if !rep.HasBTF || !rep.HasBTFExt {
 		t.Fatalf("missing BTF metadata: .BTF=%v .BTF.ext=%v", rep.HasBTF, rep.HasBTFExt)
 	}
-	if len(rep.Programs) != 20 {
-		t.Fatalf("program count = %d, want 20", len(rep.Programs))
+	if len(rep.Programs) != 23 {
+		t.Fatalf("program count = %d, want 23", len(rep.Programs))
 	}
 	for _, p := range rep.Programs {
 		if p.FloatOps != 0 {
@@ -93,6 +93,33 @@ func TestSysLoadAttachAuditSmoke(t *testing.T) {
 	}
 	if err := runner.DelAllowComm("sys-smoke-test"); err != nil {
 		t.Fatalf("DelAllowComm: %v", err)
+	}
+
+	ino, err := ResolveBinaryInode("/bin/sh")
+	if err != nil {
+		t.Fatalf("ResolveBinaryInode(/bin/sh): %v", err)
+	}
+	if ino.Ino == 0 {
+		t.Fatalf("ResolveBinaryInode(/bin/sh) returned zero inode: %+v", ino)
+	}
+	if err := runner.AddAllowInode(ino); err != nil {
+		t.Fatalf("AddAllowInode: %v", err)
+	}
+	snap, err = runner.ListAllowlist()
+	if err != nil {
+		t.Fatalf("ListAllowlist after inode add: %v", err)
+	}
+	inoFound := false
+	for _, k := range snap.Inodes {
+		if k == ino {
+			inoFound = true
+		}
+	}
+	if !inoFound {
+		t.Fatalf("added inode not in allowlist: %v", snap.Inodes)
+	}
+	if err := runner.DelAllowInode(ino); err != nil {
+		t.Fatalf("DelAllowInode: %v", err)
 	}
 
 	next, err := runner.HotSwapModel(0, model)

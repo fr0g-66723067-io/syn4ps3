@@ -73,7 +73,16 @@
 #define SYS_PFLAG_IN_CONTAINER       (1U << 10)
 #define SYS_PFLAG_PARENT_PRIV_JUMP   (1U << 11)
 
-/* Stats array indices (18 entries; backing map max_entries = 20). */
+/* Executable binary identity key: userspace stat(2) (dev, ino). */
+struct sys_inode_key {
+    __u64 dev;
+    __u64 ino;
+};
+
+_Static_assert(sizeof(struct sys_inode_key) == 16,
+               "sys_inode_key must be 16 bytes");
+
+/* Stats array indices (20 entries; backing map max_entries = 20). */
 #define SYS_STAT_EVENTS_TOTAL       0
 #define SYS_STAT_EVAL_COUNT         1
 #define SYS_STAT_ALERT_COUNT        2
@@ -92,6 +101,8 @@
 #define SYS_STAT_PROC_EXIT          15
 #define SYS_STAT_SCOPE_BYPASS       16
 #define SYS_STAT_ERR                17
+#define SYS_STAT_INODE_ALLOW_SKIP   18
+#define SYS_STAT_CGROUP_TAINT       19
 #define SYS_STAT_MAX                20
 
 struct sys_ctrl {
@@ -178,11 +189,12 @@ struct sys_event {
     __u8 pred;
     __u8 conf;
     __u8 enforce_applied;
-    __u8 pad[7];
+    __u8 peer_family;
+    __u8 pad[6];
     __s8 out[V2_OUT_DIM];
     char comm[SYS_COMM_LEN];
     char path_hint[SYS_PATH_HINT_LEN];
-    __u8 reserved[16];
+    __u8 peer_ip6[16];
 };
 
 _Static_assert(sizeof(struct sys_event) == 128, "sys_event must be 128 bytes");

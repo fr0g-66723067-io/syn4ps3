@@ -11,6 +11,7 @@
 #include <linux/types.h>
 #include <linux/udp.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -297,6 +298,12 @@ int main(void) {
     assert(sizeof(struct sys_proc_state) == 208);
     assert(sizeof(struct sys_event) == 128);
     assert(sizeof(struct sys_sample_event) == 128);
+    assert(sizeof(struct sys_inode_key) == 16);
+    assert(offsetof(struct sys_event, peer_family) == 49);
+    assert(offsetof(struct sys_event, peer_ip6) == 112);
+    assert(sizeof(((struct sys_event *)0)->peer_ip6) == 16);
+    assert(SYS_STAT_INODE_ALLOW_SKIP == 18);
+    assert(SYS_STAT_CGROUP_TAINT == 19);
     assert(SYS_STAT_MAX == 20);
 
     /* 1. SWAR popcount64 vs reference loop. */

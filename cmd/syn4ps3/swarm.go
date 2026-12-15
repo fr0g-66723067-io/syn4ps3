@@ -65,6 +65,7 @@ func cmdSwarmNode(args []string) error {
 	autoAdapt := fs.Bool("auto-adapt", false, "enable background plugin-telemetry-driven autonomous micro-updates")
 	allowHostMetrics := fs.Bool("allow-host-metrics", false, "expose host hostname, PID, and RSS in sys_metrics responses")
 	metricsListen := fs.String("metrics-listen", "", "optional Prometheus /metrics HTTP listen address (e.g. 127.0.0.1:9108)")
+	sysPinDir := fs.String("sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys", "pinned sys tracer map directory for distributed sys_model hot-swaps")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -169,7 +170,17 @@ func cmdSwarmNode(args []string) error {
 		}
 	}
 
-	worker, err := swarm.NewWorkerWithMesh(*nodeID, rootDir, runner, k0, k1, *syncListen, peers, *autoAdapt)
+	worker, err := swarm.NewWorkerWithConfig(swarm.WorkerConfig{
+		NodeID:     *nodeID,
+		RootDir:    rootDir,
+		Runner:     runner,
+		K0:         k0,
+		K1:         k1,
+		SyncListen: *syncListen,
+		Peers:      peers,
+		AutoAdapt:  *autoAdapt,
+		SysPinDir:  *sysPinDir,
+	})
 	if err != nil {
 		return err
 	}
@@ -273,6 +284,7 @@ func cmdMCPServe(args []string) error {
 	toolsAllow := fs.String("tools", "", "optional comma-separated explicit MCP tool allowlist")
 	requireInit := fs.Bool("require-init", false, "require MCP initialize handshake before tools/list or tools/call")
 	auditLog := fs.Bool("audit-log", true, "emit structured JSON audit records for MCP tool calls to stderr")
+	sysPinDir := fs.String("sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys", "pinned sys tracer map directory exposed to sys_* MCP tools")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -315,6 +327,7 @@ func cmdMCPServe(args []string) error {
 		AllowedTools:   allowedTools,
 		AuditLog:       auditSink,
 		RequireInit:    *requireInit,
+		SysPinDir:      *sysPinDir,
 	})
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()

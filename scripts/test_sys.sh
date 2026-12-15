@@ -82,6 +82,7 @@ cat > "${TMPDIR}/probe_mem.c" <<'EOF'
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t segv_hits = 0;
@@ -100,6 +101,13 @@ int main(int argc, char **argv) {
         }
         if (fprintf(f, "%ld\n", (long)getpid()) < 0 || fclose(f) != 0) {
             perror("write cgroup.procs");
+            return 1;
+        }
+    }
+
+    if (argc > 2 && argv[2][0] != '\0') {
+        if (prctl(PR_SET_NAME, argv[2], 0, 0, 0) != 0) {
+            perror("prctl PR_SET_NAME");
             return 1;
         }
     }
@@ -176,6 +184,7 @@ command -v "${CC}" >/dev/null 2>&1 || CC="clang"
 command -v "${CC}" >/dev/null 2>&1 || fail "no C compiler (cc/clang) found"
 echo "[setup] Compiling helper probes with ${CC}..."
 "${CC}" -O2 -Wall -o "${TMPDIR}/probe_mem" "${TMPDIR}/probe_mem.c"
+"${CC}" -O2 -Wall -o "${TMPDIR}/probe_impostor" "${TMPDIR}/probe_mem.c"
 "${CC}" -O2 -Wall -o "${TMPDIR}/probe_memfd" "${TMPDIR}/probe_memfd.c"
 
 echo "[1/4] Starting sys-serve in audit mode (scoped to ${TEST_CG})..."
@@ -266,6 +275,31 @@ if grep -qE '(^|,)bpf(,|$)' /sys/kernel/security/lsm 2>/dev/null; then
     [[ "${ALLOW_AFTER}" -gt "${ALLOW_BEFORE}" ]] || \
         fail "allowlist_skip did not increase (${ALLOW_BEFORE} -> ${ALLOW_AFTER})"
     "${BIN}" sys-allowlist del --pin-dir "${PIN_DIR}" --comm probe_mem >/dev/null
+
+    echo "  anti-spoofing (dev, ino) binary allowlist..."
+    "${BIN}" sys-allowlist add --pin-dir "${PIN_DIR}" --binary "${TMPDIR}/probe_mem" >/dev/null
+    INODE_SKIP_BEFORE="$(json_field "$(json_stats)" inode_allow_skip)"
+    set +e
+    "${TMPDIR}/probe_mem" "${TEST_CG}/cgroup.procs" "renamed_proc" >/dev/null 2>&1
+    rc=$?
+    set -e
+    [[ "${rc}" -eq 0 ]] || fail "inode-allowlisted probe_mem with renamed comm expected exit 0, got ${rc}"
+    sleep 0.3
+    INODE_SKIP_AFTER="$(json_field "$(json_stats)" inode_allow_skip)"
+    [[ "${INODE_SKIP_AFTER}" -gt "${INODE_SKIP_BEFORE}" ]] || \
+        fail "inode_allow_skip did not increase (${INODE_SKIP_BEFORE} -> ${INODE_SKIP_AFTER})"
+    LSM_DENY_IMPOSTOR_BEFORE="$(json_field "$(json_stats)" lsm_deny)"
+    set +e
+    "${TMPDIR}/probe_impostor" "${TEST_CG}/cgroup.procs" "probe_mem" >/dev/null 2>&1
+    rc=$?
+    set -e
+    [[ "${rc}" -eq 42 ]] || fail "impostor probe_impostor with comm=probe_mem expected exit 42 (EPERM), got ${rc}"
+    sleep 0.3
+    LSM_DENY_IMPOSTOR_AFTER="$(json_field "$(json_stats)" lsm_deny)"
+    [[ "${LSM_DENY_IMPOSTOR_AFTER}" -gt "${LSM_DENY_IMPOSTOR_BEFORE}" ]] || \
+        fail "lsm_deny did not increase on impostor (${LSM_DENY_IMPOSTOR_BEFORE} -> ${LSM_DENY_IMPOSTOR_AFTER})"
+    "${BIN}" sys-allowlist del --pin-dir "${PIN_DIR}" --binary "${TMPDIR}/probe_mem" >/dev/null
+    echo "  inode_allow_skip ${INODE_SKIP_BEFORE} -> ${INODE_SKIP_AFTER}, impostor lsm_deny ${LSM_DENY_IMPOSTOR_BEFORE} -> ${LSM_DENY_IMPOSTOR_AFTER}"
 
     echo "  instant failsafe revert to audit..."
     "${BIN}" sys-policy --pin-dir "${PIN_DIR}" \

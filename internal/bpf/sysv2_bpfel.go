@@ -13,6 +13,15 @@ import (
 	"github.com/cilium/ebpf"
 )
 
+type sysv2SysCgroupState struct {
+	_          structs.HostLayout
+	LastNs     uint64
+	AnomScore  uint32
+	CrashCount uint32
+	PrivCount  uint32
+	RwxCount   uint32
+}
+
 type sysv2SysCommKey struct {
 	_    structs.HostLayout
 	Comm [16]int8
@@ -30,6 +39,12 @@ type sysv2SysCtrl struct {
 	ConfThreshold uint8
 	ActiveModelId uint8
 	Pad           [4]uint8
+}
+
+type sysv2SysInodeKey struct {
+	_   structs.HostLayout
+	Dev uint64
+	Ino uint64
 }
 
 type sysv2SysProcState struct {
@@ -86,7 +101,9 @@ type sysv2SysScratch struct {
 	Out        [8]int8
 	PathHint   [32]int8
 	ParentName [32]int8
-	_          [4]byte
+	PeerFamily uint8
+	PeerIp6    [16]uint8
+	_          [3]byte
 	InitProc   sysv2SysProcState
 }
 
@@ -116,7 +133,9 @@ type sysv2V2Model struct {
 const (
 	sysv2MapSysAllowCgroupMap     = "sys_allow_cgroup_map"
 	sysv2MapSysAllowCommMap       = "sys_allow_comm_map"
+	sysv2MapSysAllowInodeMap      = "sys_allow_inode_map"
 	sysv2MapSysAllowPidMap        = "sys_allow_pid_map"
+	sysv2MapSysCgroupMap          = "sys_cgroup_map"
 	sysv2MapSysCtrlMap            = "sys_ctrl_map"
 	sysv2MapSysEventsRb           = "sys_events_rb"
 	sysv2MapSysLutMap             = "sys_lut_map"
@@ -139,9 +158,12 @@ const (
 	sysv2ProgSysTpExec            = "sys_tp_exec"
 	sysv2ProgSysTpExit            = "sys_tp_exit"
 	sysv2ProgSysTpFork            = "sys_tp_fork"
+	sysv2ProgSysTpIoUring         = "sys_tp_io_uring"
 	sysv2ProgSysTpMemfdCreate     = "sys_tp_memfd_create"
 	sysv2ProgSysTpMprotect        = "sys_tp_mprotect"
+	sysv2ProgSysTpProcessVmWritev = "sys_tp_process_vm_writev"
 	sysv2ProgSysTpPtrace          = "sys_tp_ptrace"
+	sysv2ProgSysTpSetns           = "sys_tp_setns"
 	sysv2ProgSysTpSignal          = "sys_tp_signal"
 	sysv2ProgSysTpUnshare         = "sys_tp_unshare"
 	sysv2ProgSysTpUserfaultfd     = "sys_tp_userfaultfd"
@@ -203,9 +225,12 @@ type sysv2ProgramSpecs struct {
 	SysTpExec            *ebpf.ProgramSpec `ebpf:"sys_tp_exec"`
 	SysTpExit            *ebpf.ProgramSpec `ebpf:"sys_tp_exit"`
 	SysTpFork            *ebpf.ProgramSpec `ebpf:"sys_tp_fork"`
+	SysTpIoUring         *ebpf.ProgramSpec `ebpf:"sys_tp_io_uring"`
 	SysTpMemfdCreate     *ebpf.ProgramSpec `ebpf:"sys_tp_memfd_create"`
 	SysTpMprotect        *ebpf.ProgramSpec `ebpf:"sys_tp_mprotect"`
+	SysTpProcessVmWritev *ebpf.ProgramSpec `ebpf:"sys_tp_process_vm_writev"`
 	SysTpPtrace          *ebpf.ProgramSpec `ebpf:"sys_tp_ptrace"`
+	SysTpSetns           *ebpf.ProgramSpec `ebpf:"sys_tp_setns"`
 	SysTpSignal          *ebpf.ProgramSpec `ebpf:"sys_tp_signal"`
 	SysTpUnshare         *ebpf.ProgramSpec `ebpf:"sys_tp_unshare"`
 	SysTpUserfaultfd     *ebpf.ProgramSpec `ebpf:"sys_tp_userfaultfd"`
@@ -217,7 +242,9 @@ type sysv2ProgramSpecs struct {
 type sysv2MapSpecs struct {
 	SysAllowCgroupMap *ebpf.MapSpec `ebpf:"sys_allow_cgroup_map"`
 	SysAllowCommMap   *ebpf.MapSpec `ebpf:"sys_allow_comm_map"`
+	SysAllowInodeMap  *ebpf.MapSpec `ebpf:"sys_allow_inode_map"`
 	SysAllowPidMap    *ebpf.MapSpec `ebpf:"sys_allow_pid_map"`
+	SysCgroupMap      *ebpf.MapSpec `ebpf:"sys_cgroup_map"`
 	SysCtrlMap        *ebpf.MapSpec `ebpf:"sys_ctrl_map"`
 	SysEventsRb       *ebpf.MapSpec `ebpf:"sys_events_rb"`
 	SysLutMap         *ebpf.MapSpec `ebpf:"sys_lut_map"`
@@ -256,7 +283,9 @@ func (o *sysv2Objects) Close() error {
 type sysv2Maps struct {
 	SysAllowCgroupMap *ebpf.Map `ebpf:"sys_allow_cgroup_map"`
 	SysAllowCommMap   *ebpf.Map `ebpf:"sys_allow_comm_map"`
+	SysAllowInodeMap  *ebpf.Map `ebpf:"sys_allow_inode_map"`
 	SysAllowPidMap    *ebpf.Map `ebpf:"sys_allow_pid_map"`
+	SysCgroupMap      *ebpf.Map `ebpf:"sys_cgroup_map"`
 	SysCtrlMap        *ebpf.Map `ebpf:"sys_ctrl_map"`
 	SysEventsRb       *ebpf.Map `ebpf:"sys_events_rb"`
 	SysLutMap         *ebpf.Map `ebpf:"sys_lut_map"`
@@ -271,7 +300,9 @@ func (m *sysv2Maps) Close() error {
 	return _Sysv2Close(
 		m.SysAllowCgroupMap,
 		m.SysAllowCommMap,
+		m.SysAllowInodeMap,
 		m.SysAllowPidMap,
+		m.SysCgroupMap,
 		m.SysCtrlMap,
 		m.SysEventsRb,
 		m.SysLutMap,
@@ -307,9 +338,12 @@ type sysv2Programs struct {
 	SysTpExec            *ebpf.Program `ebpf:"sys_tp_exec"`
 	SysTpExit            *ebpf.Program `ebpf:"sys_tp_exit"`
 	SysTpFork            *ebpf.Program `ebpf:"sys_tp_fork"`
+	SysTpIoUring         *ebpf.Program `ebpf:"sys_tp_io_uring"`
 	SysTpMemfdCreate     *ebpf.Program `ebpf:"sys_tp_memfd_create"`
 	SysTpMprotect        *ebpf.Program `ebpf:"sys_tp_mprotect"`
+	SysTpProcessVmWritev *ebpf.Program `ebpf:"sys_tp_process_vm_writev"`
 	SysTpPtrace          *ebpf.Program `ebpf:"sys_tp_ptrace"`
+	SysTpSetns           *ebpf.Program `ebpf:"sys_tp_setns"`
 	SysTpSignal          *ebpf.Program `ebpf:"sys_tp_signal"`
 	SysTpUnshare         *ebpf.Program `ebpf:"sys_tp_unshare"`
 	SysTpUserfaultfd     *ebpf.Program `ebpf:"sys_tp_userfaultfd"`
@@ -331,9 +365,12 @@ func (p *sysv2Programs) Close() error {
 		p.SysTpExec,
 		p.SysTpExit,
 		p.SysTpFork,
+		p.SysTpIoUring,
 		p.SysTpMemfdCreate,
 		p.SysTpMprotect,
+		p.SysTpProcessVmWritev,
 		p.SysTpPtrace,
+		p.SysTpSetns,
 		p.SysTpSignal,
 		p.SysTpUnshare,
 		p.SysTpUserfaultfd,

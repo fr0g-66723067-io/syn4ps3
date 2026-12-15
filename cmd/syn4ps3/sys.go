@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -139,6 +140,26 @@ func resolveCgroupSpec(s string) (uint64, error) {
 		return 0, fmt.Errorf("invalid cgroup id/path %q (want uint64 or /sys/fs/cgroup/... path)", s)
 	}
 	return v, nil
+}
+
+func parseBinaryInodeListCLI(spec string) ([]synbpf.SysInodeKey, error) {
+	raw := strings.TrimSpace(spec)
+	if raw == "" {
+		return nil, nil
+	}
+	var out []synbpf.SysInodeKey
+	for _, tok := range strings.Split(raw, ",") {
+		tok = strings.TrimSpace(tok)
+		if tok == "" {
+			continue
+		}
+		key, err := synbpf.ResolveBinaryInode(tok)
+		if err != nil {
+			return nil, fmt.Errorf("invalid binary %q: %w", tok, err)
+		}
+		out = append(out, key)
+	}
+	return out, nil
 }
 
 func parseCgroupListCLI(spec string) ([]uint64, error) {
@@ -633,6 +654,7 @@ func cmdSysServe(args []string) error {
 	allowPID := fs.String("allow-pid", "", "optional comma-separated PID allowlist")
 	allowCgroup := fs.String("allow-cgroup", "", "optional comma-separated cgroup IDs or /sys/fs/cgroup/... paths")
 	allowComm := fs.String("allow-comm", "", "optional comma-separated comm allowlist")
+	allowBinary := fs.String("allow-binary", "", "optional comma-separated executable paths to allowlist by (dev,inode)")
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_sys", "bpffs pin directory")
 	metricsListen := fs.String("metrics-listen", "", "optional Prometheus /metrics listen address (e.g. 127.0.0.1:9110)")
 	nodeName := fs.String("node-name", "", "node label for Prometheus metrics (default hostname)")
@@ -667,6 +689,10 @@ func cmdSysServe(args []string) error {
 		return errUsage("--allow-cgroup: %v", err)
 	}
 	allowComms := parseCommListCLI(*allowComm)
+	allowInodes, err := parseBinaryInodeListCLI(*allowBinary)
+	if err != nil {
+		return errUsage("--allow-binary: %v", err)
+	}
 
 	var scopeID uint64
 	if strings.TrimSpace(*scopeCgroup) != "" {
@@ -700,6 +726,7 @@ func cmdSysServe(args []string) error {
 		AllowPIDs:    allowPIDs,
 		AllowCgroups: allowCgroups,
 		AllowComms:   allowComms,
+		AllowInodes:  allowInodes,
 	})
 	if err != nil {
 		return err
@@ -742,9 +769,9 @@ func cmdSysServe(args []string) error {
 		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
 	}
 
-	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d pin_dir=%s\n",
+	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d allow_inodes=%d pin_dir=%s\n",
 		enforceStr, runner.LSMAttached(), mask, *confThreshold, *evalStride, scopeID,
-		len(allowPIDs), len(allowCgroups), len(allowComms), *pinDir)
+		len(allowPIDs), len(allowCgroups), len(allowComms), len(allowInodes), *pinDir)
 	if *xdpPinDir != "" {
 		fmt.Printf("xdp escalation enabled: pin_dir=%s bump=8 on high-confidence alerts\n", *xdpPinDir)
 	}
@@ -769,6 +796,19 @@ func cmdSysServe(args []string) error {
 			lastTighten = time.Now()
 			if terr := synbpf.TightenXDPFromSysPinned(*xdpPinDir, 8); terr != nil {
 				fmt.Fprintf(os.Stderr, "xdp tighten warning: %v\n", terr)
+			}
+		}
+		if *xdpPinDir != "" && ev.Action >= synbpf.SysActAuditAlert && ev.PredClass != 0 &&
+			isHighConfSysAlert(ev, uint8(*confThreshold)) && ev.PeerIP != "" {
+			switch ev.PredClass {
+			case 4, 3, 7: // fileless_exec, code_injection, cred_exfil_shell
+				if ip := net.ParseIP(ev.PeerIP); ip != nil {
+					if qerr := synbpf.QuarantineXDPPeerFromSysPinned(*xdpPinDir, ip, ev.PredClass, ev.Confidence); qerr != nil {
+						fmt.Fprintf(os.Stderr, "xdp quarantine warning for %s: %v\n", ev.PeerIP, qerr)
+					} else {
+						fmt.Fprintf(os.Stderr, "xdp quarantined peer %s class=%s conf=%d\n", ev.PeerIP, ev.PredName, ev.Confidence)
+					}
+				}
 			}
 		}
 		if *asJSON {
@@ -983,9 +1023,9 @@ func cmdSysStats(args []string) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(st)
 	}
-	fmt.Printf("events=%d evals=%d alerts=%d lsm_deny=%d sig_stop=%d sig_kill=%d allowlist_skip=%d reentrant_skip=%d ring_emit=%d ring_drop=%d sample_emit=%d sample_drop=%d cred_drift=%d mem_anom=%d proc_insert=%d proc_exit=%d scope_bypass=%d err=%d\n",
+	fmt.Printf("events=%d evals=%d alerts=%d lsm_deny=%d sig_stop=%d sig_kill=%d allowlist_skip=%d inode_allow_skip=%d cgroup_taint=%d reentrant_skip=%d ring_emit=%d ring_drop=%d sample_emit=%d sample_drop=%d cred_drift=%d mem_anom=%d proc_insert=%d proc_exit=%d scope_bypass=%d err=%d\n",
 		st.EventsTotal, st.EvalCount, st.AlertCount, st.LSMDeny, st.SigStop, st.SigKill,
-		st.AllowlistSkip, st.ReentrantSkip, st.RingEmit, st.RingDrop, st.SampleEmit, st.SampleDrop,
+		st.AllowlistSkip, st.InodeAllowSkip, st.CgroupTaint, st.ReentrantSkip, st.RingEmit, st.RingDrop, st.SampleEmit, st.SampleDrop,
 		st.CredDriftHits, st.MemAnomHits, st.ProcInsert, st.ProcExit, st.ScopeBypass, st.Err)
 	fmt.Printf("active_slot=%d active_model_id=%d enforce=%s lsm_attached=%v scope_cgroup_id=%d policy_mask=0x%x conf_threshold=%d\n",
 		st.ActiveSlot, st.ActiveModelID, st.EnforceMode, st.LSMAttached, st.ScopeCgroupID, st.PolicyMask, st.ConfThreshold)
@@ -1139,9 +1179,40 @@ func cmdSysAllowlist(args []string) error {
 	pid := fs.Uint("pid", 0, "target PID")
 	cgroup := fs.String("cgroup", "", "target cgroup ID or /sys/fs/cgroup/... path")
 	comm := fs.String("comm", "", "target process comm")
+	binary := fs.String("binary", "", "executable path resolved to (dev,inode) allowlist key")
+	devFlag := fs.Uint64("dev", 0, "target inode device ID (must be paired with --ino)")
+	inoFlag := fs.Uint64("ino", 0, "target inode number (must be paired with --dev)")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := parseFlags(fs, rest); err != nil {
 		return err
+	}
+	devSet, inoSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "dev":
+			devSet = true
+		case "ino":
+			inoSet = true
+		}
+	})
+	if devSet != inoSet {
+		return errUsage("sys-allowlist --dev and --ino must be provided together")
+	}
+	var inodeKey synbpf.SysInodeKey
+	inodeSet := false
+	if devSet && inoSet {
+		inodeKey = synbpf.SysInodeKey{Dev: *devFlag, Ino: *inoFlag}
+		inodeSet = true
+	}
+	var binKey synbpf.SysInodeKey
+	binSet := false
+	if strings.TrimSpace(*binary) != "" {
+		key, err := synbpf.ResolveBinaryInode(strings.TrimSpace(*binary))
+		if err != nil {
+			return errUsage("--binary: %v", err)
+		}
+		binKey = key
+		binSet = true
 	}
 
 	resolveCgroup := func() (uint64, bool, error) {
@@ -1164,15 +1235,15 @@ func cmdSysAllowlist(args []string) error {
 			enc.SetIndent("", "  ")
 			return enc.Encode(snap)
 		}
-		fmt.Printf("pids=%v cgroups=%v comms=%v\n", snap.PIDs, snap.Cgroups, snap.Comms)
+		fmt.Printf("pids=%v cgroups=%v comms=%v inodes=%v\n", snap.PIDs, snap.Cgroups, snap.Comms, snap.Inodes)
 		return nil
 	}
 
 	switch op {
 	case "add", "del", "delete", "rm":
 		isAdd := op == "add"
-		if *pid == 0 && strings.TrimSpace(*cgroup) == "" && strings.TrimSpace(*comm) == "" {
-			return errUsage("sys-allowlist %s requires at least one of --pid, --cgroup, or --comm", op)
+		if *pid == 0 && strings.TrimSpace(*cgroup) == "" && strings.TrimSpace(*comm) == "" && !inodeSet && !binSet {
+			return errUsage("sys-allowlist %s requires at least one of --pid, --cgroup, --comm, --binary, or --dev/--ino", op)
 		}
 		cgid, cgSet, err := resolveCgroup()
 		if err != nil {
@@ -1210,6 +1281,22 @@ func cmdSysAllowlist(args []string) error {
 				return err
 			}
 		}
+		applyInode := func(key synbpf.SysInodeKey) error {
+			if isAdd {
+				return synbpf.AddSysAllowInodePinned(*pinDir, key)
+			}
+			return synbpf.DelSysAllowInodePinned(*pinDir, key)
+		}
+		if inodeSet {
+			if err := applyInode(inodeKey); err != nil {
+				return err
+			}
+		}
+		if binSet {
+			if err := applyInode(binKey); err != nil {
+				return err
+			}
+		}
 		if *asJSON {
 			return emitSnapshot()
 		}
@@ -1227,6 +1314,12 @@ func cmdSysAllowlist(args []string) error {
 		if strings.TrimSpace(*comm) != "" {
 			fmt.Printf(" comm=%s", *comm)
 		}
+		if inodeSet {
+			fmt.Printf(" inode=%d:%d", inodeKey.Dev, inodeKey.Ino)
+		}
+		if binSet {
+			fmt.Printf(" inode=%d:%d", binKey.Dev, binKey.Ino)
+		}
 		fmt.Println()
 		return nil
 	case "list":
@@ -1239,7 +1332,7 @@ func cmdSysAllowlist(args []string) error {
 			enc.SetIndent("", "  ")
 			return enc.Encode(snap)
 		}
-		if len(snap.PIDs) == 0 && len(snap.Cgroups) == 0 && len(snap.Comms) == 0 {
+		if len(snap.PIDs) == 0 && len(snap.Cgroups) == 0 && len(snap.Comms) == 0 && len(snap.Inodes) == 0 {
 			fmt.Println("(allowlist empty)")
 			return nil
 		}
@@ -1251,6 +1344,9 @@ func cmdSysAllowlist(args []string) error {
 		}
 		for _, c := range snap.Comms {
 			fmt.Printf("comm=%s\n", c)
+		}
+		for _, k := range snap.Inodes {
+			fmt.Printf("inode=%d:%d\n", k.Dev, k.Ino)
 		}
 		return nil
 	default:
