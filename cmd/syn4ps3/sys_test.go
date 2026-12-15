@@ -162,6 +162,15 @@ func TestSysFlagParsingAndValidation(t *testing.T) {
 		{"sys_allowlist_bad_cgroup", []string{"sys-allowlist", "add", "--cgroup", "notacgroup"}, 2},
 		{"sys_watch_neg_count", []string{"sys-watch", "--count", "-1"}, 2},
 		{"sys_procs_neg_limit", []string{"sys-procs", "--limit", "-1"}, 2},
+		{"sys_serve_bad_quarantine_ttl", []string{"sys-serve", "--quarantine-ttl", "0s"}, 2},
+		{"sys_quarantine_no_action", []string{"sys-quarantine"}, 2},
+		{"sys_quarantine_add_remove", []string{"sys-quarantine", "--add", "203.0.113.5", "--remove", "203.0.113.5"}, 2},
+		{"sys_quarantine_bad_ip", []string{"sys-quarantine", "--add", "notanip"}, 2},
+		{"sys_quarantine_bad_target", []string{"sys-quarantine", "--list", "--target", "bogus"}, 2},
+		{"sys_quarantine_bad_ttl", []string{"sys-quarantine", "--add", "203.0.113.5", "--ttl", "-1s"}, 2},
+		{"sys_keygen_missing_out", []string{"sys-keygen"}, 2},
+		{"sys_sign_missing_model", []string{"sys-sign"}, 2},
+		{"sys_verify_sig_missing_pubkey", []string{"sys-verify-sig", "--in", "x"}, 2},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -175,6 +184,7 @@ func TestSysFlagParsingAndValidation(t *testing.T) {
 	for _, cmd := range []string{
 		"sys-train", "sys-serve", "sys-record", "sys-watch", "sys-procs",
 		"sys-stats", "sys-swap", "sys-policy", "sys-allowlist",
+		"sys-quarantine", "sys-keygen", "sys-sign", "sys-verify-sig",
 	} {
 		t.Run("help_"+cmd, func(t *testing.T) {
 			if got := run([]string{cmd, "-h"}); got != 0 {
@@ -225,9 +235,83 @@ func TestSysVerifyJSONAndHelp(t *testing.T) {
 	for _, cmd := range []string{
 		"sys-train", "sys-serve", "sys-record", "sys-watch", "sys-procs",
 		"sys-stats", "sys-swap", "sys-policy", "sys-allowlist",
+		"sys-quarantine", "sys-keygen", "sys-sign", "sys-verify-sig",
 	} {
 		if !strings.Contains(helpOut, cmd) {
 			t.Fatalf("help output missing %q", cmd)
 		}
+	}
+}
+
+func TestSysKeygenSignVerifyRoundTrip(t *testing.T) {
+	tmp := t.TempDir()
+	modelPath := filepath.Join(tmp, "sys_model.json")
+	if rc := run([]string{"sys-train", "--epochs", "1", "--seed", "2026", "--out-weights", modelPath}); rc != 0 {
+		t.Fatalf("sys-train rc=%d", rc)
+	}
+
+	privPath := filepath.Join(tmp, "sys_priv.hex")
+	pubPath := filepath.Join(tmp, "sys_pub.hex")
+	keygenOut := captureStdout(t, func() {
+		if rc := run([]string{"sys-keygen", "--out-priv", privPath, "--out-pub", pubPath}); rc != 0 {
+			t.Fatalf("sys-keygen rc=%d", rc)
+		}
+	})
+	if !strings.Contains(keygenOut, "pubkey=") {
+		t.Fatalf("sys-keygen output missing pubkey: %s", keygenOut)
+	}
+	if info, err := os.Stat(privPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("private key file mode check: info=%v err=%v", info, err)
+	}
+
+	signedPath := filepath.Join(tmp, "sys_model.syns")
+	signOut := captureStdout(t, func() {
+		if rc := run([]string{"sys-sign", "--model", modelPath, "--key", privPath, "--out", signedPath}); rc != 0 {
+			t.Fatalf("sys-sign rc=%d", rc)
+		}
+	})
+	sigData, err := os.ReadFile(signedPath)
+	if err != nil {
+		t.Fatalf("read signed model: %v", err)
+	}
+	if !nn.IsSignedSysModelEnvelope(sigData) {
+		t.Fatalf("signed output lacks SYNS envelope magic")
+	}
+	if len(sigData) != nn.SysModelSignedHeaderBytes+2928 {
+		t.Fatalf("signed envelope size = %d, want %d", len(sigData), nn.SysModelSignedHeaderBytes+2928)
+	}
+	sha := nn.SHA256Hex(sigData[nn.SysModelSignedHeaderBytes:])
+	if !strings.Contains(signOut, sha) {
+		t.Fatalf("sys-sign output missing sha %s: %s", sha, signOut)
+	}
+
+	verifyOut := captureStdout(t, func() {
+		if rc := run([]string{"sys-verify-sig", "--in", signedPath, "--pubkey", pubPath}); rc != 0 {
+			t.Fatalf("sys-verify-sig rc=%d", rc)
+		}
+	})
+	if !strings.Contains(verifyOut, sha) {
+		t.Fatalf("sys-verify-sig output missing sha %s: %s", sha, verifyOut)
+	}
+
+	// Tampered payload must fail verification.
+	tampered := append([]byte(nil), sigData...)
+	tampered[len(tampered)-1] ^= 0x01
+	tamperedPath := filepath.Join(tmp, "sys_model_tampered.syns")
+	if err := os.WriteFile(tamperedPath, tampered, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rc := run([]string{"sys-verify-sig", "--in", tamperedPath, "--pubkey", pubPath}); rc != 1 {
+		t.Fatalf("sys-verify-sig tampered rc=%d, want 1", rc)
+	}
+
+	// Wrong public key must also fail verification.
+	otherPub := filepath.Join(tmp, "other_pub.hex")
+	otherPriv := filepath.Join(tmp, "other_priv.hex")
+	if rc := run([]string{"sys-keygen", "--out-priv", otherPriv, "--out-pub", otherPub}); rc != 0 {
+		t.Fatalf("second sys-keygen rc=%d", rc)
+	}
+	if rc := run([]string{"sys-verify-sig", "--in", signedPath, "--pubkey", otherPub}); rc != 1 {
+		t.Fatalf("sys-verify-sig wrong pubkey rc=%d, want 1", rc)
 	}
 }

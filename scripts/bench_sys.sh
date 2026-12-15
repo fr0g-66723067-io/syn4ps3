@@ -265,13 +265,14 @@ stop_serve() {
 }
 
 run_attached() {
-    local tag="$1" stride="$2" out="$3" stats_out="$4"
+    local tag="$1" stride="$2" out="$3" stats_out="$4" fast_filter="${5:-false}"
     rm -rf "${PIN_DIR}" 2>/dev/null || true
     mkdir -p "${PIN_DIR}"
     "${BIN}" sys-serve \
         --weights "${MODEL}" \
         --enforce audit \
         --eval-stride "${stride}" \
+        --fast-filter="${fast_filter}" \
         --pin-dir "${PIN_DIR}" \
         --json > "${TMPDIR}/${tag}.events.jsonl" 2> "${TMPDIR}/${tag}.serve.log" &
     SERVE_PID=$!
@@ -291,11 +292,15 @@ run_attached() {
 echo "[1/3] Baseline (no syn4ps3 sys attached)..."
 run_bench_binary "${TMPDIR}/baseline.out"
 
-echo "[2/3] audit (eval-stride=1)..."
-run_attached stride1 1 "${TMPDIR}/stride1.out" "${TMPDIR}/stride1.stats.json"
+echo "[2/4] audit (eval-stride=1)..."
+run_attached stride1 1 "${TMPDIR}/stride1.out" "${TMPDIR}/stride1.stats.json" false
 
-echo "[3/3] audit (eval-stride=4)..."
-run_attached stride4 4 "${TMPDIR}/stride4.out" "${TMPDIR}/stride4.stats.json"
+echo "[3/4] audit (eval-stride=4)..."
+run_attached stride4 4 "${TMPDIR}/stride4.out" "${TMPDIR}/stride4.stats.json" false
+
+echo "[4/4] fast-filter=false vs fast-filter=true (eval-stride=1)..."
+run_attached ff_off 1 "${TMPDIR}/ff_off.out" "${TMPDIR}/ff_off.stats.json" false
+run_attached ff_on 1 "${TMPDIR}/ff_on.out" "${TMPDIR}/ff_on.stats.json" true
 
 echo
 echo "=== Per-syscall latency (ns/op, median / mean) ==="
@@ -328,7 +333,7 @@ echo
 echo "=== Runtime stats ==="
 printf '%-20s %14s %14s %14s %14s\n' "config" "events_total" "eval_count" "ring_drop" "reentrant_skip"
 printf '%-20s %14s %14s %14s %14s\n' "--------------------" "--------------" "--------------" "--------------" "--------------"
-for spec in "audit(stride=1):stride1" "audit(stride=4):stride4"; do
+for spec in "audit(stride=1):stride1" "audit(stride=4):stride4" "fast-filter=false:ff_off" "fast-filter=true:ff_on"; do
     label="${spec%%:*}"
     tag="${spec##*:}"
     payload="$(cat "${TMPDIR}/${tag}.stats.json")"
@@ -338,6 +343,24 @@ for spec in "audit(stride=1):stride1" "audit(stride=4):stride4"; do
     rs="$(json_field "${payload}" reentrant_skip)"
     printf '%-20s %14s %14s %14s %14s\n' "${label}" "${ev}" "${ec}" "${rd}" "${rs}"
 done
+
+echo
+echo "=== Fast-filter comparison (median ns/op) ==="
+printf '%-20s %14s %14s %14s %14s\n' "benchmark" "ff=false" "ff=true" "speedup" "skip_delta"
+printf '%-20s %14s %14s %14s %14s\n' "--------------------" "--------------" "--------------" "--------------" "--------------"
+ff_off_skip="$(json_field "$(cat "${TMPDIR}/ff_off.stats.json")" fast_filter_skip)"
+ff_on_skip="$(json_field "$(cat "${TMPDIR}/ff_on.stats.json")" fast_filter_skip)"
+ff_off_skip="${ff_off_skip:-0}"
+ff_on_skip="${ff_on_skip:-0}"
+skip_delta="$(awk -v a="${ff_off_skip}" -v b="${ff_on_skip}" 'BEGIN { printf "%d", b - a }')"
+for bench in socket_connect_lo mprotect_rw_rx; do
+    off_med="$(awk -v b="${bench}" '$1=="BENCH" && $2==b {print $3}' "${TMPDIR}/ff_off.out")"
+    on_med="$(awk -v b="${bench}" '$1=="BENCH" && $2==b {print $3}' "${TMPDIR}/ff_on.out")"
+    [[ -n "${off_med}" && -n "${on_med}" ]] || fail "missing benchmark result for ${bench}"
+    speedup="$(awk -v o="${off_med}" -v n="${on_med}" 'BEGIN { if (n > 0) printf "%.2fx", o / n; else printf "n/a" }')"
+    printf '%-20s %14s %14s %14s %14s\n' "${bench}" "${off_med}" "${on_med}" "${speedup}" "${skip_delta}"
+done
+echo "fast_filter_skip: ff=false=${ff_off_skip} ff=true=${ff_on_skip}"
 
 echo
 echo "Benchmark complete."

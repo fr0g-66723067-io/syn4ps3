@@ -140,6 +140,26 @@
         { "expr": "rate(syn4ps3_sys_reentrant_skip_total{node=~\"$node\"}[1m])", "legendFormat": "reentrant_skip/s ({{node}})" },
         { "expr": "rate(syn4ps3_sys_scope_bypass_total{node=~\"$node\"}[1m])", "legendFormat": "scope_bypass/s ({{node}})" }
       ]
+    },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Sys Fast-Filter, XDP Peer Taint & Canary Rollbacks",
+      "gridPos": { "h": 8, "w": 16, "x": 0, "y": 41 },
+      "targets": [
+        { "expr": "rate(syn4ps3_sys_fast_filter_skip_total{node=~\"$node\"}[1m])", "legendFormat": "fast_filter_skip/s ({{node}})" },
+        { "expr": "rate(syn4ps3_sys_xdp_peer_taint_total{node=~\"$node\"}[1m])", "legendFormat": "xdp_peer_taint/s ({{node}})" },
+        { "expr": "increase(syn4ps3_sys_canary_rollback_total{node=~\"$node\"}[15m])", "legendFormat": "canary_rollback (15m, {{node}})" }
+      ]
+    },
+    {
+      "id": 13,
+      "type": "stat",
+      "title": "Sys Active Model Info",
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 41 },
+      "targets": [
+        { "expr": "syn4ps3_sys_model_info{node=~\"$node\"}", "legendFormat": "{{model_id}} {{version}} ({{node}})" }
+      ]
     }
   ]
 }

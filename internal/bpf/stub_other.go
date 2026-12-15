@@ -6,6 +6,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
+	"time"
 
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 )
@@ -203,6 +205,19 @@ func ListSysAllowlistPinned(pinDir string) (SysAllowlistSnapshot, error) {
 func TightenXDPFromSysPinned(xdpPinDir string, bump uint8) error { return ErrLinuxOnly }
 func QuarantineXDPPeerFromSysPinned(xdpPinDir string, peerIP net.IP, pred uint8, conf uint8) error {
 	return ErrLinuxOnly
+}
+func AddSuspectPeerPinned(sysPinDir string, ip netip.Addr, score uint32, ttl time.Duration) error {
+	return ErrLinuxOnly
+}
+func RemoveSuspectPeerPinned(sysPinDir string, ip netip.Addr) error { return ErrLinuxOnly }
+func ListSuspectPeersPinned(sysPinDir string) ([]SysSuspectPeerEntry, error) {
+	return nil, ErrLinuxOnly
+}
+func UnquarantineXDPPeerPinned(xdpPinDir string, ip netip.Addr) error {
+	return ErrLinuxOnly
+}
+func ListQuarantinedXDPPeersPinned(xdpPinDir string) ([]XDPQuarantineEntry, error) {
+	return nil, ErrLinuxOnly
 }
 
 // VerifySysAll performs static CO-RE ELF (.BTF/.BTF.ext + bytecode) verification on non-Linux hosts.

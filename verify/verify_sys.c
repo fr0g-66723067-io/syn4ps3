@@ -299,12 +299,37 @@ int main(void) {
     assert(sizeof(struct sys_event) == 128);
     assert(sizeof(struct sys_sample_event) == 128);
     assert(sizeof(struct sys_inode_key) == 16);
+    assert(sizeof(struct sys_peer_key) == 16);
+    assert(sizeof(struct sys_suspect_peer) == 16);
     assert(offsetof(struct sys_event, peer_family) == 49);
     assert(offsetof(struct sys_event, peer_ip6) == 112);
     assert(sizeof(((struct sys_event *)0)->peer_ip6) == 16);
     assert(SYS_STAT_INODE_ALLOW_SKIP == 18);
     assert(SYS_STAT_CGROUP_TAINT == 19);
-    assert(SYS_STAT_MAX == 20);
+    assert(SYS_STAT_FAST_FILTER_SKIP == 20);
+    assert(SYS_STAT_XDP_PEER_TAINT == 21);
+    assert(SYS_STAT_MAX == 22);
+
+    /* 0b. Risk signature (two-stage fast pre-filter) invariants. */
+    {
+        struct sys_proc_state base;
+        memset(&base, 0, sizeof(base));
+        base.start_euid = 1000;
+        base.last_euid = 1000;
+        base.ewma_severity = 10;
+        __u32 s0 = sys_proc_risk_sig(&base);
+        __u32 s1 = sys_proc_risk_sig(&base);
+        assert(s0 != 0U);
+        assert(s0 == s1);
+
+        struct sys_proc_state chg = base;
+        chg.setuid_count = 1;
+        assert(sys_proc_risk_sig(&chg) != s0);
+
+        chg = base;
+        chg.flags |= SYS_PFLAG_XDP_PEER_TAINT;
+        assert(sys_proc_risk_sig(&chg) != s0);
+    }
 
     /* 1. SWAR popcount64 vs reference loop. */
     {

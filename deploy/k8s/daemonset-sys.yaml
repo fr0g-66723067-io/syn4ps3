@@ -48,12 +48,25 @@ spec:
             - /sys/fs/bpf/syn4ps3_sys
             - --metrics-listen
             - 0.0.0.0:9110
+            - --fast-filter=true
+            # Optional signed-model verification and pod metadata attribution:
+            # - --sys-model-pubkey=/etc/syn4ps3/sys-model.pub
+            # - --k8s-pod-meta
             # Scoped container enforcement (enable after audit validation):
             # - --scope-cgroup
             # - /sys/fs/cgroup/kubepods.slice
             #
             # Tracepoint-only mode (no BPF LSM trampolines): add --no-lsm and
             # drop SYS_ADMIN / /sys/kernel/security below.
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
           ports:
             - name: metrics
               containerPort: 9110

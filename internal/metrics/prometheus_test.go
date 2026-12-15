@@ -110,8 +110,11 @@ func TestWritePrometheusSysMetrics(t *testing.T) {
 			MemAnomHits:    9,
 			ScopeBypass:    11,
 			Err:            1,
+			FastFilterSkip: 23,
+			XDPPeerTaint:   14,
 			LSMAttached:    true,
 		},
+		SysCanaryRollbacks: 2,
 	})
 	text := buf.String()
 	for _, want := range []string{
@@ -131,6 +134,9 @@ func TestWritePrometheusSysMetrics(t *testing.T) {
 		`syn4ps3_sys_mem_anom_total{node="edge-1",mode="sys-ebpf"} 9`,
 		`syn4ps3_sys_scope_bypass_total{node="edge-1",mode="sys-ebpf"} 11`,
 		`syn4ps3_sys_errors_total{node="edge-1",mode="sys-ebpf"} 1`,
+		`syn4ps3_sys_fast_filter_skip_total{node="edge-1",mode="sys-ebpf"} 23`,
+		`syn4ps3_sys_xdp_peer_taint_total{node="edge-1",mode="sys-ebpf"} 14`,
+		`syn4ps3_sys_canary_rollback_total{node="edge-1",mode="sys-ebpf"} 2`,
 		`syn4ps3_sys_lsm_attached{node="edge-1",mode="sys-ebpf"} 1`,
 	} {
 		if !strings.Contains(text, want) {
@@ -142,5 +148,42 @@ func TestWritePrometheusSysMetrics(t *testing.T) {
 	WritePrometheus(&buf2, Snapshot{Node: "n", Mode: "m", Sys: &synbpf.SysStats{LSMAttached: false}})
 	if !strings.Contains(buf2.String(), `syn4ps3_sys_lsm_attached{node="n",mode="m"} 0`) {
 		t.Fatalf("expected lsm_attached gauge 0:\n%s", buf2.String())
+	}
+}
+
+func TestPrometheusServerSysModelInfoAndCanaryRollback(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv, err := Start(ctx, "127.0.0.1:0", func() (Snapshot, error) {
+		return Snapshot{
+			Node: "edge-2",
+			Mode: "sys-ebpf",
+			Sys:  &synbpf.SysStats{FastFilterSkip: 9, XDPPeerTaint: 4},
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer srv.Close()
+	srv.SetSysModelSHA256("deadbeef")
+	srv.IncSysCanaryRollback()
+	srv.IncSysCanaryRollback()
+
+	resp, err := http.Get("http://" + srv.Addr() + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	text := string(body)
+	for _, want := range []string{
+		`syn4ps3_sys_fast_filter_skip_total{node="edge-2",mode="sys-ebpf"} 9`,
+		`syn4ps3_sys_xdp_peer_taint_total{node="edge-2",mode="sys-ebpf"} 4`,
+		`syn4ps3_sys_canary_rollback_total{node="edge-2",mode="sys-ebpf"} 2`,
+		`syn4ps3_sys_model_info{node="edge-2",mode="sys-ebpf",sha256="deadbeef"} 1`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing expected metric line %q in:\n%s", want, text)
+		}
 	}
 }

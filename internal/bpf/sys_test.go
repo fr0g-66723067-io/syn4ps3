@@ -3,11 +3,72 @@
 package bpf
 
 import (
+	"net/netip"
 	"os"
 	"testing"
+	"unsafe"
 
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 )
+
+func TestNormalizePeerKey(t *testing.T) {
+	v4, err := NormalizePeerKey(netip.MustParseAddr("192.0.2.10"))
+	if err != nil {
+		t.Fatalf("NormalizePeerKey v4: %v", err)
+	}
+	var wantV4 SysPeerKey
+	wantV4.Addr[10] = 0xff
+	wantV4.Addr[11] = 0xff
+	wantV4.Addr[12] = 192
+	wantV4.Addr[13] = 0
+	wantV4.Addr[14] = 2
+	wantV4.Addr[15] = 10
+	if v4 != wantV4 {
+		t.Fatalf("v4 key = %x, want %x", v4.Addr, wantV4.Addr)
+	}
+
+	v6Addr := netip.MustParseAddr("2001:db8::1")
+	v6, err := NormalizePeerKey(v6Addr)
+	if err != nil {
+		t.Fatalf("NormalizePeerKey v6: %v", err)
+	}
+	raw := v6Addr.As16()
+	if v6.Addr != raw {
+		t.Fatalf("v6 key = %x, want %x", v6.Addr, raw)
+	}
+
+	if _, err := NormalizePeerKey(netip.Addr{}); err == nil {
+		t.Fatalf("NormalizePeerKey invalid addr returned nil error")
+	}
+}
+
+func TestSysStructSizes(t *testing.T) {
+	if SysProcStateSize != 208 {
+		t.Fatalf("SysProcStateSize = %d, want 208", SysProcStateSize)
+	}
+	if unsafe.Sizeof(sysv2SysProcState{}) != SysProcStateSize {
+		t.Fatalf("sysv2SysProcState size = %d, want %d", unsafe.Sizeof(sysv2SysProcState{}), SysProcStateSize)
+	}
+	if unsafe.Sizeof(SysPeerKey{}) != 16 {
+		t.Fatalf("SysPeerKey size = %d, want 16", unsafe.Sizeof(SysPeerKey{}))
+	}
+	if unsafe.Sizeof(SysSuspectPeer{}) != 16 {
+		t.Fatalf("SysSuspectPeer size = %d, want 16", unsafe.Sizeof(SysSuspectPeer{}))
+	}
+	if unsafe.Sizeof(sysv2SysSuspectPeer{}) != 16 {
+		t.Fatalf("sysv2SysSuspectPeer size = %d, want 16", unsafe.Sizeof(sysv2SysSuspectPeer{}))
+	}
+	var st SysStats
+	st.FastFilterSkip = 1
+	st.XDPPeerTaint = 1
+	var ps sysv2SysProcState
+	ps.EvalSkipStreak = 1
+	ps.LastEvalRiskSig = 1
+	if SysStatMax != 22 || SysStatFastFilterSkip != 20 || SysStatXDPPeerTaint != 21 {
+		t.Fatalf("unexpected sys stat constants: max=%d skip=%d taint=%d",
+			SysStatMax, SysStatFastFilterSkip, SysStatXDPPeerTaint)
+	}
+}
 
 func TestVerifySysAll(t *testing.T) {
 	rep, err := VerifySysAll()

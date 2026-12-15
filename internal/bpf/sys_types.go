@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
@@ -39,6 +40,7 @@ const (
 	SysFlagAuditAll       uint32 = 1 << 0
 	SysFlagRecordFeatures uint32 = 1 << 1
 	SysFlagLSMAttached    uint32 = 1 << 2
+	SysFlagFastFilter     uint32 = 1 << 4
 )
 
 // Hook IDs (SYS_HOOK_*).
@@ -84,6 +86,7 @@ const (
 	SysPFlagNsChange       uint32 = 1 << 9
 	SysPFlagInContainer    uint32 = 1 << 10
 	SysPFlagParentPrivJump uint32 = 1 << 11
+	SysPFlagXDPPeerTaint   uint32 = 1 << 12
 )
 
 // Stats array indices (SYS_STAT_*); backing map has SysStatMax entries.
@@ -108,8 +111,13 @@ const (
 	SysStatErr            = 17
 	SysStatInodeAllowSkip = 18
 	SysStatCgroupTaint    = 19
-	SysStatMax            = 20
+	SysStatFastFilterSkip = 20
+	SysStatXDPPeerTaint   = 21
+	SysStatMax            = 22
 )
+
+// V2VerdictDrop is the v2_flow_map verdict value marking a quarantined peer.
+const V2VerdictDrop uint8 = 1
 
 // SysClassNames maps the 8 sys model output classes to behavioral names.
 var SysClassNames = [nn.V2OutDim]string{
@@ -241,16 +249,74 @@ type SysLoadOptions struct {
 	Ctrl         SysCtrl
 	EnableLSM    bool
 	RequireLSM   bool
+	FastFilter   bool
 	AllowPIDs    []uint32
 	AllowCgroups []uint64
 	AllowComms   []string
 	AllowInodes  []SysInodeKey
 }
 
+// SysConfig is an alias for SysLoadOptions.
+type SysConfig = SysLoadOptions
+
 // SysInodeKey identifies a binary by device and inode number.
 type SysInodeKey struct {
 	Dev uint64 `json:"dev"`
 	Ino uint64 `json:"ino"`
+}
+
+// SysPeerKey is a normalized 16-byte peer address key (IPv4 as
+// ::ffff:a.b.c.d, IPv6 as raw 16 bytes).
+type SysPeerKey struct {
+	Addr [16]byte `json:"addr"`
+}
+
+// SysSuspectPeer mirrors struct sys_suspect_peer in sys_suspect_peer_map.
+type SysSuspectPeer struct {
+	ExpiresNS uint64 `json:"expires_ns"`
+	Score     uint32 `json:"score"`
+	Hits      uint32 `json:"hits"`
+}
+
+// SysSuspectPeerEntry is a listed entry from sys_suspect_peer_map.
+type SysSuspectPeerEntry struct {
+	IP        string `json:"ip"`
+	Score     uint32 `json:"score"`
+	Hits      uint32 `json:"hits"`
+	ExpiresNS uint64 `json:"expires_ns"`
+}
+
+// XDPQuarantineEntry is a DROP-verdict flow from a pinned v2_flow_map.
+type XDPQuarantineEntry struct {
+	PeerIP   string `json:"peer_ip"`
+	Family   uint8  `json:"family"`
+	Verdict  uint8  `json:"verdict"`
+	LastPred uint8  `json:"last_pred"`
+	LastConf uint8  `json:"last_conf"`
+	Packets  uint64 `json:"packets"`
+	Bytes    uint64 `json:"bytes"`
+}
+
+// NormalizePeerKey maps an address to the 16-byte sys_peer_key layout:
+// IPv4 becomes ::ffff:a.b.c.d, IPv6 is copied verbatim.
+func NormalizePeerKey(ip netip.Addr) (SysPeerKey, error) {
+	var k SysPeerKey
+	if !ip.IsValid() {
+		return k, fmt.Errorf("invalid peer address")
+	}
+	if ip.Is4() {
+		a := ip.As4()
+		k.Addr[10] = 0xff
+		k.Addr[11] = 0xff
+		copy(k.Addr[12:], a[:])
+		return k, nil
+	}
+	if ip.Is6() {
+		a := ip.As16()
+		copy(k.Addr[:], a[:])
+		return k, nil
+	}
+	return k, fmt.Errorf("unsupported peer address %v", ip)
 }
 
 // SysStats holds aggregated per-CPU counters and runtime state for the sys tracer.
@@ -275,6 +341,8 @@ type SysStats struct {
 	Err            uint64 `json:"err"`
 	InodeAllowSkip uint64 `json:"inode_allow_skip"`
 	CgroupTaint    uint64 `json:"cgroup_taint"`
+	FastFilterSkip uint64 `json:"fast_filter_skip"`
+	XDPPeerTaint   uint64 `json:"xdp_peer_taint"`
 
 	ActiveSlot    uint32 `json:"active_slot"`
 	ActiveModelID uint8  `json:"active_model_id"`
@@ -348,7 +416,12 @@ type SysProcEntry struct {
 	PredName           string `json:"pred_name"`
 	LastConf           uint8  `json:"last_conf"`
 	LastVerdict        uint8  `json:"last_verdict"`
+	EvalSkipStreak     uint8  `json:"eval_skip_streak"`
+	LastEvalRiskSig    uint32 `json:"last_eval_risk_sig"`
 }
+
+// SysProcState is a Go view of struct sys_proc_state entries.
+type SysProcState = SysProcEntry
 
 // SysAllowlistSnapshot lists allowlisted PIDs, cgroups and comms.
 type SysAllowlistSnapshot struct {

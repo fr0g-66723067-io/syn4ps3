@@ -1,8 +1,8 @@
 # Kubernetes DaemonSet Deployment (`deploy/k8s`)
 
-This pack deploys `syn4ps3 v2-serve` across Linux (`amd64` and `arm64`) Kubernetes nodes (`k3s`, EKS, GKE, kubeadm) using least-privilege capabilities (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_NET_RAW`) rather than `privileged: true`, a `scratch` static container image, Secret-mounted `0400` SipHash-2-4 keys, `/healthz` probes, and Prometheus `/metrics` scraping.
+This pack deploys `syn4ps3 v2-serve` across Linux (`amd64` and `arm64`) Kubernetes nodes (`k3s`, EKS, GKE, kubeadm) using least-privilege capabilities (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_NET_RAW`) rather than `privileged: true`, a `scratch` static container image, Secret-mounted `0400` SipHash-2-4 keys, `/healthz` probes, and Prometheus `/metrics` scraping. The multi-arch `scratch` `Dockerfile` exposes `9110/tcp` and was live-verified via `docker build` + `docker run --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN` with **37/37 CO-RE programs `verified=true`** and no `privileged: true`.
 
-It also ships [`daemonset-sys.yaml`](daemonset-sys.yaml), a dedicated DaemonSet (`syn4ps3-sys`) for the host & kernel-event guard (`sys-serve`), running alongside the XDP dataplane.
+It also ships [`daemonset-sys.yaml`](daemonset-sys.yaml), a dedicated DaemonSet (`syn4ps3-sys`) for the host & kernel-event guard (`sys-serve`), running alongside the XDP dataplane with the two-stage fast pre-filter (`--fast-filter=true`), optional Ed25519 `"SYNS"` model verification (`--sys-model-pubkey`), and Kubernetes/container cgroup workload enrichment (`--k8s-pod-meta`, `--cgroup-root`).
 
 ## 1. Pull or Build the Multi-Arch Container Image
 
@@ -73,6 +73,7 @@ args:
   - /sys/fs/bpf/syn4ps3_sys
   - --metrics-listen
   - 0.0.0.0:9110
+  - --fast-filter=true
 ```
 
 ### Audit-first rollout and scoped enforcement
@@ -80,6 +81,8 @@ args:
 1. Deploy with `--enforce audit` and validate telemetry, dashboards (`syn4ps3-grafana-dashboard.json`), and alert noise.
 2. To enforce only on container workloads on the node, add `--scope-cgroup /sys/fs/cgroup/kubepods.slice` to the args and mount `/sys/fs/cgroup` read-write (for the scoped-cgroup configuration; the shipped audit manifest mounts it read-only). Keep `--enforce audit` until scoping is confirmed, then switch to `--enforce lsm`.
 3. The manifest requires `SYS_ADMIN` only because Linux requires it to attach BPF LSM trampolines (`/sys/kernel/security` mounted read-only). For a **tracepoint-only** deployment, add `--no-lsm` to args, remove `SYS_ADMIN` from `capabilities.add`, and drop the `securityfs` mount; `syn4ps3_sys_lsm_attached` will then report `0` (the `Syn4ps3SysLSMDetached` alert should be muted or excluded for nodes intentionally running `--no-lsm`). Note that `--no-lsm` conflicts with `--enforce lsm`, so tracepoint-only deployments must stay in `audit`, `signal-stop`, or `signal-kill` enforcement mode.
+4. **Workload enrichment**: mount a pod metadata JSON (nodes/pods map for the node) and pass `--k8s-pod-meta /etc/syn4ps3/pod-meta.json`; `internal/sysmeta` resolves each `cgroup_id` to `{runtime, namespace, pod_uid, pod_name, container_id, unit}` across systemd/cgroupfs kubepods, Docker, Podman, and systemd units, adding `"workload"` metadata to JSONL alerts.
+5. **Signed sys models and canary rollout**: generate an Ed25519 keypair with `syn4ps3 sys-keygen`, sign the model with `syn4ps3 sys-sign` into a 3,000-byte `"SYNS"` envelope (72-byte header + 2,928-byte model), and mount the public key with `--sys-model-pubkey=/etc/syn4ps3/sys-model.pub` (fail-closed). In the `syn4ps3-sys` ConfigMap/Secret use the signed `"SYNS"` file as `--weights`; `swarm-node` peers additionally support `--sys-model-privkey`, `--canary-window`, and `--canary-max-deny-spike` for automatic rollback if `syn4ps3_sys_lsm_deny_total` spikes after a hot-swap.
 
 ## 4. Zero-Downtime Key Rotation
 

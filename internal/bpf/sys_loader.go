@@ -9,17 +9,20 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/ringbuf"
 	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/sys/unix"
 
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
@@ -172,6 +175,7 @@ type sysv2Tier1Objects struct {
 	SysSamplesRb      *ebpf.Map `ebpf:"sys_samples_rb"`
 	SysScratchMap     *ebpf.Map `ebpf:"sys_scratch_map"`
 	SysStatsMap       *ebpf.Map `ebpf:"sys_stats_map"`
+	SysSuspectPeerMap *ebpf.Map `ebpf:"sys_suspect_peer_map"`
 
 	SysFentryCommitCreds *ebpf.Program `ebpf:"sys_fentry_commit_creds"`
 	SysTpBpf             *ebpf.Program `ebpf:"sys_tp_bpf"`
@@ -230,6 +234,7 @@ func (o *sysv2Objects) assignTier1(t sysv2Tier1Objects) {
 	o.SysSamplesRb = t.SysSamplesRb
 	o.SysScratchMap = t.SysScratchMap
 	o.SysStatsMap = t.SysStatsMap
+	o.SysSuspectPeerMap = t.SysSuspectPeerMap
 	o.SysFentryCommitCreds = t.SysFentryCommitCreds
 	o.SysTpBpf = t.SysTpBpf
 	o.SysTpExec = t.SysTpExec
@@ -260,6 +265,9 @@ func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) {
 	}
 
 	ctrl := opts.Ctrl
+	if opts.FastFilter {
+		ctrl.Flags |= SysFlagFastFilter
+	}
 	if ctrl.ConfThreshold == 0 {
 		ctrl.ConfThreshold = 220
 	}
@@ -689,6 +697,8 @@ func listProcsMap(pm *ebpf.Map) ([]SysProcEntry, error) {
 			PredName:           SysClassName(ps.LastPred),
 			LastConf:           ps.LastConf,
 			LastVerdict:        ps.LastVerdict,
+			EvalSkipStreak:     ps.EvalSkipStreak,
+			LastEvalRiskSig:    ps.LastEvalRiskSig,
 		})
 	}
 	if err := it.Err(); err != nil {
@@ -792,6 +802,7 @@ func pinSysMaps(m sysv2Maps, pinDir string) error {
 		sysv2MapSysAllowInodeMap:  m.SysAllowInodeMap,
 		sysv2MapSysCgroupMap:      m.SysCgroupMap,
 		sysv2MapSysStatsMap:       m.SysStatsMap,
+		sysv2MapSysSuspectPeerMap: m.SysSuspectPeerMap,
 		sysv2MapSysEventsRb:       m.SysEventsRb,
 		sysv2MapSysSamplesRb:      m.SysSamplesRb,
 	}
@@ -818,6 +829,7 @@ func unpinSysMaps(pinDir string) {
 		sysv2MapSysAllowInodeMap,
 		sysv2MapSysCgroupMap,
 		sysv2MapSysStatsMap,
+		sysv2MapSysSuspectPeerMap,
 		sysv2MapSysEventsRb,
 		sysv2MapSysSamplesRb,
 	} {
@@ -898,6 +910,12 @@ func readSysStats(statsMap, ctrlMap *ebpf.Map) (SysStats, error) {
 		return s, err
 	}
 	if s.CgroupTaint, err = sum(SysStatCgroupTaint); err != nil {
+		return s, err
+	}
+	if s.FastFilterSkip, err = sum(SysStatFastFilterSkip); err != nil {
+		return s, err
+	}
+	if s.XDPPeerTaint, err = sum(SysStatXDPPeerTaint); err != nil {
 		return s, err
 	}
 
@@ -1210,6 +1228,169 @@ func TightenXDPFromSysPinned(xdpPinDir string, bump uint8) error {
 		}
 	}
 	return nil
+}
+
+// AddSuspectPeerPinned inserts or refreshes a suspect peer in the pinned
+// sys_suspect_peer_map. ttl <= 0 stores a non-expiring entry.
+func AddSuspectPeerPinned(sysPinDir string, ip netip.Addr, score uint32, ttl time.Duration) error {
+	pk, err := NormalizePeerKey(ip)
+	if err != nil {
+		return fmt.Errorf("add suspect peer: %w", err)
+	}
+	var expires uint64
+	if ttl > 0 {
+		var ts unix.Timespec
+		if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err != nil {
+			return fmt.Errorf("add suspect peer: clock_gettime: %w", err)
+		}
+		expires = uint64(ts.Sec)*1_000_000_000 + uint64(ts.Nsec) + uint64(ttl.Nanoseconds())
+	}
+	m, err := ebpf.LoadPinnedMap(filepath.Join(sysPinDir, sysv2MapSysSuspectPeerMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned sys_suspect_peer_map: %w", err)
+	}
+	defer m.Close()
+	k := sysv2SysPeerKey{Addr: pk.Addr}
+	v := sysv2SysSuspectPeer{ExpiresNs: expires, Score: score}
+	if err := m.Update(&k, &v, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("update sys_suspect_peer_map for %s: %w", ip, err)
+	}
+	return nil
+}
+
+// RemoveSuspectPeerPinned deletes a peer from the pinned sys_suspect_peer_map.
+func RemoveSuspectPeerPinned(sysPinDir string, ip netip.Addr) error {
+	pk, err := NormalizePeerKey(ip)
+	if err != nil {
+		return fmt.Errorf("remove suspect peer: %w", err)
+	}
+	m, err := ebpf.LoadPinnedMap(filepath.Join(sysPinDir, sysv2MapSysSuspectPeerMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned sys_suspect_peer_map: %w", err)
+	}
+	defer m.Close()
+	k := sysv2SysPeerKey{Addr: pk.Addr}
+	if err := m.Delete(&k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("delete sys_suspect_peer_map for %s: %w", ip, err)
+	}
+	return nil
+}
+
+// ListSuspectPeersPinned enumerates all entries in the pinned
+// sys_suspect_peer_map.
+func ListSuspectPeersPinned(sysPinDir string) ([]SysSuspectPeerEntry, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(sysPinDir, sysv2MapSysSuspectPeerMap), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned sys_suspect_peer_map: %w", err)
+	}
+	defer m.Close()
+	var out []SysSuspectPeerEntry
+	var key sysv2SysPeerKey
+	var val sysv2SysSuspectPeer
+	it := m.Iterate()
+	for it.Next(&key, &val) {
+		addr := netip.AddrFrom16(key.Addr).Unmap()
+		out = append(out, SysSuspectPeerEntry{
+			IP:        addr.String(),
+			Score:     val.Score,
+			Hits:      val.Hits,
+			ExpiresNS: val.ExpiresNs,
+		})
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sys_suspect_peer_map: %w", err)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].IP < out[j].IP })
+	return out, nil
+}
+
+func xdpFlowKeyFromAddr(ip netip.Addr) (xdpv2V2FlowKey, error) {
+	var key xdpv2V2FlowKey
+	if !ip.IsValid() {
+		return key, fmt.Errorf("invalid peer IP")
+	}
+	ip = ip.Unmap()
+	if ip.Is4() {
+		key.Family = 2 // AF_INET
+		a := ip.As4()
+		copy(key.Addr[:4], a[:])
+		return key, nil
+	}
+	if ip.Is6() {
+		key.Family = 10 // AF_INET6
+		a := ip.As16()
+		copy(key.Addr[:], a[:])
+		return key, nil
+	}
+	return key, fmt.Errorf("invalid peer IP %v", ip)
+}
+
+// UnquarantineXDPPeerPinned clears the DROP verdict for ip in a pinned XDP
+// v2_flow_map, leaving flow accounting intact.
+func UnquarantineXDPPeerPinned(xdpPinDir string, ip netip.Addr) error {
+	key, err := xdpFlowKeyFromAddr(ip)
+	if err != nil {
+		return fmt.Errorf("unquarantine peer: %w", err)
+	}
+	fm, err := ebpf.LoadPinnedMap(filepath.Join(xdpPinDir, xdpv2MapV2FlowMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned XDP v2_flow_map in %q: %w (is an XDP node pinned there?)", xdpPinDir, err)
+	}
+	defer fm.Close()
+	var state xdpv2V2FlowState
+	if err := fm.Lookup(&key, &state); err != nil {
+		if errors.Is(err, ebpf.ErrKeyNotExist) {
+			return nil
+		}
+		return fmt.Errorf("lookup v2_flow_map: %w", err)
+	}
+	if state.Verdict != V2VerdictDrop {
+		return nil
+	}
+	state.Verdict = 0
+	if err := fm.Update(&key, &state, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("update v2_flow_map: %w", err)
+	}
+	return nil
+}
+
+// ListQuarantinedXDPPeersPinned returns all V2_VERDICT_DROP flows from a
+// pinned XDP v2_flow_map.
+func ListQuarantinedXDPPeersPinned(xdpPinDir string) ([]XDPQuarantineEntry, error) {
+	fm, err := ebpf.LoadPinnedMap(filepath.Join(xdpPinDir, xdpv2MapV2FlowMap), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned XDP v2_flow_map in %q: %w (is an XDP node pinned there?)", xdpPinDir, err)
+	}
+	defer fm.Close()
+	var out []XDPQuarantineEntry
+	var key xdpv2V2FlowKey
+	var val xdpv2V2FlowState
+	it := fm.Iterate()
+	for it.Next(&key, &val) {
+		if val.Verdict != V2VerdictDrop {
+			continue
+		}
+		var peerIP string
+		if key.Family == 10 {
+			peerIP = net.IP(append([]byte(nil), key.Addr[:]...)).String()
+		} else {
+			peerIP = net.IPv4(key.Addr[0], key.Addr[1], key.Addr[2], key.Addr[3]).String()
+		}
+		out = append(out, XDPQuarantineEntry{
+			PeerIP:   peerIP,
+			Family:   key.Family,
+			Verdict:  val.Verdict,
+			LastPred: val.LastPred,
+			LastConf: val.LastConf,
+			Packets:  val.PktCount,
+			Bytes:    val.ByteCount,
+		})
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("iterate v2_flow_map: %w", err)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PeerIP < out[j].PeerIP })
+	return out, nil
 }
 
 // VerifySysAll audits CO-RE BTF sections and kernel verifier proof stats for

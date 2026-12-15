@@ -47,6 +47,11 @@ type sysv2SysInodeKey struct {
 	Ino uint64
 }
 
+type sysv2SysPeerKey struct {
+	_    structs.HostLayout
+	Addr [16]uint8
+}
+
 type sysv2SysProcState struct {
 	_                  structs.HostLayout
 	StartNs            uint64
@@ -85,8 +90,9 @@ type sysv2SysProcState struct {
 	LastConf           uint8
 	LastVerdict        uint8
 	HistIdx            uint8
-	Pad                [3]uint8
-	Pad2               uint32
+	EvalSkipStreak     uint8
+	Pad                [2]uint8
+	LastEvalRiskSig    uint32
 	Comm               [16]int8
 	RecentEvTypes      [16]int8
 	RecentEvIats       [16]int8
@@ -107,7 +113,15 @@ type sysv2SysScratch struct {
 	TmpInode   sysv2SysInodeKey
 	TmpComm    sysv2SysCommKey
 	TmpCg      sysv2SysCgroupState
+	TmpPeer    sysv2SysPeerKey
 	InitProc   sysv2SysProcState
+}
+
+type sysv2SysSuspectPeer struct {
+	_         structs.HostLayout
+	ExpiresNs uint64
+	Score     uint32
+	Hits      uint32
 }
 
 type sysv2V2Luts struct {
@@ -147,6 +161,7 @@ const (
 	sysv2MapSysSamplesRb          = "sys_samples_rb"
 	sysv2MapSysScratchMap         = "sys_scratch_map"
 	sysv2MapSysStatsMap           = "sys_stats_map"
+	sysv2MapSysSuspectPeerMap     = "sys_suspect_peer_map"
 	sysv2ProgSysFentryCommitCreds = "sys_fentry_commit_creds"
 	sysv2ProgSysLsmBpf            = "sys_lsm_bpf"
 	sysv2ProgSysLsmBprm           = "sys_lsm_bprm"
@@ -256,6 +271,7 @@ type sysv2MapSpecs struct {
 	SysSamplesRb      *ebpf.MapSpec `ebpf:"sys_samples_rb"`
 	SysScratchMap     *ebpf.MapSpec `ebpf:"sys_scratch_map"`
 	SysStatsMap       *ebpf.MapSpec `ebpf:"sys_stats_map"`
+	SysSuspectPeerMap *ebpf.MapSpec `ebpf:"sys_suspect_peer_map"`
 }
 
 // sysv2VariableSpecs contains global variables before they are loaded into the kernel.
@@ -297,6 +313,7 @@ type sysv2Maps struct {
 	SysSamplesRb      *ebpf.Map `ebpf:"sys_samples_rb"`
 	SysScratchMap     *ebpf.Map `ebpf:"sys_scratch_map"`
 	SysStatsMap       *ebpf.Map `ebpf:"sys_stats_map"`
+	SysSuspectPeerMap *ebpf.Map `ebpf:"sys_suspect_peer_map"`
 }
 
 func (m *sysv2Maps) Close() error {
@@ -314,6 +331,7 @@ func (m *sysv2Maps) Close() error {
 		m.SysSamplesRb,
 		m.SysScratchMap,
 		m.SysStatsMap,
+		m.SysSuspectPeerMap,
 	)
 }
 

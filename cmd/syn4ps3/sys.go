@@ -3,24 +3,30 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/metrics"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/sysmeta"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
 // parseSysEnforceCLI accepts both the canonical BPF names (sigstop/sigkill) and
@@ -634,6 +640,155 @@ func printSysEventJSON(enc *json.Encoder, ev synbpf.SysEvent) error {
 	return enc.Encode(ev)
 }
 
+func printSysEventJSONWithWorkload(enc *json.Encoder, ev synbpf.SysEvent, meta *sysmeta.WorkloadMeta) error {
+	if meta == nil {
+		return enc.Encode(ev)
+	}
+	rec := struct {
+		synbpf.SysEvent
+		Workload *sysmeta.WorkloadMeta `json:"workload,omitempty"`
+	}{SysEvent: ev, Workload: meta}
+	return enc.Encode(rec)
+}
+
+// decodeV2ModelRawCmd decodes the exact 2,928-byte little-endian v2_model layout.
+func decodeV2ModelRawCmd(raw []byte) (nn.V2Model, error) {
+	if len(raw) != synbpf.V2ModelRawSize {
+		return nn.V2Model{}, fmt.Errorf("raw v2_model must be %d bytes, got %d", synbpf.V2ModelRawSize, len(raw))
+	}
+	var m nn.V2Model
+	off := 0
+	for h := range nn.V2H1Dim {
+		for i := range wire.V2InDim {
+			m.W1[h][i] = int8(raw[off])
+			off++
+		}
+	}
+	for h := range nn.V2H1Dim {
+		m.B1[h] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	for j := range nn.V2H2Dim {
+		for h := range nn.V2H1Dim {
+			m.W2[j][h] = int8(raw[off])
+			off++
+		}
+	}
+	for j := range nn.V2H2Dim {
+		m.B2[j] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	for o := range wire.V2OutDim {
+		for j := range nn.V2H2Dim {
+			m.W3[o][j] = int8(raw[off])
+			off++
+		}
+	}
+	for o := range wire.V2OutDim {
+		m.B3[o] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	m.Shift1 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Shift2 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Shift3 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Flags = binary.LittleEndian.Uint32(raw[off : off+4])
+	if err := m.Validate(); err != nil {
+		return nn.V2Model{}, err
+	}
+	return m, nil
+}
+
+// encodeV2ModelRawCmd serializes m into the exact 2,928-byte little-endian v2_model layout.
+func encodeV2ModelRawCmd(m nn.V2Model) ([]byte, error) {
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, synbpf.V2ModelRawSize)
+	for h := range nn.V2H1Dim {
+		for i := range wire.V2InDim {
+			out = append(out, byte(m.W1[h][i]))
+		}
+	}
+	var tmp [4]byte
+	putU32 := func(v uint32) {
+		binary.LittleEndian.PutUint32(tmp[:], v)
+		out = append(out, tmp[:]...)
+	}
+	for h := range nn.V2H1Dim {
+		putU32(uint32(m.B1[h]))
+	}
+	for j := range nn.V2H2Dim {
+		for h := range nn.V2H1Dim {
+			out = append(out, byte(m.W2[j][h]))
+		}
+	}
+	for j := range nn.V2H2Dim {
+		putU32(uint32(m.B2[j]))
+	}
+	for o := range wire.V2OutDim {
+		for j := range nn.V2H2Dim {
+			out = append(out, byte(m.W3[o][j]))
+		}
+	}
+	for o := range wire.V2OutDim {
+		putU32(uint32(m.B3[o]))
+	}
+	putU32(m.Shift1)
+	putU32(m.Shift2)
+	putU32(m.Shift3)
+	putU32(m.Flags)
+	if len(out) != synbpf.V2ModelRawSize {
+		return nil, fmt.Errorf("encoded v2_model size %d != %d", len(out), synbpf.V2ModelRawSize)
+	}
+	return out, nil
+}
+
+// loadSysModelFile loads a sys model from a JSON, raw 2,928-byte, or SYNS
+// signed file. When pubPathOrHex is non-empty the payload must be a valid SYNS
+// envelope signed by that Ed25519 public key (fail-closed). It returns the
+// decoded model, the SHA-256 digest of the inner payload, and whether the
+// envelope was signed.
+func loadSysModelFile(path, pubPathOrHex string) (nn.V2Model, string, bool, error) {
+	var pub ed25519.PublicKey
+	if strings.TrimSpace(pubPathOrHex) != "" {
+		var err error
+		pub, err = nn.LoadEd25519PublicKey(pubPathOrHex)
+		if err != nil {
+			return nn.V2Model{}, "", false, fmt.Errorf("load sys model pubkey: %w", err)
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nn.V2Model{}, "", false, fmt.Errorf("read sys model %s: %w", path, err)
+	}
+	payload, signed, sha, err := nn.UnwrapSysModelPayload(data, pub)
+	if err != nil {
+		return nn.V2Model{}, "", false, err
+	}
+	var m nn.V2Model
+	trimmed := bytes.TrimSpace(payload)
+	if len(payload) == synbpf.V2ModelRawSize {
+		m, err = decodeV2ModelRawCmd(payload)
+	} else if strings.HasPrefix(string(trimmed), "{") {
+		if jsonErr := json.Unmarshal(payload, &m); jsonErr != nil {
+			return nn.V2Model{}, "", false, fmt.Errorf("decode sys model %s: %w", path, jsonErr)
+		}
+		err = m.Validate()
+	} else {
+		_, err = decodeV2ModelRawCmd(payload)
+		if err == nil {
+			err = fmt.Errorf("unexpected sys model layout in %s", path)
+		}
+	}
+	if err != nil {
+		return nn.V2Model{}, "", false, fmt.Errorf("validate sys model %s: %w", path, err)
+	}
+	return m, sha, signed, nil
+}
+
 func formatSysEventLine(ev synbpf.SysEvent) string {
 	return fmt.Sprintf("ts=%d tgid=%d pid=%d ppid=%d uid=%d euid=%d cgroup=%d comm=%q hook=%s action=%s model=%d slot=%d class=%s conf=%d path=%q peer=%s:%d",
 		ev.TimestampNS, ev.TGID, ev.PID, ev.PPID, ev.UID, ev.EUID, ev.CgroupID,
@@ -643,12 +798,18 @@ func formatSysEventLine(ev synbpf.SysEvent) string {
 
 func cmdSysServe(args []string) error {
 	fs := flag.NewFlagSet("sys-serve", flag.ContinueOnError)
-	weights := fs.String("weights", "testdata/v2_sys_model.json", "path to sys model JSON (required)")
+	weights := fs.String("weights", "testdata/v2_sys_model.json", "path to sys model JSON/raw/SYNS (required)")
 	enforce := fs.String("enforce", "audit", "enforcement mode: audit, lsm, signal-stop, or signal-kill")
 	policyMask := fs.String("policy-mask", "0xFE", "bitmask of pred_class (0..7) subject to enforcement (default 0xFE = classes 1..7)")
 	confThreshold := fs.Uint("conf-threshold", 220, "minimum Softmax confidence (0..255) for alert/enforcement")
 	evalStride := fs.Uint("eval-stride", 1, "evaluate model every N interesting host events (1..255)")
 	auditAll := fs.Bool("audit-all", false, "emit ringbuf event for every evaluated hook, not just alerts")
+	recordFeatures := fs.Bool("record-features", false, "set SysFlagRecordFeatures to emit sample ringbuf events (disables fast-filter)")
+	fastFilter := fs.Bool("fast-filter", true, "enable the two-stage fast pre-filter in BPF (auto-disabled with --record-features or --audit-all)")
+	quarantineTTL := fs.Duration("quarantine-ttl", 5*time.Minute, "TTL for sys<->XDP peer quarantine entries")
+	cgroupRoot := fs.String("cgroup-root", "/sys/fs/cgroup", "cgroup v2 root used for workload metadata enrichment")
+	k8sPodMeta := fs.String("k8s-pod-meta", "", "optional Kubernetes pod metadata JSON path for workload enrichment")
+	sysModelPubkey := fs.String("sys-model-pubkey", "", "optional Ed25519 public key (path or hex) enforcing fail-closed SYNS model verification")
 	noLSM := fs.Bool("no-lsm", false, "do not attach BPF LSM hooks (tracepoint/fentry only)")
 	scopeCgroup := fs.String("scope-cgroup", "", "optional cgroup v2 path limiting enforcement scope")
 	allowPID := fs.String("allow-pid", "", "optional comma-separated PID allowlist")
@@ -658,7 +819,7 @@ func cmdSysServe(args []string) error {
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_sys", "bpffs pin directory")
 	metricsListen := fs.String("metrics-listen", "", "optional Prometheus /metrics listen address (e.g. 127.0.0.1:9110)")
 	nodeName := fs.String("node-name", "", "node label for Prometheus metrics (default hostname)")
-	xdpPinDir := fs.String("xdp-pin-dir", "", "optional pinned XDP v2 dir to tighten conf_threshold on high-confidence alerts")
+	xdpPinDir := fs.String("xdp-pin-dir", "", "optional pinned XDP v2 dir for bidirectional sys<->XDP quarantine")
 	asJSON := fs.Bool("json", false, "output NDJSON events")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -672,6 +833,9 @@ func cmdSysServe(args []string) error {
 	}
 	if *evalStride == 0 || *evalStride > 255 {
 		return errUsage("--eval-stride %d out of range [1..255]", *evalStride)
+	}
+	if *quarantineTTL <= 0 {
+		return errUsage("--quarantine-ttl must be > 0")
 	}
 	mask, err := parseMask32CLI(*policyMask)
 	if err != nil {
@@ -702,7 +866,7 @@ func cmdSysServe(args []string) error {
 		}
 	}
 
-	model, err := nn.LoadV2JSON(*weights)
+	model, modelSHA, modelSigned, err := loadSysModelFile(*weights, *sysModelPubkey)
 	if err != nil {
 		return err
 	}
@@ -717,12 +881,17 @@ func cmdSysServe(args []string) error {
 	if *auditAll {
 		ctrl.Flags |= synbpf.SysFlagAuditAll
 	}
+	if *recordFeatures {
+		ctrl.Flags |= synbpf.SysFlagRecordFeatures
+	}
+	useFastFilter := *fastFilter && !*auditAll && !*recordFeatures
 	runner, err := synbpf.LoadAndAttachSys(synbpf.SysLoadOptions{
 		PinDir:       *pinDir,
 		Models:       map[uint8]nn.V2Model{0: model},
 		Ctrl:         ctrl,
 		EnableLSM:    !*noLSM,
 		RequireLSM:   mode == synbpf.SysEnforceLSM,
+		FastFilter:   useFastFilter,
 		AllowPIDs:    allowPIDs,
 		AllowCgroups: allowCgroups,
 		AllowComms:   allowComms,
@@ -734,8 +903,8 @@ func cmdSysServe(args []string) error {
 	defer func() {
 		if !*asJSON {
 			if st, err := runner.Stats(); err == nil {
-				fmt.Printf("final sys stats: events=%d evals=%d alerts=%d lsm_deny=%d sig_stop=%d sig_kill=%d allowlist_skip=%d ring_emit=%d ring_drop=%d err=%d\n",
-					st.EventsTotal, st.EvalCount, st.AlertCount, st.LSMDeny, st.SigStop, st.SigKill, st.AllowlistSkip, st.RingEmit, st.RingDrop, st.Err)
+				fmt.Printf("final sys stats: events=%d evals=%d alerts=%d lsm_deny=%d sig_stop=%d sig_kill=%d allowlist_skip=%d ring_emit=%d ring_drop=%d fast_filter_skip=%d xdp_peer_taint=%d err=%d\n",
+					st.EventsTotal, st.EvalCount, st.AlertCount, st.LSMDeny, st.SigStop, st.SigKill, st.AllowlistSkip, st.RingEmit, st.RingDrop, st.FastFilterSkip, st.XDPPeerTaint, st.Err)
 			}
 		}
 		if err := runner.Close(); err != nil {
@@ -754,6 +923,7 @@ func cmdSysServe(args []string) error {
 			node = "localhost"
 		}
 	}
+	exporter := (*metrics.Server)(nil)
 	if *metricsListen != "" {
 		msrv, err := metrics.Start(ctx, *metricsListen, func() (metrics.Snapshot, error) {
 			st, err := runner.Stats()
@@ -766,18 +936,107 @@ func cmdSysServe(args []string) error {
 			return err
 		}
 		defer msrv.Close()
+		exporter = msrv
+		exporter.SetSysModelSHA256(modelSHA)
 		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
 	}
 
-	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d allow_inodes=%d pin_dir=%s\n",
+	resolver := sysmeta.NewResolver(*cgroupRoot, *k8sPodMeta, 5*time.Second)
+
+	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d allow_inodes=%d pin_dir=%s fast_filter=%v model_sha256=%s model_signed=%v\n",
 		enforceStr, runner.LSMAttached(), mask, *confThreshold, *evalStride, scopeID,
-		len(allowPIDs), len(allowCgroups), len(allowComms), len(allowInodes), *pinDir)
+		len(allowPIDs), len(allowCgroups), len(allowComms), len(allowInodes), *pinDir, useFastFilter, modelSHA, modelSigned)
 	if *xdpPinDir != "" {
-		fmt.Printf("xdp escalation enabled: pin_dir=%s bump=8 on high-confidence alerts\n", *xdpPinDir)
+		fmt.Printf("xdp escalation enabled: pin_dir=%s bump=8 quarantine_ttl=%s\n", *xdpPinDir, *quarantineTTL)
+	}
+
+	// Bidirectional sys<->XDP quarantine with TTL.
+	var (
+		qMu        sync.Mutex
+		qExpiries  = make(map[netip.Addr]time.Time)
+		xdpTainted = make(map[netip.Addr]bool)
+	)
+	if *xdpPinDir != "" {
+		// Host -> XDP reaper: release expired quarantines back into the XDP flow map.
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case now := <-ticker.C:
+					var expired []netip.Addr
+					qMu.Lock()
+					for addr, exp := range qExpiries {
+						if !now.Before(exp) {
+							delete(qExpiries, addr)
+							expired = append(expired, addr)
+						}
+					}
+					qMu.Unlock()
+					for _, addr := range expired {
+						if uerr := synbpf.UnquarantineXDPPeerPinned(*xdpPinDir, addr); uerr != nil {
+							fmt.Fprintf(os.Stderr, "xdp unquarantine warning for %s: %v\n", addr, uerr)
+						} else {
+							fmt.Fprintf(os.Stderr, "xdp quarantine expired, released peer %s\n", addr)
+						}
+					}
+				}
+			}
+		}()
+		// XDP -> Host poller: taint locally connecting processes for XDP-dropped peers.
+		go func() {
+			ticker := time.NewTicker(1 * time.Second)
+			defer ticker.Stop()
+			lastErr := ""
+			poll := func() {
+				entries, lerr := synbpf.ListQuarantinedXDPPeersPinned(*xdpPinDir)
+				if lerr != nil {
+					if msg := lerr.Error(); msg != lastErr {
+						lastErr = msg
+						fmt.Fprintf(os.Stderr, "xdp quarantine poll warning: %v\n", lerr)
+					}
+					return
+				}
+				lastErr = ""
+				current := make(map[netip.Addr]bool, len(entries))
+				for _, entry := range entries {
+					addr, perr := netip.ParseAddr(entry.PeerIP)
+					if perr != nil {
+						continue
+					}
+					addr = addr.Unmap()
+					current[addr] = true
+					if xdpTainted[addr] {
+						continue
+					}
+					if aerr := synbpf.AddSuspectPeerPinned(*pinDir, addr, uint32(entry.LastConf), *quarantineTTL); aerr != nil {
+						fmt.Fprintf(os.Stderr, "sys suspect-peer taint warning for %s: %v\n", addr, aerr)
+						continue
+					}
+					xdpTainted[addr] = true
+				}
+				for addr := range xdpTainted {
+					if !current[addr] {
+						delete(xdpTainted, addr)
+					}
+				}
+			}
+			poll()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					poll()
+				}
+			}
+		}()
 	}
 
 	watchReloadSignal(ctx, func() {
-		m, merr := nn.LoadV2JSON(*weights)
+		m, sha, _, merr := loadSysModelFile(*weights, *sysModelPubkey)
 		if merr != nil {
 			fmt.Fprintf(os.Stderr, "SIGHUP sys model reload failed: %v\n", merr)
 			return
@@ -785,7 +1044,10 @@ func cmdSysServe(args []string) error {
 		if slot, serr := runner.HotSwapModel(0, m); serr != nil {
 			fmt.Fprintf(os.Stderr, "SIGHUP sys model hot-swap failed: %v\n", serr)
 		} else {
-			fmt.Fprintf(os.Stderr, "SIGHUP: hot-swapped sys model_id=0 from %s (active_slot=%d)\n", *weights, slot)
+			if exporter != nil {
+				exporter.SetSysModelSHA256(sha)
+			}
+			fmt.Fprintf(os.Stderr, "SIGHUP: hot-swapped sys model_id=0 from %s (active_slot=%d model_sha256=%s)\n", *weights, slot, sha)
 		}
 	})
 
@@ -806,13 +1068,26 @@ func cmdSysServe(args []string) error {
 					if qerr := synbpf.QuarantineXDPPeerFromSysPinned(*xdpPinDir, ip, ev.PredClass, ev.Confidence); qerr != nil {
 						fmt.Fprintf(os.Stderr, "xdp quarantine warning for %s: %v\n", ev.PeerIP, qerr)
 					} else {
-						fmt.Fprintf(os.Stderr, "xdp quarantined peer %s class=%s conf=%d\n", ev.PeerIP, ev.PredName, ev.Confidence)
+						if addr, perr := netip.ParseAddr(ev.PeerIP); perr == nil {
+							addr = addr.Unmap()
+							qMu.Lock()
+							qExpiries[addr] = time.Now().Add(*quarantineTTL)
+							qMu.Unlock()
+						}
+						fmt.Fprintf(os.Stderr, "xdp quarantined peer %s class=%s conf=%d ttl=%s\n", ev.PeerIP, ev.PredName, ev.Confidence, *quarantineTTL)
 					}
 				}
 			}
 		}
 		if *asJSON {
-			if err := printSysEventJSON(enc, ev); err != nil {
+			var meta *sysmeta.WorkloadMeta
+			if resolver != nil {
+				if m, ok := resolver.Resolve(ev.CgroupID); ok {
+					mm := m
+					meta = &mm
+				}
+			}
+			if err := printSysEventJSONWithWorkload(enc, ev, meta); err != nil {
 				fmt.Fprintf(os.Stderr, "encode sys event: %v\n", err)
 				return false
 			}
@@ -873,10 +1148,14 @@ func cmdSysRecord(args []string) error {
 		ConfThreshold: 220,
 		Flags:         synbpf.SysFlagRecordFeatures,
 	}
+	sigCtx, sigCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer sigCancel()
+
 	runner, err := synbpf.LoadAndAttachSys(synbpf.SysLoadOptions{
-		PinDir: *pinDir,
-		Models: map[uint8]nn.V2Model{0: model},
-		Ctrl:   ctrl,
+		PinDir:    *pinDir,
+		Models:    map[uint8]nn.V2Model{0: model},
+		Ctrl:      ctrl,
+		EnableLSM: true,
 	})
 	if err != nil {
 		return err
@@ -887,8 +1166,6 @@ func cmdSysRecord(args []string) error {
 		}
 	}()
 
-	sigCtx, sigCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer sigCancel()
 	ctx, cancel := context.WithTimeout(sigCtx, *duration)
 	defer cancel()
 
@@ -1023,10 +1300,10 @@ func cmdSysStats(args []string) error {
 		enc.SetIndent("", "  ")
 		return enc.Encode(st)
 	}
-	fmt.Printf("events=%d evals=%d alerts=%d lsm_deny=%d sig_stop=%d sig_kill=%d allowlist_skip=%d inode_allow_skip=%d cgroup_taint=%d reentrant_skip=%d ring_emit=%d ring_drop=%d sample_emit=%d sample_drop=%d cred_drift=%d mem_anom=%d proc_insert=%d proc_exit=%d scope_bypass=%d err=%d\n",
+	fmt.Printf("events=%d evals=%d alerts=%d lsm_deny=%d sig_stop=%d sig_kill=%d allowlist_skip=%d inode_allow_skip=%d cgroup_taint=%d reentrant_skip=%d ring_emit=%d ring_drop=%d sample_emit=%d sample_drop=%d cred_drift=%d mem_anom=%d proc_insert=%d proc_exit=%d scope_bypass=%d fast_filter_skip=%d xdp_peer_taint=%d err=%d\n",
 		st.EventsTotal, st.EvalCount, st.AlertCount, st.LSMDeny, st.SigStop, st.SigKill,
 		st.AllowlistSkip, st.InodeAllowSkip, st.CgroupTaint, st.ReentrantSkip, st.RingEmit, st.RingDrop, st.SampleEmit, st.SampleDrop,
-		st.CredDriftHits, st.MemAnomHits, st.ProcInsert, st.ProcExit, st.ScopeBypass, st.Err)
+		st.CredDriftHits, st.MemAnomHits, st.ProcInsert, st.ProcExit, st.ScopeBypass, st.FastFilterSkip, st.XDPPeerTaint, st.Err)
 	fmt.Printf("active_slot=%d active_model_id=%d enforce=%s lsm_attached=%v scope_cgroup_id=%d policy_mask=0x%x conf_threshold=%d\n",
 		st.ActiveSlot, st.ActiveModelID, st.EnforceMode, st.LSMAttached, st.ScopeCgroupID, st.PolicyMask, st.ConfThreshold)
 	return nil
@@ -1036,7 +1313,8 @@ func cmdSysSwap(args []string) error {
 	fs := flag.NewFlagSet("sys-swap", flag.ContinueOnError)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_sys", "bpffs pin directory")
 	modelID := fs.Uint("model-id", 0, "target sys model_id (0..3)")
-	weightsPath := fs.String("weights", "", "path to new sys model JSON (required)")
+	weightsPath := fs.String("weights", "", "path to new sys model JSON/raw/SYNS (required)")
+	sysModelPubkey := fs.String("sys-model-pubkey", "", "optional Ed25519 public key (path or hex) enforcing fail-closed SYNS verification")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -1047,7 +1325,7 @@ func cmdSysSwap(args []string) error {
 	if *modelID >= synbpf.SysMaxModels {
 		return errUsage("--model-id %d out of range [0..%d]", *modelID, synbpf.SysMaxModels-1)
 	}
-	model, err := nn.LoadV2JSON(*weightsPath)
+	model, _, _, err := loadSysModelFile(*weightsPath, *sysModelPubkey)
 	if err != nil {
 		return err
 	}
@@ -1352,4 +1630,236 @@ func cmdSysAllowlist(args []string) error {
 	default:
 		return errUsage("unknown sys-allowlist subcommand %q (want add, del, or list)", op)
 	}
+}
+
+func cmdSysQuarantine(args []string) error {
+	fs := flag.NewFlagSet("sys-quarantine", flag.ContinueOnError)
+	listFlag := fs.Bool("list", false, "list quarantined peers (default action when no add/remove given? requires explicit)")
+	addIP := fs.String("add", "", "IP address to quarantine")
+	removeIP := fs.String("remove", "", "IP address to release from quarantine")
+	ttl := fs.Duration("ttl", 5*time.Minute, "quarantine TTL for --add")
+	score := fs.Uint("score", 250, "suspect peer score for --add")
+	target := fs.String("target", "both", "quarantine target: sys, xdp, or both")
+	sysPinDir := fs.String("sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys", "pinned sys tracer map directory")
+	xdpPinDir := fs.String("xdp-pin-dir", "/sys/fs/bpf/syn4ps3_v2", "pinned XDP v2 map directory")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	addSet := strings.TrimSpace(*addIP) != ""
+	removeSet := strings.TrimSpace(*removeIP) != ""
+	actions := 0
+	if *listFlag {
+		actions++
+	}
+	if addSet {
+		actions++
+	}
+	if removeSet {
+		actions++
+	}
+	if actions != 1 {
+		return errUsage("sys-quarantine requires exactly one of --list, --add <ip>, or --remove <ip>")
+	}
+	tgt := strings.ToLower(strings.TrimSpace(*target))
+	switch tgt {
+	case "sys", "xdp", "both":
+	default:
+		return errUsage("--target %q must be sys, xdp, or both", *target)
+	}
+	if *ttl <= 0 {
+		return errUsage("--ttl must be > 0")
+	}
+	if *score > 0xFFFFFFFF {
+		return errUsage("--score %d out of range [0..4294967295]", *score)
+	}
+	var addr netip.Addr
+	if addSet || removeSet {
+		rawIP := *addIP
+		if removeSet {
+			rawIP = *removeIP
+		}
+		a, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+		if err != nil {
+			return errUsage("invalid IP address %q: %v", rawIP, err)
+		}
+		addr = a.Unmap()
+	}
+	wantSys := tgt == "sys" || tgt == "both"
+	wantXDP := tgt == "xdp" || tgt == "both"
+
+	switch {
+	case *listFlag:
+		var sysPeers []synbpf.SysSuspectPeerEntry
+		var xdpPeers []synbpf.XDPQuarantineEntry
+		if wantSys {
+			peers, err := synbpf.ListSuspectPeersPinned(*sysPinDir)
+			if err != nil {
+				return err
+			}
+			if peers == nil {
+				peers = []synbpf.SysSuspectPeerEntry{}
+			}
+			sysPeers = peers
+		}
+		if wantXDP {
+			peers, err := synbpf.ListQuarantinedXDPPeersPinned(*xdpPinDir)
+			if err != nil {
+				return err
+			}
+			if peers == nil {
+				peers = []synbpf.XDPQuarantineEntry{}
+			}
+			xdpPeers = peers
+		}
+		if *asJSON {
+			out := struct {
+				Target   string                       `json:"target"`
+				SysPeers []synbpf.SysSuspectPeerEntry `json:"sys_peers,omitempty"`
+				XDPPeers []synbpf.XDPQuarantineEntry  `json:"xdp_peers,omitempty"`
+			}{Target: tgt, SysPeers: sysPeers, XDPPeers: xdpPeers}
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(out)
+		}
+		if wantSys {
+			for _, p := range sysPeers {
+				fmt.Printf("sys ip=%s score=%d hits=%d expires_ns=%d\n", p.IP, p.Score, p.Hits, p.ExpiresNS)
+			}
+		}
+		if wantXDP {
+			for _, p := range xdpPeers {
+				fmt.Printf("xdp ip=%s family=%d verdict=%d last_pred=%d last_conf=%d packets=%d bytes=%d\n",
+					p.PeerIP, p.Family, p.Verdict, p.LastPred, p.LastConf, p.Packets, p.Bytes)
+			}
+		}
+		return nil
+
+	case addSet:
+		if wantSys {
+			if err := synbpf.AddSuspectPeerPinned(*sysPinDir, addr, uint32(*score), *ttl); err != nil {
+				return err
+			}
+		}
+		if wantXDP {
+			conf := uint8(255)
+			if *score < 255 {
+				conf = uint8(*score)
+			}
+			if err := synbpf.QuarantineXDPPeerFromSysPinned(*xdpPinDir, net.IP(addr.AsSlice()), 0, conf); err != nil {
+				return err
+			}
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(map[string]any{"op": "add", "ip": addr.String(), "target": tgt, "score": uint32(*score), "ttl": ttl.String()})
+		}
+		fmt.Printf("quarantined %s target=%s score=%d ttl=%s\n", addr, tgt, *score, *ttl)
+		return nil
+	}
+
+	// remove
+	if wantSys {
+		if err := synbpf.RemoveSuspectPeerPinned(*sysPinDir, addr); err != nil {
+			return err
+		}
+	}
+	if wantXDP {
+		if err := synbpf.UnquarantineXDPPeerPinned(*xdpPinDir, addr); err != nil {
+			return err
+		}
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"op": "remove", "ip": addr.String(), "target": tgt})
+	}
+	fmt.Printf("released quarantine for %s target=%s\n", addr, tgt)
+	return nil
+}
+
+func cmdSysKeygen(args []string) error {
+	fs := flag.NewFlagSet("sys-keygen", flag.ContinueOnError)
+	outPriv := fs.String("out-priv", "", "output path for Ed25519 private key hex (required, 0600)")
+	outPub := fs.String("out-pub", "", "output path for Ed25519 public key hex (required, 0644)")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*outPriv) == "" || strings.TrimSpace(*outPub) == "" {
+		return errUsage("sys-keygen requires --out-priv and --out-pub")
+	}
+	pub, err := nn.WriteEd25519KeypairFiles(*outPriv, *outPub)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("generated Ed25519 sys_model keypair: priv=%s pub=%s pubkey=%x\n", *outPriv, *outPub, []byte(pub))
+	return nil
+}
+
+func cmdSysSign(args []string) error {
+	fs := flag.NewFlagSet("sys-sign", flag.ContinueOnError)
+	modelPath := fs.String("model", "", "path to input sys model JSON/raw/SYNS (required)")
+	key := fs.String("key", "", "Ed25519 private key file path or hex (required)")
+	outPath := fs.String("out", "", "output path for signed SYNS envelope (required)")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*modelPath) == "" || strings.TrimSpace(*key) == "" || strings.TrimSpace(*outPath) == "" {
+		return errUsage("sys-sign requires --model, --key, and --out")
+	}
+	m, _, _, err := loadSysModelFile(*modelPath, "")
+	if err != nil {
+		return err
+	}
+	raw, err := encodeV2ModelRawCmd(m)
+	if err != nil {
+		return err
+	}
+	priv, err := nn.LoadEd25519PrivateKey(*key)
+	if err != nil {
+		return err
+	}
+	env, err := nn.SignSysModelRaw(raw, priv)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(*outPath, env, 0o644); err != nil {
+		return fmt.Errorf("write signed sys model %s: %w", *outPath, err)
+	}
+	sha := nn.SHA256Hex(raw)
+	fmt.Printf("signed sys model: out=%s bytes=%d model_sha256=%s\n", *outPath, len(env), sha)
+	return nil
+}
+
+func cmdSysVerifySig(args []string) error {
+	fs := flag.NewFlagSet("sys-verify-sig", flag.ContinueOnError)
+	inPath := fs.String("in", "", "path to signed SYNS sys model file (required)")
+	pubkey := fs.String("pubkey", "", "Ed25519 public key file path or hex (required)")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*inPath) == "" || strings.TrimSpace(*pubkey) == "" {
+		return errUsage("sys-verify-sig requires --in and --pubkey")
+	}
+	pub, err := nn.LoadEd25519PublicKey(*pubkey)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(*inPath)
+	if err != nil {
+		return fmt.Errorf("read signed sys model %s: %w", *inPath, err)
+	}
+	payload, err := nn.VerifySysModelEnvelope(data, pub)
+	if err != nil {
+		return err
+	}
+	if len(payload) != synbpf.V2ModelRawSize {
+		return fmt.Errorf("signed sys model payload must be %d bytes, got %d", synbpf.V2ModelRawSize, len(payload))
+	}
+	if _, err := decodeV2ModelRawCmd(payload); err != nil {
+		return fmt.Errorf("signed sys model payload invalid: %w", err)
+	}
+	fmt.Printf("verified SYNS envelope: in=%s model_sha256=%s\n", *inPath, nn.SHA256Hex(payload))
+	return nil
 }

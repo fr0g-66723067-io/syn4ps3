@@ -1,6 +1,6 @@
 # syn4ps3 CLI, MCP & Operations Reference
 
-This guide documents all **44 CLI subcommands** (including 9 `sys-*` host/kernel-event commands), all **18 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, the BYO-dataset/QAT/external-quantization helpers (`tools/export_weights.py`, `tools/qat_v2.py`), the public Go SDK (`pkg/syn4ps3`), Prometheus `/metrics`, least-privilege `systemd` units (`deploy/systemd/`), and the verification/benchmark harnesses.
+This guide documents all **48 CLI subcommands** (including 13 `sys-*` host/kernel-event commands), all **19 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, the BYO-dataset/QAT/external-quantization helpers (`tools/export_weights.py`, `tools/qat_v2.py`), the public Go SDK (`pkg/syn4ps3`), Prometheus `/metrics`, least-privilege `systemd` units (`deploy/systemd/`), and the verification/benchmark harnesses.
 
 ---
 
@@ -26,7 +26,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 
 ---
 
-## 2. Complete CLI Subcommand Reference (44 Subcommands)
+## 2. Complete CLI Subcommand Reference (48 Subcommands)
 
 ### v1 Compact XDP Engine (UDP `:9999`, `"SYN4"`)
 
@@ -75,26 +75,30 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 | Subcommand | Key Flags | Purpose |
 | --- | --- | --- |
 | `sys-train` | `--seed` (`2026`), `--epochs` (`200`), `--dataset`, `--format` (`auto\|json\|jsonl\|csv`), `--scale`, `--label-col`, `--label-map`, `--out-weights` (`testdata/v2_sys_model.json`), `--out-samples`, `--out-scaler`, `--json` | Train & INT8-quantize the 8-class host-event MLP (`benign_sys`, `priv_escalation`, `mem_corruption`, `code_injection`, `fileless_exec`, `container_escape`, `kernel_tamper`, `cred_exfil_shell`) |
-| `sys-serve` | `--weights`, `--enforce` (`audit` default, `lsm`, `signal-stop`, `signal-kill`), `--policy-mask` (`0xFE`), `--conf-threshold` (`220`), `--eval-stride` (`1`), `--audit-all`, `--no-lsm`, `--scope-cgroup`, `--allow-pid`, `--allow-cgroup`, `--allow-comm`, `--allow-binary`, `--pin-dir` (`/sys/fs/bpf/syn4ps3_sys`), `--metrics-listen` (`127.0.0.1:9110`), `--node-name`, `--xdp-pin-dir`, `--json` | Attach system-wide **14 Tier-1** tracepoint/`fentry` programs + **9 optional** BPF LSM hooks (23 total), score processes with the 3-layer MLP, default to audit-only, hard-exempt PID 1/kthreads/self, `SIGHUP` reload, Prometheus `/metrics`. `--allow-binary` allowlists executables by `(dev, ino)` (blocks `PR_SET_NAME` spoofing); `--xdp-pin-dir` auto-quarantines high-confidence `c2_exfil`/`memory_corrupt`/`kernel_tamper` peers into a pinned XDP `v2_flow_map` (`V2_VERDICT_DROP`) |
+| `sys-serve` | `--weights`, `--enforce` (`audit` default, `lsm`, `signal-stop`, `signal-kill`), `--policy-mask` (`0xFE`), `--conf-threshold` (`220`), `--eval-stride` (`1`), `--audit-all`, `--no-lsm`, `--scope-cgroup`, `--allow-pid`, `--allow-cgroup`, `--allow-comm`, `--allow-binary`, `--pin-dir` (`/sys/fs/bpf/syn4ps3_sys`), `--metrics-listen` (`127.0.0.1:9110`), `--node-name`, `--xdp-pin-dir`, `--fast-filter` (`true`), `--quarantine-ttl` (`5m`), `--cgroup-root` (`/sys/fs/cgroup`), `--k8s-pod-meta`, `--sys-model-pubkey`, `--record-features`, `--json` | Attach system-wide **14 Tier-1** tracepoint/`fentry` programs + **9 optional** BPF LSM hooks (23 total), score processes with the 3-layer MLP, default to audit-only, hard-exempt PID 1/kthreads/self, `SIGHUP` reload, Prometheus `/metrics`. `--allow-binary` allowlists executables by `(dev, ino)` (blocks `PR_SET_NAME` spoofing); `--xdp-pin-dir` enables bidirectional quarantine (`c2_exfil`/`memory_corrupt`/`kernel_tamper` peers auto-quarantined in pinned XDP `v2_flow_map` with `--quarantine-ttl`, and XDP-dropped peers synced into `sys_suspect_peer_map` every 1s); `--fast-filter` defaults on (auto-disabled with `--record-features`/`--audit-all`); `--cgroup-root`/`--k8s-pod-meta` enrich JSONL alerts with `"workload"` metadata; `--sys-model-pubkey` enforces fail-closed Ed25519 `"SYNS"` verification |
 | `sys-record` | `--weights`, `--out` (`.csv`/`.jsonl`), `--label` (`benign_sys`), `--filter-comm`, `--filter-cgroup`, `--duration` (`30s`), `--max-samples` (`2000`), `--pin-dir` | Record live 64-D feature samples for retraining with `sys-train --dataset` |
 | `sys-watch` | `--pin-dir`, `--count` (`0`=stream), `--json` (default true) | Stream pinned `sys_events_rb` alert/audit events as NDJSON |
 | `sys-procs` | `--pin-dir`, `--limit` (`100`), `--json` | List tracked processes sorted by event count |
 | `sys-stats` | `--pin-dir`, `--json` | Read pinned per-CPU sys counters and runtime/enforcement state |
-| `sys-swap` | `--pin-dir`, `--model-id` (`0..3`), `--weights`, `--json` | Atomically hot-swap a pinned sys model slot |
+| `sys-swap` | `--pin-dir`, `--model-id` (`0..3`), `--weights`, `--sys-model-pubkey`, `--json` | Atomically hot-swap a pinned sys model slot (`--sys-model-pubkey` enforces fail-closed `"SYNS"` envelope verification) |
 | `sys-policy` | `--pin-dir`, `--model-id` (`0..3`), `--enforce`, `--policy-mask`, `--conf-threshold`, `--eval-stride`, `--audit-all`, `--json` | Update pinned sys policy live (e.g. `--enforce audit` failsafe revert without detaching BPF) |
 | `sys-allowlist` | `--pin-dir`, `--op` (`add\|del\|list`), `--pid`, `--cgroup`, `--comm`, `--binary`, `--dev`, `--ino`, `--json` | Manage sys PID/cgroup/comm/inode allowlists (`--binary` resolves an executable path to its `(dev, ino)` key; `--dev` + `--ino` must be paired) |
+| `sys-quarantine` | `--pin-dir`, `--xdp-pin-dir`, `--list`, `--add`, `--remove`, `--ttl` (`5m`), `--score` (`250`), `--target` (`both\|sys\|xdp`), `--json` | List/add/remove timed bidirectional sys↔XDP peer quarantine entries (`sys_suspect_peer_map` and pinned XDP `v2_flow_map`); requires exactly one of `--list`, `--add <ip>`, `--remove <ip>` |
+| `sys-keygen` | `--out-priv`, `--out-pub`, `--force` | Generate an Ed25519 keypair for signed `"SYNS"` sys_model envelopes |
+| `sys-sign` | `--model`, `--key`, `--out` | Sign a sys model (JSON or raw 2,928-byte payload) into a 3,000-byte `"SYNS"` envelope |
+| `sys-verify-sig` | `--in`, `--pubkey` | Verify a `"SYNS"` signed sys model envelope and print its model SHA-256 |
 
 ### Swarm Actuators & MCP LLM Bridge
 
 | Subcommand | Key Flags | Purpose |
 | --- | --- | --- |
-| `swarm-node` | `--id`, `--iface`, `--mode` (`driver`), `--swarm-model`, `--infer-model`, `--root` (`$XDG_STATE_HOME/syn4ps3/sandbox`, `0700` `os.Root`), `--conf-threshold` (`60`), `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--pin-dir`, `--sys-pin-dir` (`/sys/fs/bpf/syn4ps3_sys`), `--sync-listen` (`ip:9997`), `--peers` (`id=ip:port,...`), `--fwd-peers` (`slot=ip:port[@fallback_mac],...`), `--auto-adapt`, `--allow-host-metrics`, `--metrics-listen` | Run a full XDP neural swarm worker node: XDP router + dynamic plugins + `v2_swarm_rb` actuator + `v2_fwd_rb` cold-ARP fallback + `SYNK` KV/lock/blob peer mesh + distributed `sys_model` hot-swap receiver (`--sys-pin-dir`) + optional `--auto-adapt` & Prometheus `/metrics` |
+| `swarm-node` | `--id`, `--iface`, `--mode` (`driver`), `--swarm-model`, `--infer-model`, `--root` (`$XDG_STATE_HOME/syn4ps3/sandbox`, `0700` `os.Root`), `--conf-threshold` (`60`), `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--pin-dir`, `--sys-pin-dir` (`/sys/fs/bpf/syn4ps3_sys`), `--sys-model-pubkey`, `--sys-model-privkey`, `--canary-window`, `--canary-max-deny-spike` (`5`), `--sync-listen` (`ip:9997`), `--peers` (`id=ip:port,...`), `--fwd-peers` (`slot=ip:port[@fallback_mac],...`), `--auto-adapt`, `--allow-host-metrics`, `--metrics-listen` | Run a full XDP neural swarm worker node: XDP router + dynamic plugins + `v2_swarm_rb` actuator + `v2_fwd_rb` cold-ARP fallback + `SYNK` KV/lock/blob peer mesh + distributed `sys_model` hot-swap receiver (`--sys-pin-dir`) with fail-closed Ed25519 `"SYNS"` verification (`--sys-model-pubkey`), canary auto-rollback on `syn4ps3_sys_lsm_deny_total` spike (`--canary-window`, `--canary-max-deny-spike`), optional `--auto-adapt` & Prometheus `/metrics` |
 | `swarm-exec` | `--nodes` (`name=ip:port,...`), `--action`, `--key`, `--value`, `--subop`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--timeout` | One-shot CLI fan-out of a SipHash-authenticated binary `OP_SWARM_INTENT` across swarm nodes |
 | `mcp-serve` | `--nodes` (`name=ip:port,...`), `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--allow-mutations` (`false`), `--tools`, `--require-init` (`false`), `--audit-log` (`true`), `--timeout` (`500ms`), `--retries` (`2`), `--sys-pin-dir` (`/sys/fs/bpf/syn4ps3_sys`) | Run the **MCP JSON-RPC 2.0 stdio server** exposing swarm tools to any MCP-compatible LLM (read-only by default), including sys tools against the pinned sys tracer map dir |
 
 ---
 
-## 3. MCP JSON-RPC 2.0 Tool Reference (`syn4ps3 mcp-serve`, 18 Tools)
+## 3. MCP JSON-RPC 2.0 Tool Reference (`syn4ps3 mcp-serve`, 19 Tools)
 
 `mcp-serve` negotiates MCP protocol versions `2024-11-05` and `2025-03-26` (`serverInfo.name = "syn4ps3-xdp-swarm"`) over newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (4 MiB max line cap, bounded concurrent dispatch, structured JSON audit logs on `stderr`). By default, **mutating operations are denied** unless `--allow-mutations` or an explicit `--tools` allowlist is supplied.
 
@@ -118,6 +122,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 | 16 | `sys_procs` | — | `limit` (`1..256`, default `50`), `pin_dir` | Read-only: list tracked sys processes from the process map |
 | 17 | `sys_policy_set` | — (at least one of `enforce_mode`, `policy_mask`, `conf_threshold`, `eval_stride`) | `model_id` (`0`), `pin_dir` | Mutating: update pinned sys enforcement policy live (e.g. revert to `audit`) |
 | 18 | `sys_allowlist` | `op` (`list\|add\|del`) | `pid`, `cgroup_id`, `comm`, `binary`, `dev`, `ino`, `pin_dir` | `list` is read-only; `add`/`del` are mutating: manage sys PID/cgroup/comm/inode allowlists (`binary` resolves to `(dev, ino)`; `dev` and `ino` are paired) |
+| 19 | `sys_quarantine` | `op` (`list\|add\|remove`) | `ip`, `target` (`sys\|xdp\|both`, default `both`), `ttl` (`5m`), `score` (`250`), `pin_dir` | `list` is read-only; `add`/`remove` are mutating: manage timed bidirectional sys↔XDP peer quarantine entries (`sys_suspect_peer_map` and pinned XDP `v2_flow_map`) |
 
 ### Example MCP Client Configuration
 
@@ -136,7 +141,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 }
 ```
 
-Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mutating operations (`sys_policy_set` and `sys_allowlist add/del` are gated as mutating; `sys_stats`, `sys_procs`, and `sys_allowlist list` stay read-only).
+Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mutating operations (`sys_policy_set`, `sys_allowlist add/del`, and `sys_quarantine add/remove` are gated as mutating; `sys_stats`, `sys_procs`, `sys_allowlist list`, and `sys_quarantine list` stay read-only).
 
 ### Example MCP JSON-RPC Calls
 
@@ -178,7 +183,8 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
 | `make test-swarm-l3` | `sudo` | [scripts/test_swarm_l3_routed.sh](../scripts/test_swarm_l3_routed.sh): 4-netns 3-subnet **strict `rp_filter=1`** routed L3 `bpf_fib_lookup` forward + cross-subnet `SYNK` KV & quorum locking |
 | `make bench-e2e` | `sudo` | [scripts/bench_netns.sh](../scripts/bench_netns.sh): v1 driver/generic XDP (+/- ringbuf) vs userspace UDP server |
 | `make bench-v2` | `sudo` | [scripts/bench_v2_netns.sh](../scripts/bench_v2_netns.sh): v2 `64->32->16->8` native `XDPDriverMode` vs userspace UDP baseline across IPv4 & IPv6 (`batch=1` and `batch=4`) |
-| `make bench-sys` | `sudo` | [scripts/bench_sys.sh](../scripts/bench_sys.sh): measured live Linux 7.0 per-syscall overhead of the sys eBPF overlay (`open_close`, `socket_connect`, `mprotect` with `eval_stride=1` and `4`) |
+| `make bench-sys` | `sudo` | [scripts/bench_sys.sh](../scripts/bench_sys.sh): measured live Linux 7.0 per-syscall overhead of the sys eBPF overlay (`open_close`, `socket_connect`, `mprotect` with `eval_stride=1` and `4`) plus `fast-filter=false` vs `fast-filter=true` A/B at `eval_stride=1` |
+| `make eval-sys-corpus` | `sudo` | [scripts/eval_sys_corpus.sh](../scripts/eval_sys_corpus.sh): capture 942 post-trigger Linux 7.0 real-workload + adversarial replay vectors across 7 classes into `testdata/v2_sys_real_corpus.csv` and run the QAT confusion-matrix gate |
 | `make verify-arm64` | User (QEMU) | [scripts/verify_arm64_qemu.sh](../scripts/verify_arm64_qemu.sh): boot real Linux `6.8.0-147-generic` `aarch64` kernel in QEMU and verify all 37/37 CO-RE eBPF programs (`v1`, `v2`, `plugins`, `sys`) + `BPF_PROG_TEST_RUN` suites (including `TestVerifySysAll`) |
 | `make test-all` | `sudo` | Complete verification + unit + BPF + `test-sys` + all E2E + benchmark pipeline |
 
@@ -196,23 +202,26 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
 | `swarm_kernel_forward` (3-subnet L3, strict `rp_filter=1`) | 93–113 µs median RTT | Zero static MACs; live Linux 7.0 `bpf_fib_lookup()` (supports `AF_INET` and `AF_INET6`) |
 | Cold-ARP packet #1 (`v2_fwd_rb`, `retries=0`) | 370 µs (packet #1) -> 117 µs (packet #2+) | Zero packet drops; ARP/NDP auto-warmed on packet #1 |
 | `sys` overlay: `open_close_benign` | +189 ns/op | `make bench-sys` on Linux 7.0 x86_64 |
-| `sys` overlay: `socket_connect_lo` | +12.9 µs/op | `make bench-sys` |
-| `sys` overlay: `mprotect_rw_rx` (`eval_stride=1`) | +38.5 µs/op (`eval_count=8,922`) | `make bench-sys` |
+| `sys` overlay: `socket_connect_lo` (`fast-filter=false`) | `13,247 ns/op` | `make bench-sys` (`eval_stride=1`) |
+| `sys` overlay: `socket_connect_lo` (`fast-filter=true`) | `2,142 ns/op` (**6.18x speedup**) | `make bench-sys` (`eval_stride=1`) |
+| `sys` overlay: `mprotect_rw_rx` (`fast-filter=false`, `eval_stride=1`) | `54,716 ns/op` | `make bench-sys` |
+| `sys` overlay: `mprotect_rw_rx` (`fast-filter=true`, `eval_stride=1`) | `8,494 ns/op` (**6.44x speedup**) | `eval_count`: `8,971 -> 1,140` (`fast_filter_skip=7,866`, `ring_drop=0`, `reentrant_skip=0`) |
 | `sys` overlay: `mprotect_rw_rx` (`eval_stride=4`) | +31.9 µs/op (`eval_count=5,635`) | `make bench-sys`; stride reduces inference work on bursty syscalls |
 | `sys` overlay ring/reentrancy health | `ring_drop=0`, `reentrant_skip=0` | Zero lost sys telemetry samples under all benchmark workloads |
 
 ### sys Model Calibration & Regression Gates
 - **Real-host baseline**: 600 real Linux 7.0 benign host vectors captured via `syn4ps3 sys-record` and committed in `testdata/v2_sys_benign_baseline.csv`.
 - **QAT recalibration**: `tools/qat_v2.py` → `tools/export_weights.py` → `syn4ps3 v2-quantize` reduced real-host benign false positives from 16/600 (2.67%) to **0/600 (0.000%, 0 high-confidence ≥220)** while preserving **640/640 (100.00%)** unseen 8-class synthetic recall.
-- **CI gates**: `TestSysModelRealBenignFalsePositiveGate` and `TestSysModelAnomalyRecallGate` fail the build if either bound regresses.
+- **Real workload + adversarial replay corpus**: `make eval-sys-corpus` captures 942 post-trigger Linux 7.0 kernel vectors across 7 classes (real `cc` compile, Python compute, benign W^X JIT, loopback TCP, `tar`/`gzip`, plus real `mem_corruption`, `code_injection`, `fileless_exec`, `container_escape`, `kernel_tamper`, `cred_exfil_shell` probes) into `testdata/v2_sys_real_corpus.csv`. PyTorch QAT on a stratified 70% train / 30% held-out unseen split raised unseen held-out real attack recall from **0.00%** (synthetic-only baseline) to **95.83%–100.00%** across classes 2–7, with **0/72 (0.000%)** unseen benign FP, **0/600 (0.000%)** workstation benign FP, and **640/640 (100.00%)** unseen synthetic 8-class recall.
+- **CI gates**: `TestSysModelRealBenignFalsePositiveGate`, `TestSysModelAnomalyRecallGate`, and `TestSysModelRealCorpusConfusionMatrixGate` fail the build if any bound regresses.
 
 ### Production Deployment & Observability
 - **Kubernetes**: `deploy/k8s/daemonset-sys.yaml` runs the sys tracer audit-first with `CAP_BPF`/`CAP_PERFMON`/`CAP_SYS_ADMIN` and a `:9110` metrics Service.
 - **Grafana**: `deploy/observability/syn4ps3-grafana-dashboard.json` includes sys panels and a unified node selector.
-- **Prometheus**: `deploy/observability/syn4ps3-alerts.yml` includes 5 `syn4ps3_sys` alert rules (`lsm_deny`, `cred_drift`, `mem_anom`, `ring_drop`, `lsm_attached`).
+- **Prometheus**: `deploy/observability/syn4ps3-alerts.yml` includes 7 `syn4ps3_sys` alert rules (`lsm_deny`, `cred_drift`, `mem_anom`, `ring_drop`, `lsm_attached`, plus `Syn4ps3SysCanaryRollback` (critical) and `Syn4ps3SysXDPPeerTaintBurst` (warning)). New Phase 3 metrics: `syn4ps3_sys_fast_filter_skip_total`, `syn4ps3_sys_xdp_peer_taint_total`, `syn4ps3_sys_canary_rollback_total`, and `syn4ps3_sys_model_info{sha256="..."}`.
 
 ### Operational Troubleshooting Notes
 - **`ip netns exec` and `bpffs`**: Entering a mount-namespaced `netns` can hide host `/sys/fs/bpf`. All E2E scripts mount a private `bpffs` under `/run/syn4ps3-*-bpffs-$$` and clean it up on exit.
 - **Native `XDPDriverMode` on `veth`**: Linux requires an XDP program on *both* ends of a `veth` pair for driver-mode `XDP_TX`; run `syn4ps3 stub --iface <peer-veth> --mode driver` on the peer side.
-- **Host-event ML boundaries**: `sys-serve` defaults to `audit`; `lsm`/`signal-stop`/`signal-kill` are opt-in heuristic enforcement over fixed-point counters (short-lived processes and racy hooks can be missed or delayed). Use `--scope-cgroup`, `--allow-binary` (`(dev, ino)` inode allowlist defeats `PR_SET_NAME` comm spoofing), and PID/cgroup/comm allowlists for blast-radius control, and `sys-policy --enforce audit` as a live failsafe. PID 1, kernel threads, and the tracer itself are hard-exempted in kernel space. New counters `syn4ps3_sys_inode_allow_skip_total` and `syn4ps3_sys_cgroup_taint_total` surface allowlist skips and inherited cgroup taint in `/metrics`.
+- **Host-event ML boundaries**: `sys-serve` defaults to `audit`; `lsm`/`signal-stop`/`signal-kill` are opt-in heuristic enforcement over fixed-point counters (short-lived processes and racy hooks can be missed or delayed). Use `--scope-cgroup`, `--allow-binary` (`(dev, ino)` inode allowlist defeats `PR_SET_NAME` comm spoofing), and PID/cgroup/comm allowlists for blast-radius control, and `sys-policy --enforce audit` as a live failsafe. PID 1, kernel threads, and the tracer itself are hard-exempted in kernel space. Counters `syn4ps3_sys_inode_allow_skip_total`, `syn4ps3_sys_cgroup_taint_total`, `syn4ps3_sys_fast_filter_skip_total`, `syn4ps3_sys_xdp_peer_taint_total`, and `syn4ps3_sys_canary_rollback_total` surface allowlist skips, inherited cgroup taint, fast-filter skips, XDP peer taints, and canary rollbacks in `/metrics`; `syn4ps3_sys_model_info{sha256="..."}` reports the active sys model digest. Signed `"SYNS"` verification with `--sys-model-pubkey` is fail-closed; `--fast-filter` is auto-disabled with `--record-features`/`--audit-all`, and `--cgroup-root`/`--k8s-pod-meta` enrich JSONL alerts with workload metadata.
 - **Monotonic Anti-Replay on Coordinator Restarts**: `Coordinator` seeds `taskSeq` from a millisecond wall-clock counter so restarted MCP sessions stay strictly ahead of XDP's per-node `update_seq`. If manually invoking `v2-send` across multiple commands, pass increasing `--update-seq` values.
