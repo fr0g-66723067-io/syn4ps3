@@ -18,6 +18,7 @@ type Snapshot struct {
 	Mode    string
 	V2      synbpf.V2Stats
 	Plugins []synbpf.PluginSlotTelemetry
+	Sys     *synbpf.SysStats
 }
 
 // Server serves Prometheus text exposition format (0.0.4) at /metrics and health at /healthz.
@@ -168,5 +169,31 @@ func WritePrometheus(w io.Writer, snap Snapshot) {
 		for _, p := range snap.Plugins {
 			fmt.Fprintf(w, "syn4ps3_v2_plugin_adapt_events_total{%s,slot=\"%d\"} %d\n", baseLabels, p.Slot, p.AdaptEvents)
 		}
+	}
+
+	if snap.Sys != nil {
+		s := snap.Sys
+		writeCounter("syn4ps3_sys_events_total", "Sys tracer events processed", s.EventsTotal)
+		writeCounter("syn4ps3_sys_evals_total", "Sys model evaluations executed", s.EvalCount)
+		writeCounter("syn4ps3_sys_alerts_total", "Sys anomaly alerts raised", s.AlertCount)
+		writeCounter("syn4ps3_sys_lsm_deny_total", "Sys events denied via LSM", s.LSMDeny)
+		writeCounter("syn4ps3_sys_sig_stop_total", "Sys events stopped via SIGSTOP", s.SigStop)
+		writeCounter("syn4ps3_sys_sig_kill_total", "Sys events killed via SIGKILL", s.SigKill)
+		writeCounter("syn4ps3_sys_allowlist_skip_total", "Sys events skipped by allowlist", s.AllowlistSkip)
+		writeCounter("syn4ps3_sys_reentrant_skip_total", "Sys events skipped as reentrant/self", s.ReentrantSkip)
+		writeCounter("syn4ps3_sys_ring_emit_total", "Sys ringbuf events emitted", s.RingEmit)
+		writeCounter("syn4ps3_sys_ring_drop_total", "Sys ringbuf events dropped", s.RingDrop)
+		writeCounter("syn4ps3_sys_cred_drift_total", "Sys credential drift hits", s.CredDriftHits)
+		writeCounter("syn4ps3_sys_mem_anom_total", "Sys memory anomaly hits", s.MemAnomHits)
+		writeCounter("syn4ps3_sys_scope_bypass_total", "Sys scope bypass events", s.ScopeBypass)
+		writeCounter("syn4ps3_sys_errors_total", "Sys tracer internal errors", s.Err)
+
+		lsm := 0
+		if s.LSMAttached {
+			lsm = 1
+		}
+		fmt.Fprintln(w, "# HELP syn4ps3_sys_lsm_attached Whether the sys LSM program is attached (1=attached, 0=not)")
+		fmt.Fprintln(w, "# TYPE syn4ps3_sys_lsm_attached gauge")
+		fmt.Fprintf(w, "syn4ps3_sys_lsm_attached{%s} %d\n", baseLabels, lsm)
 	}
 }

@@ -144,3 +144,142 @@ func TestVerifyStaticELFAll14Programs(t *testing.T) {
 		}
 	}
 }
+
+func TestDecodeSysEvent(t *testing.T) {
+	if _, err := DecodeSysEvent(make([]byte, SysEventSize-1)); err == nil {
+		t.Fatalf("expected error on short sys event")
+	}
+	raw := make([]byte, SysEventSize)
+	binary.LittleEndian.PutUint64(raw[0:8], 111222333)
+	binary.LittleEndian.PutUint64(raw[8:16], 0xdeadbeef)
+	binary.LittleEndian.PutUint32(raw[16:20], 1001)
+	binary.LittleEndian.PutUint32(raw[20:24], 1002)
+	binary.LittleEndian.PutUint32(raw[24:28], 1000)
+	binary.LittleEndian.PutUint32(raw[28:32], 1000)
+	binary.LittleEndian.PutUint32(raw[32:36], 0)
+	copy(raw[36:40], []byte{10, 20, 30, 40})
+	binary.BigEndian.PutUint16(raw[40:42], 443)
+	raw[42] = SysHookSockConnect
+	raw[43] = SysActAuditAlert
+	raw[44] = 2
+	raw[45] = 1
+	raw[46] = 7
+	raw[47] = 231
+	raw[48] = 1
+	for i := range 8 {
+		raw[56+i] = byte(int8(i - 3))
+	}
+	copy(raw[64:80], "curl\x00garbage")
+	copy(raw[80:112], "/tmp/dropper\x00rest")
+
+	ev, err := DecodeSysEvent(raw)
+	if err != nil {
+		t.Fatalf("DecodeSysEvent: %v", err)
+	}
+	if ev.TimestampNS != 111222333 || ev.CgroupID != 0xdeadbeef || ev.TGID != 1001 ||
+		ev.PID != 1002 || ev.PPID != 1000 || ev.UID != 1000 || ev.EUID != 0 ||
+		ev.PeerIP != "10.20.30.40" || ev.PeerPort != 443 ||
+		ev.HookID != SysHookSockConnect || ev.HookName != "sock_connect" ||
+		ev.Action != SysActAuditAlert || ev.ActionName != "audit_alert" ||
+		ev.ModelID != 2 || ev.ActiveSlot != 1 || ev.PredClass != 7 ||
+		ev.PredName != "cred_exfil_shell" || ev.Confidence != 231 ||
+		ev.EnforceApplied != 1 || ev.Comm != "curl" || ev.PathHint != "/tmp/dropper" {
+		t.Fatalf("unexpected decoded sys event: %+v", ev)
+	}
+	if ev.Logits[0] != -3 || ev.Logits[7] != 4 {
+		t.Fatalf("unexpected logits: %v", ev.Logits)
+	}
+
+	// Zero peer IP stays empty.
+	zero := make([]byte, SysEventSize)
+	zev, err := DecodeSysEvent(zero)
+	if err != nil {
+		t.Fatalf("DecodeSysEvent zero: %v", err)
+	}
+	if zev.PeerIP != "" || zev.Comm != "" || zev.PathHint != "" {
+		t.Fatalf("expected empty strings for zero event: %+v", zev)
+	}
+}
+
+func TestDecodeSysSampleEvent(t *testing.T) {
+	if _, err := DecodeSysSampleEvent(make([]byte, SysSampleEventSize-1)); err == nil {
+		t.Fatalf("expected error on short sys sample event")
+	}
+	raw := make([]byte, SysSampleEventSize)
+	binary.LittleEndian.PutUint64(raw[0:8], 987654321)
+	binary.LittleEndian.PutUint64(raw[8:16], 42)
+	binary.LittleEndian.PutUint32(raw[16:20], 777)
+	binary.LittleEndian.PutUint32(raw[20:24], 1000)
+	binary.LittleEndian.PutUint32(raw[24:28], 0)
+	raw[28] = SysHookMprotect
+	raw[29] = 4
+	raw[30] = 200
+	copy(raw[32:48], "python3\x00junk")
+	for i := range 64 {
+		raw[48+i] = byte(int8(i % 128))
+	}
+
+	ev, err := DecodeSysSampleEvent(raw)
+	if err != nil {
+		t.Fatalf("DecodeSysSampleEvent: %v", err)
+	}
+	if ev.TimestampNS != 987654321 || ev.CgroupID != 42 || ev.TGID != 777 ||
+		ev.UID != 1000 || ev.EUID != 0 || ev.HookID != SysHookMprotect ||
+		ev.HookName != "mprotect" || ev.PredClass != 4 || ev.PredName != "fileless_exec" ||
+		ev.Confidence != 200 || ev.Comm != "python3" {
+		t.Fatalf("unexpected decoded sys sample event: %+v", ev)
+	}
+	if ev.Features[0] != 0 || ev.Features[63] != 63 {
+		t.Fatalf("unexpected features: %v", ev.Features)
+	}
+}
+
+func TestSysEnforceModeNamesAndParse(t *testing.T) {
+	cases := []struct {
+		mode uint8
+		name string
+	}{
+		{SysEnforceAudit, "audit"},
+		{SysEnforceLSM, "lsm"},
+		{SysEnforceSigStop, "sigstop"},
+		{SysEnforceSigKill, "sigkill"},
+	}
+	for _, tc := range cases {
+		if got := SysEnforceModeName(tc.mode); got != tc.name {
+			t.Fatalf("SysEnforceModeName(%d) = %q, want %q", tc.mode, got, tc.name)
+		}
+		got, err := ParseSysEnforceMode(tc.name)
+		if err != nil || got != tc.mode {
+			t.Fatalf("ParseSysEnforceMode(%q) = (%d, %v), want (%d, nil)", tc.name, got, err, tc.mode)
+		}
+	}
+	if _, err := ParseSysEnforceMode("bogus"); err == nil {
+		t.Fatalf("expected error for unknown enforce mode")
+	}
+	if got := SysEnforceModeName(99); got != "unknown(99)" {
+		t.Fatalf("unknown enforce mode name = %q", got)
+	}
+}
+
+func TestSysHookAndActionNames(t *testing.T) {
+	if SysHookName(SysHookFork) != "fork" || SysHookName(SysHookExploitPrim) != "exploit_prim" {
+		t.Fatalf("unexpected hook names: %q %q", SysHookName(SysHookFork), SysHookName(SysHookExploitPrim))
+	}
+	if SysHookName(0) != "unknown(0)" || SysHookName(17) != "unknown(17)" {
+		t.Fatalf("unexpected unknown hook names: %q %q", SysHookName(0), SysHookName(17))
+	}
+	if SysActionName(SysActAuditAllow) != "audit_allow" ||
+		SysActionName(SysActAuditAlert) != "audit_alert" ||
+		SysActionName(SysActLSMDeny) != "lsm_deny" ||
+		SysActionName(SysActSigStop) != "sig_stop" ||
+		SysActionName(SysActSigKill) != "sig_kill" {
+		t.Fatalf("unexpected action names: %q %q %q %q %q",
+			SysActionName(1), SysActionName(2), SysActionName(3), SysActionName(4), SysActionName(5))
+	}
+	if SysActionName(0) != "unknown(0)" {
+		t.Fatalf("unknown action name = %q", SysActionName(0))
+	}
+	if SysClassName(0) != "benign_sys" || SysClassName(7) != "cred_exfil_shell" || SysClassName(8) != "unknown" {
+		t.Fatalf("unexpected class names: %q %q %q", SysClassName(0), SysClassName(7), SysClassName(8))
+	}
+}

@@ -38,6 +38,7 @@ const (
 var (
 	V1ClassNames     = nn.ClassNames
 	V2ClassNames     = nn.V2ClassNames
+	SysClassNames    = nn.SysClassNames
 	SwarmActionNames = nn.SwarmActionNames
 )
 
@@ -56,6 +57,7 @@ type (
 	FloatV2Weights   = nn.FloatV2Weights
 	QuantizeV2Report = nn.QuantizeV2Report
 	FlowSampleState  = nn.FlowSampleState
+	SysSampleState   = nn.SysSampleState
 
 	DatasetOptions     = nn.DatasetOptions
 	Scaler             = nn.Scaler
@@ -166,6 +168,28 @@ func EncodeLatentIntent(action uint8, seed int64, jitterStd float64) [V2InDim]in
 // produced by bpf/xdp_v2.c v2_flow_to_features().
 func FlowStateToFeatures(fs FlowSampleState) [V2InDim]int8 {
 	return nn.FlowStateToFeatures(fs)
+}
+
+// SysStateToFeatures converts live sys process state into the exact 64-D int8 vector
+// produced by bpf/sys_core.h sys_proc_to_features().
+func SysStateToFeatures(ps SysSampleState, triggerHook uint8) [V2InDim]int8 {
+	return nn.SysStateToFeatures(ps, triggerHook)
+}
+
+// TrainV2SysModel trains a 3-layer residual GELU MLP on the exact 64-feature
+// distribution emitted by bpf/sys_core.h sys_proc_to_features().
+func TrainV2SysModel(seed int64, epochs int) (V2Model, V2TrainReport, error) {
+	return nn.TrainV2SysModel(seed, epochs)
+}
+
+// WriteSysSamplesCSV atomically writes labeled v2 sys samples as CSV (f0..f63,label).
+func WriteSysSamplesCSV(path string, samples []V2Sample) error {
+	return nn.WriteSysSamplesCSV(path, samples)
+}
+
+// WriteSysSamplesJSONL atomically writes labeled v2 sys samples as JSONL.
+func WriteSysSamplesJSONL(path string, samples []V2Sample) error {
+	return nn.WriteSysSamplesJSONL(path, samples)
 }
 
 // ExtractPcapFile extracts labeled 64-D v2 flow samples from a classic libpcap (.pcap) file
