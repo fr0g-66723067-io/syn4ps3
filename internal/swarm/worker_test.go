@@ -1,6 +1,8 @@
 package swarm
 
 import (
+	"context"
+	"encoding/binary"
 	"net"
 	"os"
 	"path/filepath"
@@ -8,9 +10,54 @@ import (
 	"testing"
 	"time"
 
+	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
+
+type stubRunner struct{}
+
+func (stubRunner) Stats() (wire.V2Stats, error) { return wire.V2Stats{}, nil }
+func (stubRunner) WatchSwarmEvents(ctx context.Context, handler func(wire.SwarmEvent) bool) error {
+	return nil
+}
+func (stubRunner) WatchFwdFallbacks(ctx context.Context, handler func(wire.FwdFallbackEvent) bool) error {
+	return nil
+}
+func (stubRunner) LoadPluginWithAdapt(slot uint32, moduleName string, param0, param1, adaptThresh, adaptStep uint32, extraParam ...uint32) error {
+	return nil
+}
+func (stubRunner) UnloadPlugin(slot uint32) error                       { return nil }
+func (stubRunner) ConfigurePluginAdapt(slot, thresh, step uint32) error { return nil }
+func (stubRunner) PluginTelemetry(modelID uint8) ([]wire.PluginSlotTelemetry, wire.ModelRuntimeState, error) {
+	return nil, wire.ModelRuntimeState{}, nil
+}
+func (stubRunner) ApplyMicroUpdate(modelID, neuron uint8, w3Delta [nn.V2H2Dim]int8, b3Delta int32, newConfThreshold uint8) (uint32, uint8, error) {
+	return 0, 0, nil
+}
+func (stubRunner) ExportModelRaw(modelID uint8) ([]byte, error)              { return nil, nil }
+func (stubRunner) HotSwapModelRaw(modelID uint8, raw []byte) (uint32, error) { return 0, nil }
+
+func testSysModel() nn.V2Model {
+	var m nn.V2Model
+	m.W1[2][3] = -7
+	m.W1[31][63] = 127
+	m.B1[5] = 123456
+	m.B1[31] = -654321
+	m.W2[4][7] = 42
+	m.W2[15][31] = -128
+	m.B2[3] = -98765
+	m.B2[15] = 4321
+	m.W3[6][9] = -128
+	m.W3[7][15] = 99
+	m.B3[2] = 777
+	m.B3[7] = -1234
+	m.Shift1 = 7
+	m.Shift2 = 9
+	m.Shift3 = 11
+	m.Flags = nn.V2FlagGELULUT | nn.V2FlagResidual
+	return m
+}
 
 func TestWorkerSandboxAndPrimitives(t *testing.T) {
 	dir := t.TempDir()
@@ -173,5 +220,196 @@ func TestWorkerSandboxSymlinkDotAndLimits(t *testing.T) {
 	resOn := w.Execute(wire.SwarmEvent{TaskSeq: 14, PredClass: nn.SwarmActSysMetrics})
 	if resOn.Status != wire.SwarmStatusOK || resOn.DataLen != 20 {
 		t.Fatalf("SysMetrics(on) failed: status=%d len=%d", resOn.Status, resOn.DataLen)
+	}
+}
+
+func TestWorkerSysModelHotSwapBlob(t *testing.T) {
+	k0, k1, _ := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	want := testSysModel()
+	raw, err := encodeV2ModelRaw(want)
+	if err != nil {
+		t.Fatalf("encodeV2ModelRaw: %v", err)
+	}
+	if len(raw) != synbpf.V2ModelRawSize {
+		t.Fatalf("raw length = %d, want %d", len(raw), synbpf.V2ModelRawSize)
+	}
+	got, err := decodeV2ModelRaw(raw)
+	if err != nil {
+		t.Fatalf("decodeV2ModelRaw: %v", err)
+	}
+	if got != want {
+		t.Fatalf("decodeV2ModelRaw mismatch")
+	}
+
+	type call struct {
+		pinDir string
+		model  uint8
+		got    nn.V2Model
+	}
+	calls := make([]call, 0, 1)
+	w, err := NewWorkerWithConfig(WorkerConfig{
+		NodeID:    "sys-node",
+		RootDir:   t.TempDir(),
+		K0:        k0,
+		K1:        k1,
+		SysPinDir: "/tmp/custom-sys-pin",
+		SysHotSwapFn: func(pinDir string, modelID uint8, m nn.V2Model) (uint32, error) {
+			calls = append(calls, call{pinDir, modelID, m})
+			return 1, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerWithConfig: %v", err)
+	}
+	defer w.Close()
+
+	if err := w.handleIncomingBlob("sys_model-2.bin", wire.BlobKindSysModel, 2, raw); err != nil {
+		t.Fatalf("handleIncomingBlob sys_model: %v", err)
+	}
+	if len(calls) != 1 || calls[0].pinDir != "/tmp/custom-sys-pin" || calls[0].model != 2 || calls[0].got != want {
+		t.Fatalf("unexpected sysHotSwap call: %+v", calls)
+	}
+
+	// Default SysPinDir must be used when unset.
+	wDef, err := NewWorkerWithConfig(WorkerConfig{
+		NodeID:  "sys-node-def",
+		RootDir: t.TempDir(),
+		K0:      k0,
+		K1:      k1,
+		SysHotSwapFn: func(pinDir string, modelID uint8, m nn.V2Model) (uint32, error) {
+			calls = append(calls, call{pinDir, modelID, m})
+			return 0, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerWithConfig default: %v", err)
+	}
+	defer wDef.Close()
+	if err := wDef.handleIncomingBlob("sys_model-0.bin", wire.BlobKindSysModel, 0, raw); err != nil {
+		t.Fatalf("default handleIncomingBlob: %v", err)
+	}
+	if len(calls) != 2 || calls[1].pinDir != DefaultSysPinDir {
+		t.Fatalf("expected default SysPinDir %q, got %+v", DefaultSysPinDir, calls)
+	}
+
+	// Invalid length and out-of-range shift must be rejected without invoking hot-swap.
+	if err := w.handleIncomingBlob("bad.bin", wire.BlobKindSysModel, 0, raw[:100]); err == nil {
+		t.Fatal("short sys_model accepted")
+	}
+	badShift := append([]byte(nil), raw...)
+	binary.LittleEndian.PutUint32(badShift[synbpf.V2ModelRawSize-16:synbpf.V2ModelRawSize-12], nn.V2MaxShift+1)
+	if err := w.handleIncomingBlob("bad-shift.bin", wire.BlobKindSysModel, 0, badShift); err == nil {
+		t.Fatal("corrupt shift sys_model accepted")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("hot-swap invoked for invalid data: %d calls", len(calls))
+	}
+}
+
+func TestWorkerBlobSyncSysModelEndToEnd(t *testing.T) {
+	k0, k1, _ := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	addrs := allocDistinctUDPAddrs(t, 2)
+	peers := []PeerSyncEndpoint{{ID: "n1", Addr: addrs[0]}, {ID: "n2", Addr: addrs[1]}}
+	want := testSysModel()
+	wantRaw, err := encodeV2ModelRaw(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type capture struct {
+		modelID uint8
+		model   nn.V2Model
+		pinDir  string
+	}
+	recvCh := make(chan capture, 4)
+	recvDir := t.TempDir()
+	recv, err := NewWorkerWithConfig(WorkerConfig{
+		NodeID:     "n2",
+		RootDir:    recvDir,
+		Runner:     stubRunner{},
+		K0:         k0,
+		K1:         k1,
+		SyncListen: addrs[1],
+		Peers:      peers,
+		SysPinDir:  "/tmp/sys-pin-e2e",
+		SysHotSwapFn: func(pinDir string, modelID uint8, m nn.V2Model) (uint32, error) {
+			recvCh <- capture{modelID, m, pinDir}
+			return 1, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("recv worker: %v", err)
+	}
+	defer recv.Close()
+
+	sendDir := t.TempDir()
+	if err := want.SaveJSON(filepath.Join(sendDir, "sys.json")); err != nil {
+		t.Fatalf("SaveJSON: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(sendDir, "sys.bin"), wantRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	send, err := NewWorkerWithConfig(WorkerConfig{
+		NodeID:     "n1",
+		RootDir:    sendDir,
+		Runner:     stubRunner{},
+		K0:         k0,
+		K1:         k1,
+		SyncListen: addrs[0],
+		Peers:      peers,
+	})
+	if err != nil {
+		t.Fatalf("send worker: %v", err)
+	}
+	defer send.Close()
+
+	// JSON model file -> 2,928-byte raw broadcast to live peer.
+	op, err := wire.EncodeBinaryOperand([]byte("sys_model:sys.json"), []byte{2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := send.Execute(wire.SwarmEvent{TaskSeq: 1, PredClass: nn.SwarmActNetPolicy, Subop: wire.SwarmSubopBlobSync, Operand: op})
+	if res.Status != wire.SwarmStatusOK {
+		t.Fatalf("blob_sync sys_model JSON failed: status=%d data=%q", res.Status, string(res.Data[:res.DataLen]))
+	}
+	ack := string(res.Data[:res.DataLen])
+	if !strings.Contains(ack, "kind=2") || !strings.Contains(ack, "bytes=2928") || !strings.Contains(ack, "acked=1") {
+		t.Fatalf("unexpected ack: %q", ack)
+	}
+	select {
+	case got := <-recvCh:
+		if got.modelID != 2 || got.model != want || got.pinDir != "/tmp/sys-pin-e2e" {
+			t.Fatalf("receiver hot-swap mismatch: modelID=%d pinDir=%q", got.modelID, got.pinDir)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for JSON sys_model hot-swap")
+	}
+
+	// Raw 2,928-byte binary model file must also work.
+	opRaw, err := wire.EncodeBinaryOperand([]byte("sys_model:sys.bin"), []byte{1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = send.Execute(wire.SwarmEvent{TaskSeq: 2, PredClass: nn.SwarmActNetPolicy, Subop: wire.SwarmSubopBlobSync, Operand: opRaw})
+	if res.Status != wire.SwarmStatusOK {
+		t.Fatalf("blob_sync sys_model raw failed: status=%d data=%q", res.Status, string(res.Data[:res.DataLen]))
+	}
+	select {
+	case got := <-recvCh:
+		if got.modelID != 1 || got.model != want {
+			t.Fatalf("receiver raw hot-swap mismatch: modelID=%d", got.modelID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for raw sys_model hot-swap")
+	}
+
+	// Sandbox escape path must be refused.
+	opEsc, err := wire.EncodeBinaryOperand([]byte("sys_model:../escape.json"), []byte{0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = send.Execute(wire.SwarmEvent{TaskSeq: 3, PredClass: nn.SwarmActNetPolicy, Subop: wire.SwarmSubopBlobSync, Operand: opEsc})
+	if res.Status != wire.SwarmStatusSandbox {
+		t.Fatalf("expected SwarmStatusSandbox for escape, got %d", res.Status)
 	}
 }
