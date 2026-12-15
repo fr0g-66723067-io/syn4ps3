@@ -166,6 +166,7 @@ type sysv2Tier1Objects struct {
 	SysAllowCommMap   *ebpf.Map `ebpf:"sys_allow_comm_map"`
 	SysAllowInodeMap  *ebpf.Map `ebpf:"sys_allow_inode_map"`
 	SysAllowPidMap    *ebpf.Map `ebpf:"sys_allow_pid_map"`
+	SysCgPolicyMap    *ebpf.Map `ebpf:"sys_cg_policy_map"`
 	SysCgroupMap      *ebpf.Map `ebpf:"sys_cgroup_map"`
 	SysCtrlMap        *ebpf.Map `ebpf:"sys_ctrl_map"`
 	SysEventsRb       *ebpf.Map `ebpf:"sys_events_rb"`
@@ -225,6 +226,7 @@ func (o *sysv2Objects) assignTier1(t sysv2Tier1Objects) {
 	o.SysAllowCommMap = t.SysAllowCommMap
 	o.SysAllowInodeMap = t.SysAllowInodeMap
 	o.SysAllowPidMap = t.SysAllowPidMap
+	o.SysCgPolicyMap = t.SysCgPolicyMap
 	o.SysCgroupMap = t.SysCgroupMap
 	o.SysCtrlMap = t.SysCtrlMap
 	o.SysEventsRb = t.SysEventsRb
@@ -801,6 +803,7 @@ func pinSysMaps(m sysv2Maps, pinDir string) error {
 		sysv2MapSysAllowCommMap:   m.SysAllowCommMap,
 		sysv2MapSysAllowInodeMap:  m.SysAllowInodeMap,
 		sysv2MapSysCgroupMap:      m.SysCgroupMap,
+		sysv2MapSysCgPolicyMap:    m.SysCgPolicyMap,
 		sysv2MapSysStatsMap:       m.SysStatsMap,
 		sysv2MapSysSuspectPeerMap: m.SysSuspectPeerMap,
 		sysv2MapSysEventsRb:       m.SysEventsRb,
@@ -828,6 +831,7 @@ func unpinSysMaps(pinDir string) {
 		sysv2MapSysAllowCommMap,
 		sysv2MapSysAllowInodeMap,
 		sysv2MapSysCgroupMap,
+		sysv2MapSysCgPolicyMap,
 		sysv2MapSysStatsMap,
 		sysv2MapSysSuspectPeerMap,
 		sysv2MapSysEventsRb,
@@ -1302,6 +1306,107 @@ func ListSuspectPeersPinned(sysPinDir string) ([]SysSuspectPeerEntry, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].IP < out[j].IP })
 	return out, nil
+}
+
+func cgroupPolicyToBPF(pol SysCgroupPolicy) sysv2SysCgroupPolicy {
+	return sysv2SysCgroupPolicy{
+		PolicyMask:    pol.PolicyMask,
+		EnforceMode:   pol.EnforceMode,
+		ModelId:       pol.ModelID,
+		ConfThreshold: pol.ConfThreshold,
+		Flags:         pol.Flags,
+	}
+}
+
+func cgroupPolicyFromBPF(b sysv2SysCgroupPolicy) SysCgroupPolicy {
+	return SysCgroupPolicy{
+		PolicyMask:    b.PolicyMask,
+		EnforceMode:   b.EnforceMode,
+		ModelID:       b.ModelId,
+		ConfThreshold: b.ConfThreshold,
+		Flags:         b.Flags,
+	}
+}
+
+// SetCgroupPolicyPinned inserts or replaces a per-cgroup policy entry in the
+// pinned sys_cg_policy_map.
+func SetCgroupPolicyPinned(pinDir string, cgroupID uint64, pol SysCgroupPolicy) error {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, sysv2MapSysCgPolicyMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned sys_cg_policy_map: %w", err)
+	}
+	defer m.Close()
+	k := cgroupID
+	v := cgroupPolicyToBPF(pol)
+	if err := m.Update(&k, &v, ebpf.UpdateAny); err != nil {
+		return fmt.Errorf("update sys_cg_policy_map for cgroup %d: %w", cgroupID, err)
+	}
+	return nil
+}
+
+// RemoveCgroupPolicyPinned deletes a cgroup from the pinned sys_cg_policy_map.
+func RemoveCgroupPolicyPinned(pinDir string, cgroupID uint64) error {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, sysv2MapSysCgPolicyMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned sys_cg_policy_map: %w", err)
+	}
+	defer m.Close()
+	k := cgroupID
+	if err := m.Delete(&k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("delete sys_cg_policy_map for cgroup %d: %w", cgroupID, err)
+	}
+	return nil
+}
+
+// ListCgroupPoliciesPinned enumerates all entries in the pinned
+// sys_cg_policy_map, sorted by cgroup ID.
+func ListCgroupPoliciesPinned(pinDir string) ([]SysCgroupPolicyEntry, error) {
+	m, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, sysv2MapSysCgPolicyMap), nil)
+	if err != nil {
+		return nil, fmt.Errorf("open pinned sys_cg_policy_map: %w", err)
+	}
+	defer m.Close()
+	var out []SysCgroupPolicyEntry
+	var key uint64
+	var val sysv2SysCgroupPolicy
+	it := m.Iterate()
+	for it.Next(&key, &val) {
+		out = append(out, SysCgroupPolicyEntry{
+			CgroupID: key,
+			Policy:   cgroupPolicyFromBPF(val),
+		})
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("iterate sys_cg_policy_map: %w", err)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CgroupID < out[j].CgroupID })
+	return out, nil
+}
+
+// LoadSysModelSlotPinned writes model m into both slot entries of sys_model_map
+// for modelID (0..SysMaxModels-1), matching the active/inactive slot lookup in
+// bpf/sys_v2.c so per-cgroup routing to modelID works immediately.
+func LoadSysModelSlotPinned(pinDir string, modelID uint8, m nn.V2Model) error {
+	if int(modelID) >= SysMaxModels {
+		return fmt.Errorf("sys model_id %d out of range [0..%d]", modelID, SysMaxModels-1)
+	}
+	if err := m.Validate(); err != nil {
+		return err
+	}
+	mm, err := ebpf.LoadPinnedMap(filepath.Join(pinDir, sysv2MapSysModelMap), nil)
+	if err != nil {
+		return fmt.Errorf("open pinned sys_model_map: %w", err)
+	}
+	defer mm.Close()
+	mid := uint32(modelID)
+	bm := sysModelToBPF(m)
+	for slot := uint32(0); slot < 2; slot++ {
+		idx := mid*2 + slot
+		if err := mm.Update(&idx, &bm, ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("write sys_model_map[%d]: %w", idx, err)
+		}
+	}
+	return nil
 }
 
 func xdpFlowKeyFromAddr(ip netip.Addr) (xdpv2V2FlowKey, error) {

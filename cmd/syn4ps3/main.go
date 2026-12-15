@@ -128,6 +128,8 @@ func run(args []string) int {
 		err = cmdSysSign(args[1:])
 	case "sys-verify-sig":
 		err = cmdSysVerifySig(args[1:])
+	case "sys-cg-policy":
+		err = cmdSysCgPolicy(args[1:])
 	case "swarm-node":
 		err = cmdSwarmNode(args[1:])
 	case "swarm-exec":
@@ -204,6 +206,7 @@ sys Host/Kernel-Event Engine (64->32->16->8 CO-RE tracepoint/fentry/LSM):
   sys-keygen     Generate an Ed25519 keypair for signed sys_model SYNS envelopes
   sys-sign       Sign a sys model (2,928-byte raw payload) into a SYNS envelope
   sys-verify-sig Verify a SYNS signed sys model envelope and print its SHA-256
+  sys-cg-policy  Manage per-cgroup multi-model sys policies (list|set|remove, --load-model)
 
 Swarm & MCP:
   swarm-node     Run an XDP-backed sandboxed swarm worker + KVMesh node

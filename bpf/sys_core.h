@@ -19,6 +19,18 @@
 #define SYS_PROC_MAX_ENTRIES    16384
 #define SYS_ALLOW_MAX_ENTRIES   1024
 #define SYS_ALLOW_COMM_MAX      256
+#define SYS_CG_POLICY_MAX_ENTRIES 1024
+#define SYS_CG_POLICY_FLAG_ACTIVE (1U << 0)
+
+struct sys_cgroup_policy {
+    __u32 policy_mask;
+    __u8  enforce_mode;
+    __u8  model_id;
+    __u8  conf_threshold;
+    __u8  flags;
+};
+_Static_assert(sizeof(struct sys_cgroup_policy) == 8,
+               "sys_cgroup_policy must be 8 bytes");
 
 #define SYS_COMM_LEN            16
 #define SYS_PATH_HINT_LEN       32

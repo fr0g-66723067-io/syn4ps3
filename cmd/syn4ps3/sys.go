@@ -641,14 +641,126 @@ func printSysEventJSON(enc *json.Encoder, ev synbpf.SysEvent) error {
 }
 
 func printSysEventJSONWithWorkload(enc *json.Encoder, ev synbpf.SysEvent, meta *sysmeta.WorkloadMeta) error {
-	if meta == nil {
+	return printSysEventJSONRich(enc, ev, meta, nil, false)
+}
+
+// printSysEventJSONRich encodes ev as JSON, optionally attaching workload
+// metadata and/or process-tree lineage.
+func printSysEventJSONRich(enc *json.Encoder, ev synbpf.SysEvent, meta *sysmeta.WorkloadMeta, lineage []sysmeta.ProcessAncestor, includeLineage bool) error {
+	if meta == nil && !includeLineage {
 		return enc.Encode(ev)
+	}
+	if includeLineage {
+		rec := struct {
+			synbpf.SysEvent
+			Workload *sysmeta.WorkloadMeta     `json:"workload,omitempty"`
+			Lineage  []sysmeta.ProcessAncestor `json:"lineage,omitempty"`
+		}{SysEvent: ev, Workload: meta, Lineage: lineage}
+		return enc.Encode(rec)
 	}
 	rec := struct {
 		synbpf.SysEvent
 		Workload *sysmeta.WorkloadMeta `json:"workload,omitempty"`
 	}{SysEvent: ev, Workload: meta}
 	return enc.Encode(rec)
+}
+
+// sysModelSlotFlags collects repeatable --model-slot <id>=<path> flags.
+type sysModelSlotFlags []string
+
+func (s *sysModelSlotFlags) String() string { return strings.Join(*s, ",") }
+
+func (s *sysModelSlotFlags) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func parseSysModelSlotSpecs(specs []string) ([]struct {
+	id   uint8
+	path string
+}, error) {
+	out := make([]struct {
+		id   uint8
+		path string
+	}, 0, len(specs))
+	seen := make(map[uint8]bool, len(specs))
+	for _, raw := range specs {
+		entry := strings.TrimSpace(raw)
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 || eq == len(entry)-1 {
+			return nil, fmt.Errorf("invalid --model-slot %q (want <id>=<path>)", raw)
+		}
+		id, err := strconv.ParseUint(strings.TrimSpace(entry[:eq]), 10, 8)
+		if err != nil {
+			return nil, fmt.Errorf("invalid --model-slot id in %q: %w", raw, err)
+		}
+		if id == 0 || id >= uint64(synbpf.SysMaxModels) {
+			return nil, fmt.Errorf("--model-slot id %d out of range [1..%d]", id, synbpf.SysMaxModels-1)
+		}
+		if seen[uint8(id)] {
+			return nil, fmt.Errorf("duplicate --model-slot id %d", id)
+		}
+		seen[uint8(id)] = true
+		out = append(out, struct {
+			id   uint8
+			path string
+		}{id: uint8(id), path: strings.TrimSpace(entry[eq+1:])})
+	}
+	return out, nil
+}
+
+func parseSysAlertFormat(s string) (string, error) {
+	switch s {
+	case "json", "ocsf", "ecs":
+		return s, nil
+	default:
+		return "", fmt.Errorf("unsupported --alert-format %q (use json, ocsf, or ecs)", s)
+	}
+}
+
+// buildSysAlertInput assembles the OCSF/ECS AlertInput for a sys event.
+func buildSysAlertInput(ev synbpf.SysEvent, node string, meta *sysmeta.WorkloadMeta, withLineage bool) sysmeta.AlertInput {
+	var lineage []sysmeta.ProcessAncestor
+	if withLineage {
+		lineage = sysmeta.ResolveProcessLineage(ev.PID, 6)
+	}
+	return sysmeta.AlertInput{
+		Timestamp:      time.Unix(0, int64(ev.TimestampNS)),
+		Node:           node,
+		TGID:           ev.TGID,
+		PID:            ev.PID,
+		PPID:           ev.PPID,
+		UID:            ev.UID,
+		EUID:           ev.EUID,
+		Comm:           ev.Comm,
+		PathHint:       ev.PathHint,
+		HookName:       ev.HookName,
+		ActionName:     ev.ActionName,
+		PredClass:      ev.PredName,
+		ModelID:        ev.ModelID,
+		ActiveSlot:     ev.ActiveSlot,
+		Confidence:     ev.Confidence,
+		EnforceApplied: ev.EnforceApplied != 0,
+		PeerIP:         ev.PeerIP,
+		PeerPort:       ev.PeerPort,
+		CgroupID:       ev.CgroupID,
+		Workload:       meta,
+		Lineage:        lineage,
+	}
+}
+
+// encodeSysAlertEvent renders ev in the selected alert format.
+func encodeSysAlertEvent(enc *json.Encoder, format string, ev synbpf.SysEvent, node string, meta *sysmeta.WorkloadMeta, withLineage bool) error {
+	switch format {
+	case "ocsf", "ecs":
+		in := buildSysAlertInput(ev, node, meta, withLineage)
+		if format == "ocsf" {
+			return enc.Encode(sysmeta.FormatOCSFDetectionFinding(in))
+		}
+		return enc.Encode(sysmeta.FormatECSAlert(in))
+	default:
+		return printSysEventJSONRich(enc, ev, meta, nil, false)
+	}
 }
 
 // decodeV2ModelRawCmd decodes the exact 2,928-byte little-endian v2_model layout.
@@ -751,22 +863,22 @@ func encodeV2ModelRawCmd(m nn.V2Model) ([]byte, error) {
 // envelope signed by that Ed25519 public key (fail-closed). It returns the
 // decoded model, the SHA-256 digest of the inner payload, and whether the
 // envelope was signed.
-func loadSysModelFile(path, pubPathOrHex string) (nn.V2Model, string, bool, error) {
+func loadSysModelFile(path, pubPathOrHex string, minEpoch uint64) (nn.V2Model, string, bool, uint64, error) {
 	var pub ed25519.PublicKey
 	if strings.TrimSpace(pubPathOrHex) != "" {
 		var err error
 		pub, err = nn.LoadEd25519PublicKey(pubPathOrHex)
 		if err != nil {
-			return nn.V2Model{}, "", false, fmt.Errorf("load sys model pubkey: %w", err)
+			return nn.V2Model{}, "", false, 0, fmt.Errorf("load sys model pubkey: %w", err)
 		}
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nn.V2Model{}, "", false, fmt.Errorf("read sys model %s: %w", path, err)
+		return nn.V2Model{}, "", false, 0, fmt.Errorf("read sys model %s: %w", path, err)
 	}
-	payload, signed, sha, err := nn.UnwrapSysModelPayload(data, pub)
+	payload, signed, epoch, sha, err := nn.UnwrapSysModelPayloadWithEpoch(data, pub, minEpoch)
 	if err != nil {
-		return nn.V2Model{}, "", false, err
+		return nn.V2Model{}, "", false, 0, err
 	}
 	var m nn.V2Model
 	trimmed := bytes.TrimSpace(payload)
@@ -774,7 +886,7 @@ func loadSysModelFile(path, pubPathOrHex string) (nn.V2Model, string, bool, erro
 		m, err = decodeV2ModelRawCmd(payload)
 	} else if strings.HasPrefix(string(trimmed), "{") {
 		if jsonErr := json.Unmarshal(payload, &m); jsonErr != nil {
-			return nn.V2Model{}, "", false, fmt.Errorf("decode sys model %s: %w", path, jsonErr)
+			return nn.V2Model{}, "", false, 0, fmt.Errorf("decode sys model %s: %w", path, jsonErr)
 		}
 		err = m.Validate()
 	} else {
@@ -784,9 +896,9 @@ func loadSysModelFile(path, pubPathOrHex string) (nn.V2Model, string, bool, erro
 		}
 	}
 	if err != nil {
-		return nn.V2Model{}, "", false, fmt.Errorf("validate sys model %s: %w", path, err)
+		return nn.V2Model{}, "", false, 0, fmt.Errorf("validate sys model %s: %w", path, err)
 	}
-	return m, sha, signed, nil
+	return m, sha, signed, epoch, nil
 }
 
 func formatSysEventLine(ev synbpf.SysEvent) string {
@@ -821,8 +933,22 @@ func cmdSysServe(args []string) error {
 	nodeName := fs.String("node-name", "", "node label for Prometheus metrics (default hostname)")
 	xdpPinDir := fs.String("xdp-pin-dir", "", "optional pinned XDP v2 dir for bidirectional sys<->XDP quarantine")
 	asJSON := fs.Bool("json", false, "output NDJSON events")
+	alertFormat := fs.String("alert-format", "json", "alert output format: json, ocsf, or ecs")
+	lineage := fs.Bool("lineage", false, "include process-tree lineage in alert output (auto-enabled for ocsf/ecs)")
+	minEpoch := fs.Uint64("min-epoch", 0, "minimum accepted SYNS v2 anti-rollback epoch for the sys model")
+	var modelSlotSpecs sysModelSlotFlags
+	fs.Var(&modelSlotSpecs, "model-slot", "additional model slot <id>=<path> (id 1..3; repeatable)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	format, err := parseSysAlertFormat(*alertFormat)
+	if err != nil {
+		return errUsage("%v", err)
+	}
+	withLineage := *lineage || format != "json"
+	slots, err := parseSysModelSlotSpecs(modelSlotSpecs)
+	if err != nil {
+		return errUsage("%v", err)
 	}
 	mode, enforceStr, err := parseSysEnforceCLI(*enforce)
 	if err != nil {
@@ -866,9 +992,18 @@ func cmdSysServe(args []string) error {
 		}
 	}
 
-	model, modelSHA, modelSigned, err := loadSysModelFile(*weights, *sysModelPubkey)
+	model, modelSHA, modelSigned, modelEpoch, err := loadSysModelFile(*weights, *sysModelPubkey, *minEpoch)
 	if err != nil {
 		return err
+	}
+	models := map[uint8]nn.V2Model{0: model}
+	for _, slot := range slots {
+		sm, sha, _, _, serr := loadSysModelFile(slot.path, *sysModelPubkey, *minEpoch)
+		if serr != nil {
+			return fmt.Errorf("--model-slot %d: %w", slot.id, serr)
+		}
+		models[slot.id] = sm
+		fmt.Printf("loaded sys model slot=%d path=%s model_sha256=%s\n", slot.id, slot.path, sha)
 	}
 	ctrl := synbpf.SysCtrl{
 		PolicyMask:    mask,
@@ -887,7 +1022,7 @@ func cmdSysServe(args []string) error {
 	useFastFilter := *fastFilter && !*auditAll && !*recordFeatures
 	runner, err := synbpf.LoadAndAttachSys(synbpf.SysLoadOptions{
 		PinDir:       *pinDir,
-		Models:       map[uint8]nn.V2Model{0: model},
+		Models:       models,
 		Ctrl:         ctrl,
 		EnableLSM:    !*noLSM,
 		RequireLSM:   mode == synbpf.SysEnforceLSM,
@@ -943,9 +1078,9 @@ func cmdSysServe(args []string) error {
 
 	resolver := sysmeta.NewResolver(*cgroupRoot, *k8sPodMeta, 5*time.Second)
 
-	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d allow_inodes=%d pin_dir=%s fast_filter=%v model_sha256=%s model_signed=%v\n",
+	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d allow_inodes=%d pin_dir=%s fast_filter=%v model_sha256=%s model_signed=%v model_epoch=%d model_slots=%d alert_format=%s lineage=%v\n",
 		enforceStr, runner.LSMAttached(), mask, *confThreshold, *evalStride, scopeID,
-		len(allowPIDs), len(allowCgroups), len(allowComms), len(allowInodes), *pinDir, useFastFilter, modelSHA, modelSigned)
+		len(allowPIDs), len(allowCgroups), len(allowComms), len(allowInodes), *pinDir, useFastFilter, modelSHA, modelSigned, modelEpoch, len(models), format, withLineage)
 	if *xdpPinDir != "" {
 		fmt.Printf("xdp escalation enabled: pin_dir=%s bump=8 quarantine_ttl=%s\n", *xdpPinDir, *quarantineTTL)
 	}
@@ -1036,7 +1171,7 @@ func cmdSysServe(args []string) error {
 	}
 
 	watchReloadSignal(ctx, func() {
-		m, sha, _, merr := loadSysModelFile(*weights, *sysModelPubkey)
+		m, sha, _, _, merr := loadSysModelFile(*weights, *sysModelPubkey, *minEpoch)
 		if merr != nil {
 			fmt.Fprintf(os.Stderr, "SIGHUP sys model reload failed: %v\n", merr)
 			return
@@ -1079,7 +1214,7 @@ func cmdSysServe(args []string) error {
 				}
 			}
 		}
-		if *asJSON {
+		if *asJSON || format != "json" {
 			var meta *sysmeta.WorkloadMeta
 			if resolver != nil {
 				if m, ok := resolver.Resolve(ev.CgroupID); ok {
@@ -1087,8 +1222,17 @@ func cmdSysServe(args []string) error {
 					meta = &mm
 				}
 			}
-			if err := printSysEventJSONWithWorkload(enc, ev, meta); err != nil {
-				fmt.Fprintf(os.Stderr, "encode sys event: %v\n", err)
+			if format == "json" {
+				var lineageEntries []sysmeta.ProcessAncestor
+				if withLineage {
+					lineageEntries = sysmeta.ResolveProcessLineage(ev.PID, 6)
+				}
+				if err := printSysEventJSONRich(enc, ev, meta, lineageEntries, withLineage); err != nil {
+					fmt.Fprintf(os.Stderr, "encode sys event: %v\n", err)
+					return false
+				}
+			} else if err := encodeSysAlertEvent(enc, format, ev, node, meta, true); err != nil {
+				fmt.Fprintf(os.Stderr, "encode sys alert: %v\n", err)
 				return false
 			}
 		} else {
@@ -1201,22 +1345,48 @@ func cmdSysWatch(args []string) error {
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_sys", "bpffs pin directory")
 	count := fs.Int("count", 0, "stop after receiving N events (0 = stream until SIGINT)")
 	asJSON := fs.Bool("json", true, "output NDJSON events")
+	alertFormat := fs.String("alert-format", "json", "alert output format: json, ocsf, or ecs")
+	lineage := fs.Bool("lineage", false, "include process-tree lineage in alert output (auto-enabled for ocsf/ecs)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *count < 0 {
 		return errUsage("--count must be >= 0")
 	}
+	format, err := parseSysAlertFormat(*alertFormat)
+	if err != nil {
+		return errUsage("%v", err)
+	}
+	withLineage := *lineage || format != "json"
+	node, _ := os.Hostname()
+	resolver := sysmeta.NewResolver("", "", 5*time.Second)
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
 	enc := json.NewEncoder(os.Stdout)
 	seen := 0
 	var writeErr error
-	err := synbpf.WatchSysEvents(ctx, *pinDir, func(ev synbpf.SysEvent) bool {
+	err = synbpf.WatchSysEvents(ctx, *pinDir, func(ev synbpf.SysEvent) bool {
 		seen++
-		if *asJSON {
-			if werr := enc.Encode(ev); werr != nil {
+		if *asJSON || format != "json" {
+			var meta *sysmeta.WorkloadMeta
+			if resolver != nil {
+				if m, ok := resolver.Resolve(ev.CgroupID); ok {
+					mm := m
+					meta = &mm
+				}
+			}
+			var werr error
+			if format == "json" {
+				var lineageEntries []sysmeta.ProcessAncestor
+				if withLineage {
+					lineageEntries = sysmeta.ResolveProcessLineage(ev.PID, 6)
+				}
+				werr = printSysEventJSONRich(enc, ev, meta, lineageEntries, withLineage)
+			} else {
+				werr = encodeSysAlertEvent(enc, format, ev, node, meta, true)
+			}
+			if werr != nil {
 				writeErr = werr
 				return false
 			}
@@ -1315,6 +1485,7 @@ func cmdSysSwap(args []string) error {
 	modelID := fs.Uint("model-id", 0, "target sys model_id (0..3)")
 	weightsPath := fs.String("weights", "", "path to new sys model JSON/raw/SYNS (required)")
 	sysModelPubkey := fs.String("sys-model-pubkey", "", "optional Ed25519 public key (path or hex) enforcing fail-closed SYNS verification")
+	minEpoch := fs.Uint64("min-epoch", 0, "minimum accepted SYNS v2 anti-rollback epoch")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := parseFlags(fs, args); err != nil {
 		return err
@@ -1325,7 +1496,7 @@ func cmdSysSwap(args []string) error {
 	if *modelID >= synbpf.SysMaxModels {
 		return errUsage("--model-id %d out of range [0..%d]", *modelID, synbpf.SysMaxModels-1)
 	}
-	model, _, _, err := loadSysModelFile(*weightsPath, *sysModelPubkey)
+	model, _, _, _, err := loadSysModelFile(*weightsPath, *sysModelPubkey, *minEpoch)
 	if err != nil {
 		return err
 	}
@@ -1802,13 +1973,14 @@ func cmdSysSign(args []string) error {
 	modelPath := fs.String("model", "", "path to input sys model JSON/raw/SYNS (required)")
 	key := fs.String("key", "", "Ed25519 private key file path or hex (required)")
 	outPath := fs.String("out", "", "output path for signed SYNS envelope (required)")
+	epoch := fs.Uint64("epoch", 0, "anti-rollback epoch for SYNS v2 envelope (0 = v1 envelope)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if strings.TrimSpace(*modelPath) == "" || strings.TrimSpace(*key) == "" || strings.TrimSpace(*outPath) == "" {
 		return errUsage("sys-sign requires --model, --key, and --out")
 	}
-	m, _, _, err := loadSysModelFile(*modelPath, "")
+	m, _, _, _, err := loadSysModelFile(*modelPath, "", 0)
 	if err != nil {
 		return err
 	}
@@ -1820,7 +1992,12 @@ func cmdSysSign(args []string) error {
 	if err != nil {
 		return err
 	}
-	env, err := nn.SignSysModelRaw(raw, priv)
+	var env []byte
+	if *epoch > 0 {
+		env, err = nn.SignSysModelRawWithEpoch(raw, priv, *epoch)
+	} else {
+		env, err = nn.SignSysModelRaw(raw, priv)
+	}
 	if err != nil {
 		return err
 	}
@@ -1828,7 +2005,7 @@ func cmdSysSign(args []string) error {
 		return fmt.Errorf("write signed sys model %s: %w", *outPath, err)
 	}
 	sha := nn.SHA256Hex(raw)
-	fmt.Printf("signed sys model: out=%s bytes=%d model_sha256=%s\n", *outPath, len(env), sha)
+	fmt.Printf("signed sys model: out=%s bytes=%d epoch=%d model_sha256=%s\n", *outPath, len(env), *epoch, sha)
 	return nil
 }
 
@@ -1836,6 +2013,7 @@ func cmdSysVerifySig(args []string) error {
 	fs := flag.NewFlagSet("sys-verify-sig", flag.ContinueOnError)
 	inPath := fs.String("in", "", "path to signed SYNS sys model file (required)")
 	pubkey := fs.String("pubkey", "", "Ed25519 public key file path or hex (required)")
+	minEpoch := fs.Uint64("min-epoch", 0, "minimum accepted SYNS v2 anti-rollback epoch")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
@@ -1850,7 +2028,7 @@ func cmdSysVerifySig(args []string) error {
 	if err != nil {
 		return fmt.Errorf("read signed sys model %s: %w", *inPath, err)
 	}
-	payload, err := nn.VerifySysModelEnvelope(data, pub)
+	payload, epoch, err := nn.VerifySysModelEnvelopeWithEpoch(data, pub, *minEpoch)
 	if err != nil {
 		return err
 	}
@@ -1860,6 +2038,151 @@ func cmdSysVerifySig(args []string) error {
 	if _, err := decodeV2ModelRawCmd(payload); err != nil {
 		return fmt.Errorf("signed sys model payload invalid: %w", err)
 	}
-	fmt.Printf("verified SYNS envelope: in=%s model_sha256=%s\n", *inPath, nn.SHA256Hex(payload))
+	fmt.Printf("verified SYNS envelope: in=%s epoch=%d model_sha256=%s\n", *inPath, epoch, nn.SHA256Hex(payload))
+	return nil
+}
+
+func cmdSysCgPolicy(args []string) error {
+	fs := flag.NewFlagSet("sys-cg-policy", flag.ContinueOnError)
+	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_sys", "bpffs pin directory")
+	cgroup := fs.String("cgroup", "", "cgroup v2 path or numeric cgroup ID")
+	modelID := fs.Uint("model-id", 0, "sys model_id for this cgroup (0..3)")
+	enforce := fs.String("enforce", "audit", "enforcement mode: audit, lsm, signal-stop, or signal-kill")
+	policyMask := fs.String("policy-mask", "0xFE", "bitmask of pred_class (0..7) subject to enforcement")
+	confThreshold := fs.Uint("conf-threshold", 220, "minimum Softmax confidence (0..255) for alert/enforcement")
+	remove := fs.Bool("remove", false, "remove the per-cgroup policy entry")
+	list := fs.Bool("list", false, "list all per-cgroup policy entries")
+	loadModel := fs.String("load-model", "", "optionally load a model into a pinned slot: <id>=<path>")
+	asJSON := fs.Bool("json", false, "output JSON")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *modelID >= synbpf.SysMaxModels {
+		return errUsage("--model-id %d out of range [0..%d]", *modelID, synbpf.SysMaxModels-1)
+	}
+	if *confThreshold > 255 {
+		return errUsage("--conf-threshold %d out of range [0..255]", *confThreshold)
+	}
+	if *list && *remove {
+		return errUsage("--list conflicts with --remove")
+	}
+	if *remove && strings.TrimSpace(*cgroup) == "" {
+		return errUsage("--remove requires --cgroup")
+	}
+	cgSpec := strings.TrimSpace(*cgroup)
+	if !*list && !*remove && cgSpec == "" && strings.TrimSpace(*loadModel) == "" {
+		return errUsage("sys-cg-policy requires --list, --remove, --cgroup, or --load-model")
+	}
+	mask, err := parseMask32CLI(*policyMask)
+	if err != nil {
+		return errUsage("--policy-mask: %v", err)
+	}
+	var mode uint8
+	enforceStr := ""
+	if !*list && !*remove && cgSpec != "" {
+		mode, enforceStr, err = parseSysEnforceCLI(*enforce)
+		if err != nil {
+			return errUsage("%v", err)
+		}
+	}
+	enc := json.NewEncoder(os.Stdout)
+	if *asJSON {
+		enc.SetIndent("", "  ")
+	}
+	if spec := strings.TrimSpace(*loadModel); spec != "" {
+		eq := strings.IndexByte(spec, '=')
+		if eq <= 0 || eq == len(spec)-1 {
+			return errUsage("--load-model must be <id>=<path>")
+		}
+		id, perr := strconv.ParseUint(strings.TrimSpace(spec[:eq]), 10, 8)
+		if perr != nil {
+			return errUsage("--load-model id: %v", perr)
+		}
+		if id >= uint64(synbpf.SysMaxModels) {
+			return errUsage("--load-model id %d out of range [0..%d]", id, synbpf.SysMaxModels-1)
+		}
+		m, sha, _, _, lerr := loadSysModelFile(strings.TrimSpace(spec[eq+1:]), "", 0)
+		if lerr != nil {
+			return lerr
+		}
+		if lerr := synbpf.LoadSysModelSlotPinned(*pinDir, uint8(id), m); lerr != nil {
+			return lerr
+		}
+		if *asJSON {
+			if err := enc.Encode(struct {
+				PinDir  string `json:"pin_dir"`
+				ModelID uint8  `json:"model_id"`
+				SHA256  string `json:"model_sha256"`
+			}{*pinDir, uint8(id), sha}); err != nil {
+				return err
+			}
+		} else {
+			fmt.Printf("loaded sys model_id=%d into pinned slot (model_sha256=%s)\n", id, sha)
+		}
+		if !*list && !*remove && cgSpec == "" {
+			return nil
+		}
+	}
+	if *list {
+		entries, lerr := synbpf.ListCgroupPoliciesPinned(*pinDir)
+		if lerr != nil {
+			return lerr
+		}
+		if *asJSON {
+			if entries == nil {
+				entries = []synbpf.SysCgroupPolicyEntry{}
+			}
+			return enc.Encode(entries)
+		}
+		if len(entries) == 0 {
+			fmt.Println("(no per-cgroup sys policies)")
+			return nil
+		}
+		for _, e := range entries {
+			fmt.Printf("cgroup=%d model_id=%d enforce=%s policy_mask=0x%x conf_threshold=%d flags=0x%x\n",
+				e.CgroupID, e.Policy.ModelID, synbpf.SysEnforceModeName(e.Policy.EnforceMode),
+				e.Policy.PolicyMask, e.Policy.ConfThreshold, e.Policy.Flags)
+		}
+		return nil
+	}
+	if cgSpec == "" {
+		return errUsage("--cgroup is required")
+	}
+	cgID, err := resolveCgroupSpec(cgSpec)
+	if err != nil {
+		return errUsage("--cgroup: %v", err)
+	}
+	if *remove {
+		if err := synbpf.RemoveCgroupPolicyPinned(*pinDir, cgID); err != nil {
+			return err
+		}
+		if *asJSON {
+			return enc.Encode(struct {
+				PinDir   string `json:"pin_dir"`
+				CgroupID uint64 `json:"cgroup_id"`
+				Removed  bool   `json:"removed"`
+			}{*pinDir, cgID, true})
+		}
+		fmt.Printf("removed per-cgroup sys policy cgroup_id=%d\n", cgID)
+		return nil
+	}
+	pol := synbpf.SysCgroupPolicy{
+		PolicyMask:    mask,
+		EnforceMode:   mode,
+		ModelID:       uint8(*modelID),
+		ConfThreshold: uint8(*confThreshold),
+	}
+	if err := synbpf.SetCgroupPolicyPinned(*pinDir, cgID, pol); err != nil {
+		return err
+	}
+	if *asJSON {
+		return enc.Encode(struct {
+			PinDir   string                 `json:"pin_dir"`
+			CgroupID uint64                 `json:"cgroup_id"`
+			Policy   synbpf.SysCgroupPolicy `json:"policy"`
+		}{*pinDir, cgID, pol})
+	}
+	fmt.Printf("set per-cgroup sys policy cgroup_id=%d model_id=%d enforce=%s policy_mask=0x%x conf_threshold=%d\n",
+		cgID, pol.ModelID, enforceStr, pol.PolicyMask, pol.ConfThreshold)
 	return nil
 }

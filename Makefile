@@ -15,7 +15,7 @@ DIST ?= dist
 RELEASE_LDFLAGS ?= -s -w $(LDFLAGS)
 
 .PHONY: all vmlinux generate build train v2-train sys-train python-env check verify-static verify-kernel verify verify-arm64 \
-	test test-bpf test-sys test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
+	test test-bpf test-sys test-sys-redteam test-sys-swarm test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
 	bench-e2e bench-v2 bench-sys eval-sys-corpus test-all release-gate release-binaries verify-release release clean
 
 all: build
@@ -95,6 +95,12 @@ test-bpf:
 
 test-sys: build
 	sudo ./scripts/test_sys.sh
+
+test-sys-redteam: build
+	sudo ./scripts/test_sys_redteam.sh
+
+test-sys-swarm: build
+	sudo ./scripts/test_sys_swarm.sh
 
 test-e2e: build
 	sudo ./scripts/test_netns.sh

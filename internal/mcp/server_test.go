@@ -255,14 +255,14 @@ func TestMCPToolCatalogIncludesSysTools(t *testing.T) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		t.Fatal(err)
 	}
-	if len(parsed.Tools) != 19 {
-		t.Fatalf("expected 19 tools with AllowMutations, got %d", len(parsed.Tools))
+	if len(parsed.Tools) != 20 {
+		t.Fatalf("expected 20 tools with AllowMutations, got %d", len(parsed.Tools))
 	}
 	names := make(map[string]bool, len(parsed.Tools))
 	for _, tool := range parsed.Tools {
 		names[tool.Name] = true
 	}
-	for _, want := range []string{"sys_stats", "sys_procs", "sys_policy_set", "sys_allowlist", "sys_quarantine"} {
+	for _, want := range []string{"sys_stats", "sys_procs", "sys_policy_set", "sys_allowlist", "sys_quarantine", "sys_cg_policy"} {
 		if !names[want] {
 			t.Fatalf("missing tool %q in catalog", want)
 		}
@@ -275,7 +275,7 @@ func TestMCPToolCatalogIncludesSysTools(t *testing.T) {
 	if strings.Contains(string(roRaw), `"sys_policy_set"`) {
 		t.Fatalf("read-only tools/list must not advertise sys_policy_set: %s", roRaw)
 	}
-	if !strings.Contains(string(roRaw), `"sys_stats"`) || !strings.Contains(string(roRaw), `"sys_procs"`) || !strings.Contains(string(roRaw), `"sys_allowlist"`) || !strings.Contains(string(roRaw), `"sys_quarantine"`) {
+	if !strings.Contains(string(roRaw), `"sys_stats"`) || !strings.Contains(string(roRaw), `"sys_procs"`) || !strings.Contains(string(roRaw), `"sys_allowlist"`) || !strings.Contains(string(roRaw), `"sys_quarantine"`) || !strings.Contains(string(roRaw), `"sys_cg_policy"`) {
 		t.Fatalf("read-only tools/list missing sys read tools: %s", roRaw)
 	}
 }
@@ -883,5 +883,110 @@ func TestMCPSwarmBlobSyncSysModelKind(t *testing.T) {
 	})
 	if msg := toolIsError(t, r); !strings.Contains(msg, "allow-mutations") {
 		t.Fatalf("expected read-only denial for sys_model blob sync, got %q (%+v)", msg, r)
+	}
+}
+
+func TestMCPSysCGPolicy(t *testing.T) {
+	coord := newTestCoord(t)
+	var roAudit bytes.Buffer
+	ro := NewServerWithOptions(coord, ServerOptions{AuditLog: &roAudit})
+	var (
+		setCalls    []uint64
+		removeCalls []uint64
+		lastPol     bpf.SysCgroupPolicy
+	)
+	ro.sys.listCgroupPolicies = func(pinDir string) ([]bpf.SysCgroupPolicyEntry, error) {
+		return []bpf.SysCgroupPolicyEntry{{
+			CgroupID: 111,
+			Policy:   bpf.SysCgroupPolicy{PolicyMask: 0xFE, EnforceMode: bpf.SysEnforceAudit, ModelID: 2, ConfThreshold: 220},
+		}}, nil
+	}
+	ro.sys.setCgroupPolicy = func(pinDir string, cgroupID uint64, pol bpf.SysCgroupPolicy) error {
+		setCalls = append(setCalls, cgroupID)
+		lastPol = pol
+		return nil
+	}
+	ro.sys.removeCgroupPolicy = func(pinDir string, cgroupID uint64) error {
+		removeCalls = append(removeCalls, cgroupID)
+		return nil
+	}
+	ro.sys.resolveCgroupID = func(spec string) (uint64, error) {
+		switch spec {
+		case "/sys/fs/cgroup/demo":
+			return 222, nil
+		default:
+			return 111, nil
+		}
+	}
+
+	// list is read-only and allowed in default read-only mode.
+	r := callToolRPC(t, ro, 1, "sys_cg_policy", map[string]any{"op": "list"})
+	text := toolResultText(t, r)
+	if !strings.Contains(text, `"cgroup_id":111`) || !strings.Contains(text, `"model_id":2`) {
+		t.Fatalf("unexpected cgroup policy list result: %s", text)
+	}
+	if len(setCalls) != 0 || len(removeCalls) != 0 {
+		t.Fatalf("list must not mutate: set=%v remove=%v", setCalls, removeCalls)
+	}
+
+	// set/remove are blocked in read-only mode.
+	for i, args := range []map[string]any{
+		{"op": "set", "cgroup": "111", "model_id": 1},
+		{"op": "remove", "cgroup": "/sys/fs/cgroup/demo"},
+	} {
+		r = callToolRPC(t, ro, 2+i, "sys_cg_policy", args)
+		if msg := toolIsError(t, r); !strings.Contains(msg, "allow-mutations") {
+			t.Fatalf("expected read-only denial for %v, got %q (%+v)", args, msg, r)
+		}
+	}
+	if len(setCalls) != 0 || len(removeCalls) != 0 {
+		t.Fatalf("blocked ops must not mutate: set=%v remove=%v", setCalls, removeCalls)
+	}
+	if !strings.Contains(roAudit.String(), `"target":"sys_cg_policy"`) {
+		t.Fatalf("expected audit entries for sys_cg_policy calls, got: %s", roAudit.String())
+	}
+
+	// Allowed mutations dispatch to hooks.
+	var audit bytes.Buffer
+	mut := NewServerWithOptions(coord, ServerOptions{AllowMutations: true, AuditLog: &audit})
+	mut.sys.listCgroupPolicies = ro.sys.listCgroupPolicies
+	mut.sys.setCgroupPolicy = ro.sys.setCgroupPolicy
+	mut.sys.removeCgroupPolicy = ro.sys.removeCgroupPolicy
+	mut.sys.resolveCgroupID = ro.sys.resolveCgroupID
+
+	r = callToolRPC(t, mut, 10, "sys_cg_policy", map[string]any{
+		"op": "set", "cgroup": 111, "model_id": 3, "enforce": "signal-kill", "policy_mask": 0x0E, "conf_threshold": 200,
+	})
+	out := toolResultText(t, r)
+	if !strings.Contains(out, `"cgroup_id":111`) || !strings.Contains(out, `"model_id":3`) {
+		t.Fatalf("unexpected set result: %s", out)
+	}
+	if len(setCalls) != 1 || setCalls[0] != 111 {
+		t.Fatalf("unexpected set calls: %v", setCalls)
+	}
+	if lastPol.ModelID != 3 || lastPol.EnforceMode != bpf.SysEnforceSigKill || lastPol.PolicyMask != 0x0E || lastPol.ConfThreshold != 200 {
+		t.Fatalf("unexpected policy stored: %+v", lastPol)
+	}
+
+	r = callToolRPC(t, mut, 11, "sys_cg_policy", map[string]any{
+		"op": "remove", "cgroup": "/sys/fs/cgroup/demo",
+	})
+	toolResultText(t, r)
+	if len(removeCalls) != 1 || removeCalls[0] != 222 {
+		t.Fatalf("unexpected remove calls: %v", removeCalls)
+	}
+
+	// Validation errors.
+	for i, args := range []map[string]any{
+		{"op": "bogus"},
+		{"op": "set"},
+		{"op": "set", "cgroup": "111", "model_id": 4},
+		{"op": "set", "cgroup": "111", "conf_threshold": 300},
+		{"op": "set", "cgroup": "111", "enforce": "bogus"},
+	} {
+		r = callToolRPC(t, mut, 20+i, "sys_cg_policy", args)
+		if r.Error == nil || r.Error.Code != -32602 {
+			t.Fatalf("expected -32602 for %v, got %+v", args, r)
+		}
 	}
 }

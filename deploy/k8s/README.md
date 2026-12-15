@@ -2,27 +2,29 @@
 
 This pack deploys `syn4ps3 v2-serve` across Linux (`amd64` and `arm64`) Kubernetes nodes (`k3s`, EKS, GKE, kubeadm) using least-privilege capabilities (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_NET_RAW`) rather than `privileged: true`, a `scratch` static container image, Secret-mounted `0400` SipHash-2-4 keys, `/healthz` probes, and Prometheus `/metrics` scraping. The multi-arch `scratch` `Dockerfile` exposes `9110/tcp` and was live-verified via `docker build` + `docker run --cap-add BPF --cap-add PERFMON --cap-add SYS_ADMIN` with **37/37 CO-RE programs `verified=true`** and no `privileged: true`.
 
-It also ships [`daemonset-sys.yaml`](daemonset-sys.yaml), a dedicated DaemonSet (`syn4ps3-sys`) for the host & kernel-event guard (`sys-serve`), running alongside the XDP dataplane with the two-stage fast pre-filter (`--fast-filter=true`), optional Ed25519 `"SYNS"` model verification (`--sys-model-pubkey`), and Kubernetes/container cgroup workload enrichment (`--k8s-pod-meta`, `--cgroup-root`).
+It also ships [`daemonset-sys.yaml`](daemonset-sys.yaml), a dedicated DaemonSet (`syn4ps3-sys`, image `v0.7.0`) for the host & kernel-event guard (`sys-serve`), running alongside the XDP dataplane with the two-stage fast pre-filter (`--fast-filter=true`), optional Ed25519 `"SYNS"` v2 model verification and epoch anti-rollback (`--sys-model-pubkey`, `--min-epoch`), per-cgroup multi-model policy routing (`sys_cg_policy_map`), structured OCSF/ECS alerts with `/proc` lineage, and Kubernetes/container cgroup workload enrichment (`--k8s-pod-meta`, `--cgroup-root`).
+
+**Live GKE verification** (`v1.36.6-gke.1146000`, `Ubuntu 24.04.5 LTS`, kernel `6.8.0-1066-gke`, `containerd://2.3.7`, `privileged: false`): on Ubuntu containerd nodes, `appArmorProfile: { type: Unconfined }`, `seccompProfile: { type: Unconfined }`, `DAC_OVERRIDE`, `SYS_RESOURCE`, and the `/sys/kernel/tracing` hostPath mount are required for `/sys/fs/bpf` pinning and tracepoint attachment (codified in `daemonset-sys.yaml`). The live pod returned `/healthz` `HTTP 200` and `/metrics` scraped `1,563` live cluster events, `917` MLP evals, `455` fast-filter skips, `0` ringbuf drops, and `0` errors.
 
 ## 1. Pull or Build the Multi-Arch Container Image
 
 Tagged releases (`vX.Y.Z`) automatically publish signed SLSA-attested multi-arch (`linux/amd64`, `linux/arm64`) `scratch` images via `.github/workflows/container.yml`:
 
 ```bash
-docker pull ghcr.io/fr0g-66723067-io/syn4ps3:v0.5.0
+docker pull ghcr.io/fr0g-66723067-io/syn4ps3:v0.7.0
 ```
 
 Or build locally:
 
 ```bash
 # Single-arch local build
-docker build --build-arg VERSION=v0.5.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
+docker build --build-arg VERSION=v0.7.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
   -t syn4ps3:local .
 
 # Multi-arch buildx push to your registry (linux/amd64 + linux/arm64)
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=v0.5.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
-  -t <registry>/syn4ps3:v0.5.0 --push .
+  --build-arg VERSION=v0.7.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
+  -t <registry>/syn4ps3:v0.7.0 --push .
 ```
 
 ## 2. Create Namespace, Secret Key, and Model ConfigMaps
@@ -81,8 +83,9 @@ args:
 1. Deploy with `--enforce audit` and validate telemetry, dashboards (`syn4ps3-grafana-dashboard.json`), and alert noise.
 2. To enforce only on container workloads on the node, add `--scope-cgroup /sys/fs/cgroup/kubepods.slice` to the args and mount `/sys/fs/cgroup` read-write (for the scoped-cgroup configuration; the shipped audit manifest mounts it read-only). Keep `--enforce audit` until scoping is confirmed, then switch to `--enforce lsm`.
 3. The manifest requires `SYS_ADMIN` only because Linux requires it to attach BPF LSM trampolines (`/sys/kernel/security` mounted read-only). For a **tracepoint-only** deployment, add `--no-lsm` to args, remove `SYS_ADMIN` from `capabilities.add`, and drop the `securityfs` mount; `syn4ps3_sys_lsm_attached` will then report `0` (the `Syn4ps3SysLSMDetached` alert should be muted or excluded for nodes intentionally running `--no-lsm`). Note that `--no-lsm` conflicts with `--enforce lsm`, so tracepoint-only deployments must stay in `audit`, `signal-stop`, or `signal-kill` enforcement mode.
-4. **Workload enrichment**: mount a pod metadata JSON (nodes/pods map for the node) and pass `--k8s-pod-meta /etc/syn4ps3/pod-meta.json`; `internal/sysmeta` resolves each `cgroup_id` to `{runtime, namespace, pod_uid, pod_name, container_id, unit}` across systemd/cgroupfs kubepods, Docker, Podman, and systemd units, adding `"workload"` metadata to JSONL alerts.
-5. **Signed sys models and canary rollout**: generate an Ed25519 keypair with `syn4ps3 sys-keygen`, sign the model with `syn4ps3 sys-sign` into a 3,000-byte `"SYNS"` envelope (72-byte header + 2,928-byte model), and mount the public key with `--sys-model-pubkey=/etc/syn4ps3/sys-model.pub` (fail-closed). In the `syn4ps3-sys` ConfigMap/Secret use the signed `"SYNS"` file as `--weights`; `swarm-node` peers additionally support `--sys-model-privkey`, `--canary-window`, and `--canary-max-deny-spike` for automatic rollback if `syn4ps3_sys_lsm_deny_total` spikes after a hot-swap.
+4. **Workload enrichment, lineage & SIEM alerts**: mount a pod metadata JSON (nodes/pods map for the node) and pass `--k8s-pod-meta /etc/syn4ps3/pod-meta.json`; `internal/sysmeta` resolves each `cgroup_id` to `{runtime, namespace, pod_uid, pod_name, container_id, unit}` across systemd/cgroupfs kubepods, Docker, Podman, and systemd units, adding `"workload"` metadata to alerts. Pass `--alert-format ocsf` (OCSF v1.1.0 Detection Findings, `class_uid: 2004`) or `--alert-format ecs` (Elastic ECS 8.11) and `--lineage` to include process-tree ancestry from `/proc/<pid>/{stat,exe,cmdline}` (up to 6 ancestors).
+   - **Per-cgroup multi-model policy routing**: load additional host-event model slots with repeatable `--model-slot 1=/etc/syn4ps3/sys-model-alt.json` (slots `1..3`, `SYS_MAX_MODELS=4`), then route individual cgroups/pods via `syn4ps3 sys-cg-policy --cgroup <path-or-id> --model-id <0..3> --enforce <mode> --policy-mask <hex> --conf-threshold <0..255>` (or MCP `sys_cg_policy`). Entries live in `sys_cg_policy_map` (`BPF_MAP_TYPE_HASH`, 1024 entries, 8-byte policy record) and override global policy per cgroup.
+5. **Signed sys models, anti-rollback epoch and canary rollout**: generate an Ed25519 keypair with `syn4ps3 sys-keygen`, sign the model with `syn4ps3 sys-sign --epoch <N>` into an 80-byte `"SYNS"` v2 envelope (`magic + version=2 + reserved + uint64 LE epoch + 64-byte Ed25519 sig` over `header[0:16] || rawModel`), and mount the public key with `--sys-model-pubkey=/etc/syn4ps3/sys-model.pub` plus `--min-epoch <N>` (both fail-closed). In the `syn4ps3-sys` ConfigMap/Secret use the signed `"SYNS"` file as `--weights`; `swarm-node` peers additionally support `--sys-model-privkey`, `--sys-min-epoch`, `--sys-sign-epoch`, `--canary-window`, and `--canary-max-deny-spike` to reject older validly-signed replays (`SysReplayRejects()`) and automatically roll back if `syn4ps3_sys_lsm_deny_total` spikes after a hot-swap.
 
 ## 4. Zero-Downtime Key Rotation
 

@@ -576,3 +576,97 @@ func TestWorkerSysModelCanaryAutoRollback(t *testing.T) {
 		t.Fatalf("rollback did not invoke hot-swap with M1: %+v", last)
 	}
 }
+
+func TestWorkerSysModelAntiRollbackEpoch(t *testing.T) {
+	k0, k1, _ := wire.ParseHexKey128(wire.DefaultSipHashKeyHex)
+	pub, priv, err := nn.GenerateSysModelKeypair()
+	if err != nil {
+		t.Fatalf("GenerateSysModelKeypair: %v", err)
+	}
+	rawOf := func(salt byte) []byte {
+		m := testSysModel()
+		m.W1[0][0] = int8(salt)
+		raw, err := encodeV2ModelRaw(m)
+		if err != nil {
+			t.Fatalf("encodeV2ModelRaw: %v", err)
+		}
+		return raw
+	}
+	raw5, raw3, raw6 := rawOf(5), rawOf(3), rawOf(6)
+
+	env5, err := nn.SignSysModelRawWithEpoch(raw5, priv, 5)
+	if err != nil {
+		t.Fatalf("SignSysModelRawWithEpoch(5): %v", err)
+	}
+	env3, err := nn.SignSysModelRawWithEpoch(raw3, priv, 3)
+	if err != nil {
+		t.Fatalf("SignSysModelRawWithEpoch(3): %v", err)
+	}
+	env6, err := nn.SignSysModelRawWithEpoch(raw6, priv, 6)
+	if err != nil {
+		t.Fatalf("SignSysModelRawWithEpoch(6): %v", err)
+	}
+
+	var mu sync.Mutex
+	calls := 0
+	w, err := NewWorkerWithConfig(WorkerConfig{
+		NodeID:         "epoch-node",
+		RootDir:        t.TempDir(),
+		K0:             k0,
+		K1:             k1,
+		SysPinDir:      "/tmp/epoch-sys-pin",
+		SysModelPubKey: pub,
+		SysHotSwapFn: func(pinDir string, modelID uint8, got nn.V2Model) (uint32, error) {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+			return 1, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerWithConfig: %v", err)
+	}
+	defer w.Close()
+
+	// Epoch 5 swaps cleanly.
+	if err := w.handleIncomingBlob("sys_model-5.bin", wire.BlobKindSysModel, 1, env5); err != nil {
+		t.Fatalf("epoch 5 swap rejected: %v", err)
+	}
+	if got := w.ActiveSysModelEpoch(); got != 5 {
+		t.Fatalf("ActiveSysModelEpoch = %d, want 5", got)
+	}
+
+	// Replayed validly-signed epoch 3 must be rejected without swapping.
+	if err := w.handleIncomingBlob("sys_model-3.bin", wire.BlobKindSysModel, 1, env3); err == nil {
+		t.Fatal("replayed epoch 3 blob accepted")
+	}
+	if got := w.SysReplayRejects(); got != 1 {
+		t.Fatalf("SysReplayRejects = %d, want 1", got)
+	}
+	if got := w.ActiveSysModelEpoch(); got != 5 {
+		t.Fatalf("ActiveSysModelEpoch after replay = %d, want 5", got)
+	}
+	mu.Lock()
+	gotCalls := calls
+	mu.Unlock()
+	if gotCalls != 1 {
+		t.Fatalf("hot-swap calls after replay = %d, want 1", gotCalls)
+	}
+
+	// Epoch 6 swaps cleanly.
+	if err := w.handleIncomingBlob("sys_model-6.bin", wire.BlobKindSysModel, 1, env6); err != nil {
+		t.Fatalf("epoch 6 swap rejected: %v", err)
+	}
+	if got := w.ActiveSysModelEpoch(); got != 6 {
+		t.Fatalf("ActiveSysModelEpoch = %d, want 6", got)
+	}
+	mu.Lock()
+	gotCalls = calls
+	mu.Unlock()
+	if gotCalls != 2 {
+		t.Fatalf("hot-swap calls = %d, want 2", gotCalls)
+	}
+	if got := w.SysReplayRejects(); got != 1 {
+		t.Fatalf("SysReplayRejects after epoch 6 = %d, want 1", got)
+	}
+}

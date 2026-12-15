@@ -69,6 +69,8 @@ func cmdSwarmNode(args []string) error {
 	sysPinDir := fs.String("sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys", "pinned sys tracer map directory for distributed sys_model hot-swaps")
 	sysModelPubkey := fs.String("sys-model-pubkey", "", "optional Ed25519 public key (path or hex) enforcing fail-closed SYNS verification on incoming sys_model blobs")
 	sysModelPrivkey := fs.String("sys-model-privkey", "", "optional Ed25519 private key (path or hex) signing outgoing sys_model SYNS envelopes")
+	sysMinEpoch := fs.Uint64("sys-min-epoch", 0, "minimum accepted SYNS v2 anti-rollback epoch for incoming sys_model envelopes")
+	sysSignEpoch := fs.Uint64("sys-sign-epoch", 0, "epoch used to sign outgoing sys_model envelopes as SYNS v2 (0 = v1)")
 	canaryWindow := fs.Duration("canary-window", 0, "post-swap LSM deny-delta canary window (0 disables automatic rollback)")
 	canaryMaxDenySpike := fs.Uint64("canary-max-deny-spike", 5, "maximum tolerated LSMDeny increase during the canary window")
 	if err := parseFlags(fs, args); err != nil {
@@ -210,6 +212,8 @@ func cmdSwarmNode(args []string) error {
 		},
 		SysModelPubKey:        sysModelPub,
 		SysModelPrivKey:       sysModelPriv,
+		SysModelMinEpoch:      *sysMinEpoch,
+		SysModelSignEpoch:     *sysSignEpoch,
 		SysCanaryWindow:       *canaryWindow,
 		SysCanaryMaxDenySpike: *canaryMaxDenySpike,
 	})

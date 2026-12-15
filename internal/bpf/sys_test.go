@@ -58,6 +58,9 @@ func TestSysStructSizes(t *testing.T) {
 	if unsafe.Sizeof(sysv2SysSuspectPeer{}) != 16 {
 		t.Fatalf("sysv2SysSuspectPeer size = %d, want 16", unsafe.Sizeof(sysv2SysSuspectPeer{}))
 	}
+	if unsafe.Sizeof(SysCgroupPolicy{}) != 8 {
+		t.Fatalf("SysCgroupPolicy size = %d, want 8", unsafe.Sizeof(SysCgroupPolicy{}))
+	}
 	var st SysStats
 	st.FastFilterSkip = 1
 	st.XDPPeerTaint = 1

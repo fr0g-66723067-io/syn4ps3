@@ -225,6 +225,57 @@ in_cg bash -c 'set -e; find "$1" -type f >/dev/null; tar -cf "$2" -C "$1" .; gzi
 stop_recorder 0 "${WORK}/phase0.csv"
 
 # ---------------------------------------------------------------------------
+# Phase 1: priv_escalation (label=1)
+# ---------------------------------------------------------------------------
+# Runs as root inside the isolated cgroup. The parent drops its real/effective
+# UID/GID to 65534 while keeping saved-set 0, then forks children so each
+# child's ps->start_euid=65534 / start_caps=0; the children then escalate back
+# to UID 0, producing genuine cred_drift / setuid priv_escalation vectors.
+cat > "${WORK}/probe_privesc.c" <<'EOF'
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int main(void) {
+    const uid_t nobody = 65534;
+    const int rounds = 2;
+    const int children = 12;
+    const int loops = 3;
+    for (int r = 0; r < rounds; r++) {
+        if (setresgid(nobody, nobody, 0) != 0) return 1;
+        if (setresuid(nobody, nobody, 0) != 0) return 1;
+        for (int i = 0; i < children; i++) {
+            pid_t pid = fork();
+            if (pid < 0) return 1;
+            if (pid == 0) {
+                if (setresgid(0, 0, 0) != 0) _exit(1);
+                for (int k = 0; k < loops; k++) {
+                    if (k > 0) {
+                        if (setresuid(nobody, nobody, 0) != 0) _exit(1);
+                    }
+                    if (setresuid(0, 0, 0) != 0) _exit(1);
+                }
+                _exit(0);
+            }
+            if (waitpid(pid, NULL, 0) < 0) return 1;
+        }
+        if (setresgid(0, 0, 0) != 0) return 1;
+        if (setresuid(0, 0, 0) != 0) return 1;
+    }
+    return 0;
+}
+EOF
+"${CC}" -O2 -o "${WORK}/probe_privesc" "${WORK}/probe_privesc.c"
+
+echo "[phase 1] priv_escalation probe (label=1)..."
+start_recorder 1 "${WORK}/phase1.csv"
+in_cg "${WORK}/probe_privesc" || true
+stop_recorder 1 "${WORK}/phase1.csv"
+
+# ---------------------------------------------------------------------------
 # Phase 2: mem_corruption (label=2)
 # ---------------------------------------------------------------------------
 cat > "${WORK}/probe_mem.c" <<'EOF'
@@ -545,13 +596,14 @@ stop_recorder 7 "${WORK}/phase7.csv"
 HEADER="$(printf 'f%s,' $(seq 0 63))label"
 TMP_MERGE="${WORK}/merged.csv"
 printf '%s\n' "${HEADER}" > "${TMP_MERGE}"
-for f in "${WORK}"/phase0.csv "${WORK}"/phase2.csv "${WORK}"/phase3.csv "${WORK}"/phase4.csv "${WORK}"/phase5.csv "${WORK}"/phase6.csv "${WORK}"/phase7.csv; do
+for f in "${WORK}"/phase0.csv "${WORK}"/phase1.csv "${WORK}"/phase2.csv "${WORK}"/phase3.csv "${WORK}"/phase4.csv "${WORK}"/phase5.csv "${WORK}"/phase6.csv "${WORK}"/phase7.csv; do
     if [[ -f "${f}" ]]; then
         tail -n +2 "${f}" | awk -F',' '
         {
             lbl = $65
             if (lbl == 0) { print; next }
             keep = 0
+            if (lbl == 1 && ($1 > -40 || $2 > -40 || $3 > -40 || $4 > -40)) keep = 1
             if (lbl == 2 && ($17 > -40 || $18 > -40 || $20 > -40 || $25 > -40)) keep = 1
             if (lbl == 3 && $23 > -40) keep = 1
             if (lbl == 4 && ($21 > -40 || $14 > 0)) keep = 1
@@ -576,7 +628,7 @@ echo
 echo "=== Captured rows per class ==="
 printf '%-22s %8s\n' "class" "rows"
 printf '%-22s %8s\n' "----------------------" "--------"
-for spec in "0:benign_sys" "2:mem_corruption" "3:code_injection" "4:fileless_exec" "5:container_escape" "6:kernel_tamper" "7:cred_exfil_shell"; do
+for spec in "0:benign_sys" "1:priv_escalation" "2:mem_corruption" "3:code_injection" "4:fileless_exec" "5:container_escape" "6:kernel_tamper" "7:cred_exfil_shell"; do
     label="${spec%%:*}"
     name="${spec##*:}"
     rows="$(awk -F',' -v l="${label}" 'NR>1 && $65==l {c++} END {print c+0}' "${OUT_CSV}")"

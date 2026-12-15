@@ -213,6 +213,16 @@ func RemoveSuspectPeerPinned(sysPinDir string, ip netip.Addr) error { return Err
 func ListSuspectPeersPinned(sysPinDir string) ([]SysSuspectPeerEntry, error) {
 	return nil, ErrLinuxOnly
 }
+func SetCgroupPolicyPinned(pinDir string, cgroupID uint64, pol SysCgroupPolicy) error {
+	return ErrLinuxOnly
+}
+func RemoveCgroupPolicyPinned(pinDir string, cgroupID uint64) error { return ErrLinuxOnly }
+func ListCgroupPoliciesPinned(pinDir string) ([]SysCgroupPolicyEntry, error) {
+	return nil, ErrLinuxOnly
+}
+func LoadSysModelSlotPinned(pinDir string, modelID uint8, m nn.V2Model) error {
+	return ErrLinuxOnly
+}
 func UnquarantineXDPPeerPinned(xdpPinDir string, ip netip.Addr) error {
 	return ErrLinuxOnly
 }

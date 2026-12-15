@@ -17,6 +17,9 @@ const (
 	SysAllowMaxEntries = 1024
 	SysAllowCommMax    = 256
 
+	SysCGPolicyMaxEntries = 1024
+	SysCGPolicyFlagActive = 1
+
 	SysEventSize       = 128
 	SysSampleEventSize = 128
 	SysProcStateSize   = 208
@@ -284,6 +287,21 @@ type SysSuspectPeerEntry struct {
 	Score     uint32 `json:"score"`
 	Hits      uint32 `json:"hits"`
 	ExpiresNS uint64 `json:"expires_ns"`
+}
+
+// SysCgroupPolicy mirrors struct sys_cgroup_policy in sys_cg_policy_map.
+type SysCgroupPolicy struct {
+	PolicyMask    uint32 `json:"policy_mask"`
+	EnforceMode   uint8  `json:"enforce_mode"`
+	ModelID       uint8  `json:"model_id"`
+	ConfThreshold uint8  `json:"conf_threshold"`
+	Flags         uint8  `json:"flags"`
+}
+
+// SysCgroupPolicyEntry is a listed entry from sys_cg_policy_map.
+type SysCgroupPolicyEntry struct {
+	CgroupID uint64          `json:"cgroup_id"`
+	Policy   SysCgroupPolicy `json:"policy"`
 }
 
 // XDPQuarantineEntry is a DROP-verdict flow from a pinned v2_flow_map.

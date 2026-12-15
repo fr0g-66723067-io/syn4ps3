@@ -185,6 +185,7 @@ func TestSysFlagParsingAndValidation(t *testing.T) {
 		"sys-train", "sys-serve", "sys-record", "sys-watch", "sys-procs",
 		"sys-stats", "sys-swap", "sys-policy", "sys-allowlist",
 		"sys-quarantine", "sys-keygen", "sys-sign", "sys-verify-sig",
+		"sys-cg-policy",
 	} {
 		t.Run("help_"+cmd, func(t *testing.T) {
 			if got := run([]string{cmd, "-h"}); got != 0 {
@@ -313,5 +314,69 @@ func TestSysKeygenSignVerifyRoundTrip(t *testing.T) {
 	}
 	if rc := run([]string{"sys-verify-sig", "--in", signedPath, "--pubkey", otherPub}); rc != 1 {
 		t.Fatalf("sys-verify-sig wrong pubkey rc=%d, want 1", rc)
+	}
+}
+
+func TestSysSignVerifyEpochAndCgPolicyValidation(t *testing.T) {
+	tmp := t.TempDir()
+	modelPath := filepath.Join(tmp, "sys_model.json")
+	if rc := run([]string{"sys-train", "--epochs", "1", "--seed", "2027", "--out-weights", modelPath}); rc != 0 {
+		t.Fatalf("sys-train rc=%d", rc)
+	}
+	privPath := filepath.Join(tmp, "sys_priv.hex")
+	pubPath := filepath.Join(tmp, "sys_pub.hex")
+	if rc := run([]string{"sys-keygen", "--out-priv", privPath, "--out-pub", pubPath}); rc != 0 {
+		t.Fatalf("sys-keygen rc=%d", rc)
+	}
+	signedPath := filepath.Join(tmp, "sys_model_v2.syns")
+	signOut := captureStdout(t, func() {
+		if rc := run([]string{"sys-sign", "--model", modelPath, "--key", privPath, "--out", signedPath, "--epoch", "5"}); rc != 0 {
+			t.Fatalf("sys-sign --epoch 5 rc=%d", rc)
+		}
+	})
+	if !strings.Contains(signOut, "epoch=5") {
+		t.Fatalf("sys-sign output missing epoch=5: %s", signOut)
+	}
+	sigData, err := os.ReadFile(signedPath)
+	if err != nil {
+		t.Fatalf("read signed model: %v", err)
+	}
+	if len(sigData) != nn.SysModelSignedV2HeaderBytes+2928 {
+		t.Fatalf("v2 signed envelope size = %d, want %d", len(sigData), nn.SysModelSignedV2HeaderBytes+2928)
+	}
+
+	verifyOut := captureStdout(t, func() {
+		if rc := run([]string{"sys-verify-sig", "--in", signedPath, "--pubkey", pubPath, "--min-epoch", "5"}); rc != 0 {
+			t.Fatalf("sys-verify-sig --min-epoch 5 rc=%d", rc)
+		}
+	})
+	if !strings.Contains(verifyOut, "epoch=5") {
+		t.Fatalf("sys-verify-sig output missing epoch=5: %s", verifyOut)
+	}
+	if rc := run([]string{"sys-verify-sig", "--in", signedPath, "--pubkey", pubPath, "--min-epoch", "6"}); rc != 1 {
+		t.Fatalf("sys-verify-sig --min-epoch 6 rc=%d, want 1", rc)
+	}
+
+	// sys-cg-policy flag validation.
+	for _, tc := range []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"no_action", []string{"sys-cg-policy"}, 2},
+		{"remove_no_cgroup", []string{"sys-cg-policy", "--remove"}, 2},
+		{"list_and_remove", []string{"sys-cg-policy", "--list", "--remove", "--cgroup", "1"}, 2},
+		{"bad_model_id", []string{"sys-cg-policy", "--cgroup", "1", "--model-id", "4"}, 2},
+		{"bad_conf_threshold", []string{"sys-cg-policy", "--cgroup", "1", "--conf-threshold", "300"}, 2},
+		{"bad_enforce", []string{"sys-cg-policy", "--cgroup", "1", "--enforce", "bogus"}, 2},
+		{"bad_policy_mask", []string{"sys-cg-policy", "--cgroup", "1", "--policy-mask", "xyz"}, 2},
+		{"bad_load_model", []string{"sys-cg-policy", "--load-model", "bad"}, 2},
+		{"bad_load_model_id", []string{"sys-cg-policy", "--load-model", "4=" + modelPath}, 2},
+	} {
+		t.Run("cg_policy_"+tc.name, func(t *testing.T) {
+			if got := run(tc.args); got != tc.want {
+				t.Fatalf("run(%v) = %d, want %d", tc.args, got, tc.want)
+			}
+		})
 	}
 }

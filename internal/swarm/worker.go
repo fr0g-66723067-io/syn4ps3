@@ -64,18 +64,22 @@ type Worker struct {
 	sysHotSwapFn          func(pinDir string, modelID uint8, model nn.V2Model) (uint32, error)
 	sysModelPubKey        ed25519.PublicKey
 	sysModelPrivKey       ed25519.PrivateKey
+	sysModelSignEpoch     uint64
 	sysCanaryWindow       time.Duration
 	sysCanaryMaxDenySpike uint64
 	sysReadStatsFn        func(pinDir string) (SysCanaryStats, error)
 	sysModelFallbackPath  string
 
-	sysSwapMu         sync.Mutex
-	sysModelMu        sync.RWMutex
-	activeSysModel    *nn.V2Model
-	activeSysModelSHA string
-	sysModelGen       atomic.Uint64
-	canaryRollbacks   atomic.Uint64
-	sysSigRejects     atomic.Uint64
+	sysSwapMu           sync.Mutex
+	sysModelMu          sync.RWMutex
+	activeSysModel      *nn.V2Model
+	activeSysModelSHA   string
+	sysModelGen         atomic.Uint64
+	canaryRollbacks     atomic.Uint64
+	sysSigRejects       atomic.Uint64
+	sysReplayRejects    atomic.Uint64
+	activeSysModelEpoch atomic.Uint64
+	minAcceptedEpoch    atomic.Uint64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -111,6 +115,12 @@ type WorkerConfig struct {
 	// SysModelPrivKey, when non-nil, signs outgoing 2,928-byte sys_model payloads
 	// in a SYNS envelope before broadcasting over SYNK.
 	SysModelPrivKey ed25519.PrivateKey
+	// SysModelMinEpoch is the minimum accepted anti-rollback epoch for signed
+	// SYNS v2 sys_model envelopes. Zero accepts v1 envelopes as epoch 0.
+	SysModelMinEpoch uint64
+	// SysModelSignEpoch, when > 0 along with SysModelPrivKey, signs outgoing
+	// sys_model payloads as SYNS v2 envelopes carrying this epoch.
+	SysModelSignEpoch uint64
 	// SysCanaryWindow, when > 0, watches LSM deny deltas for this duration after
 	// a sys_model hot-swap and automatically rolls back to the previous model on a spike.
 	SysCanaryWindow time.Duration
@@ -188,6 +198,7 @@ func NewWorkerWithConfig(cfg WorkerConfig) (*Worker, error) {
 		sysHotSwapFn:          cfg.SysHotSwapFn,
 		sysModelPubKey:        cfg.SysModelPubKey,
 		sysModelPrivKey:       cfg.SysModelPrivKey,
+		sysModelSignEpoch:     cfg.SysModelSignEpoch,
 		sysCanaryWindow:       cfg.SysCanaryWindow,
 		sysCanaryMaxDenySpike: cfg.SysCanaryMaxDenySpike,
 		sysReadStatsFn:        cfg.SysReadStatsFn,
@@ -199,6 +210,7 @@ func NewWorkerWithConfig(cfg WorkerConfig) (*Worker, error) {
 	if w.sysHotSwapFn == nil {
 		log.Printf("swarm worker %s: SysHotSwapFn not configured; sys_model blobs will be ignored", cfg.NodeID)
 	}
+	w.minAcceptedEpoch.Store(cfg.SysModelMinEpoch)
 	mesh.SetBlobHandler(w.handleIncomingBlob)
 	return w, nil
 }
@@ -354,6 +366,9 @@ func (w *Worker) loadSysModelRaw(data []byte) ([]byte, error) {
 		}
 	}
 	if len(w.sysModelPrivKey) > 0 {
+		if w.sysModelSignEpoch > 0 {
+			return nn.SignSysModelRawWithEpoch(raw, w.sysModelPrivKey, w.sysModelSignEpoch)
+		}
 		return nn.SignSysModelRaw(raw, w.sysModelPrivKey)
 	}
 	return raw, nil
@@ -374,9 +389,14 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 		return nil
 
 	case wire.BlobKindSysModel:
-		payload, _, _, err := nn.UnwrapSysModelPayload(data, w.sysModelPubKey)
+		floor := w.minAcceptedEpoch.Load()
+		payload, _, epoch, _, err := nn.UnwrapSysModelPayloadWithEpoch(data, w.sysModelPubKey, floor)
 		if err != nil {
-			w.sysSigRejects.Add(1)
+			if errors.Is(err, nn.ErrSysModelEpochRollback) {
+				w.sysReplayRejects.Add(1)
+			} else {
+				w.sysSigRejects.Add(1)
+			}
 			log.Printf("swarm worker %s: rejecting sys_model blob %q: %v", w.nodeID, name, err)
 			return fmt.Errorf("sys_model signature verification failed: %w", err)
 		}
@@ -403,7 +423,16 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 				haveBefore = true
 			}
 		}
+		// Re-check the anti-rollback floor under the swap lock in case a newer
+		// epoch landed while this blob was being verified.
+		if curFloor := w.minAcceptedEpoch.Load(); epoch < curFloor {
+			w.sysSwapMu.Unlock()
+			w.sysReplayRejects.Add(1)
+			log.Printf("swarm worker %s: rejecting sys_model blob %q: epoch %d < floor %d", w.nodeID, name, epoch, curFloor)
+			return fmt.Errorf("sys_model epoch rollback: epoch %d < minEpoch %d", epoch, curFloor)
+		}
 		prevModel, prevSHA := w.sysModelState()
+		prevEpoch := w.activeSysModelEpoch.Load()
 		nextSlot, err := swapFn(pinDir, modelID, m)
 		if err != nil {
 			w.sysSwapMu.Unlock()
@@ -416,9 +445,13 @@ func (w *Worker) handleIncomingBlob(name string, kind, modelID uint8, data []byt
 		w.activeSysModel = &mCopy
 		w.activeSysModelSHA = newSHA
 		w.sysModelMu.Unlock()
+		if epoch > 0 {
+			w.activeSysModelEpoch.Store(epoch)
+			w.raiseMinAcceptedEpoch(epoch)
+		}
 		w.sysSwapMu.Unlock()
 		if w.sysCanaryWindow > 0 && haveBefore {
-			go w.watchSysCanary(pinDir, modelID, swapFn, readStats, before, prevModel, prevSHA, gen)
+			go w.watchSysCanary(pinDir, modelID, swapFn, readStats, before, prevModel, prevSHA, gen, prevEpoch, epoch)
 		}
 		sum := sha256.Sum256(payload)
 		w.mesh.Put(shortKVKey(fmt.Sprintf("blob:sys_model:%s:%d", w.nodeID, modelID)),
@@ -467,6 +500,32 @@ func (w *Worker) SysSigRejects() uint64 {
 	return w.sysSigRejects.Load()
 }
 
+// SysReplayRejects returns the number of incoming sys_model blobs rejected for
+// anti-rollback epoch violations (replayed or stale epochs).
+func (w *Worker) SysReplayRejects() uint64 {
+	return w.sysReplayRejects.Load()
+}
+
+// ActiveSysModelEpoch returns the anti-rollback epoch of the currently active
+// signed sys_model (0 for v1 or unsigned models).
+func (w *Worker) ActiveSysModelEpoch() uint64 {
+	return w.activeSysModelEpoch.Load()
+}
+
+// raiseMinAcceptedEpoch monotonically raises the accepted epoch floor to at
+// least epoch.
+func (w *Worker) raiseMinAcceptedEpoch(epoch uint64) {
+	for {
+		cur := w.minAcceptedEpoch.Load()
+		if cur >= epoch {
+			return
+		}
+		if w.minAcceptedEpoch.CompareAndSwap(cur, epoch) {
+			return
+		}
+	}
+}
+
 // watchSysCanary monitors LSMDeny growth after a sys_model hot-swap and rolls back
 // to the previous model on a spike beyond SysCanaryMaxDenySpike.
 func (w *Worker) watchSysCanary(
@@ -478,6 +537,8 @@ func (w *Worker) watchSysCanary(
 	prevModel *nn.V2Model,
 	prevSHA string,
 	gen uint64,
+	prevEpoch uint64,
+	newEpoch uint64,
 ) {
 	timer := time.NewTimer(w.sysCanaryWindow)
 	defer timer.Stop()
@@ -534,6 +595,11 @@ func (w *Worker) watchSysCanary(
 	w.activeSysModel = &pm
 	w.activeSysModelSHA = prevSHA
 	w.sysModelMu.Unlock()
+	w.activeSysModelEpoch.Store(prevEpoch)
+	// Keep the bad epoch from immediately re-applying after rollback.
+	if newEpoch > 0 {
+		w.raiseMinAcceptedEpoch(newEpoch + 1)
+	}
 	w.sysModelGen.Add(1)
 	w.sysSwapMu.Unlock()
 	w.canaryRollbacks.Add(1)
