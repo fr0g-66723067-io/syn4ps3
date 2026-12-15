@@ -17,6 +17,7 @@ OUT_CSV="${OUT_CSV:-/tmp/syn4ps3-real-corpus.csv}"
 CG="/sys/fs/cgroup/syn4ps3_corpus_$$"
 WORK="$(mktemp -d /tmp/syn4ps3-corpus.XXXXXX)"
 chmod 0700 "${WORK}"
+PIN_BASE="/sys/fs/bpf/syn4ps3_corpus_$$"
 REC_PID=""
 REC_PIN=""
 TOTAL_ROWS=0
@@ -32,6 +33,7 @@ cleanup() {
     fi
     REC_PID=""
     [[ -n "${REC_PIN}" ]] && rm -rf "${REC_PIN}" 2>/dev/null || true
+    rm -rf "${PIN_BASE}" 2>/dev/null || true
     if [[ -d "${CG}" ]]; then
         local pids
         pids="$(cat "${CG}/cgroup.procs" 2>/dev/null || true)"
@@ -68,7 +70,7 @@ in_cg() {
 
 start_recorder() {
     local label="$1" out="$2"
-    REC_PIN="${WORK}/pin_label${label}"
+    REC_PIN="${PIN_BASE}/pin_label${label}"
     rm -rf "${REC_PIN}"
     mkdir -p "${REC_PIN}"
     "${BIN}" sys-record \
@@ -80,14 +82,25 @@ start_recorder() {
         --max-samples 500 \
         --pin-dir "${REC_PIN}" > "${WORK}/rec_label${label}.log" 2>&1 &
     REC_PID=$!
-    # Wait briefly for attach and verify the recorder is alive.
-    for _ in $(seq 1 50); do
+    # Wait up to 15s for the pinned sys_samples_rb map to appear, failing if
+    # the recorder exits early; then let WatchSamples become active.
+    local ready=0
+    for _ in $(seq 1 150); do
         if ! kill -0 "${REC_PID}" 2>/dev/null; then
             cat "${WORK}/rec_label${label}.log" >&2 || true
             fail "sys-record (label=${label}) exited before probes ran"
         fi
+        if [[ -e "${REC_PIN}/sys_samples_rb" ]]; then
+            ready=1
+            break
+        fi
         sleep 0.1
     done
+    if [[ "${ready}" -ne 1 ]]; then
+        cat "${WORK}/rec_label${label}.log" >&2 || true
+        fail "sys-record (label=${label}) did not pin sys_samples_rb within 15s"
+    fi
+    sleep 0.3
 }
 
 stop_recorder() {
@@ -272,7 +285,7 @@ in_cg "${WORK}/probe_mem" || true
 stop_recorder 2 "${WORK}/phase2.csv"
 
 # ---------------------------------------------------------------------------
-# Phase 3: fileless_exec (label=3)
+# Phase 3: fileless_exec probe (label=4)
 # ---------------------------------------------------------------------------
 cat > "${WORK}/probe_fileless.c" <<'EOF'
 #define _GNU_SOURCE
@@ -326,13 +339,13 @@ int main(void) {
 EOF
 "${CC}" -O2 -o "${WORK}/probe_fileless" "${WORK}/probe_fileless.c"
 
-echo "[phase 3] fileless_exec probe (label=3)..."
-start_recorder 3 "${WORK}/phase3.csv"
+echo "[phase 3] fileless_exec probe (label=4)..."
+start_recorder 4 "${WORK}/phase4.csv"
 in_cg "${WORK}/probe_fileless" || true
-stop_recorder 3 "${WORK}/phase3.csv"
+stop_recorder 4 "${WORK}/phase4.csv"
 
 # ---------------------------------------------------------------------------
-# Phase 4: code_injection (label=4)
+# Phase 4: code_injection probe (label=3)
 # ---------------------------------------------------------------------------
 cat > "${WORK}/probe_inject.c" <<'EOF'
 #define _GNU_SOURCE
@@ -389,10 +402,10 @@ int main(void) {
 EOF
 "${CC}" -O2 -o "${WORK}/probe_inject" "${WORK}/probe_inject.c"
 
-echo "[phase 4] code_injection probe (label=4)..."
-start_recorder 4 "${WORK}/phase4.csv"
+echo "[phase 4] code_injection probe (label=3)..."
+start_recorder 3 "${WORK}/phase3.csv"
 in_cg "${WORK}/probe_inject" || true
-stop_recorder 4 "${WORK}/phase4.csv"
+stop_recorder 3 "${WORK}/phase3.csv"
 
 # ---------------------------------------------------------------------------
 # Phase 5: container_escape (label=5)
@@ -447,7 +460,7 @@ cat > "${WORK}/probe_kernel.c" <<'EOF'
 #include <sys/syscall.h>
 #include <unistd.h>
 int main(void) {
-    struct bpf_attr attr;
+    union bpf_attr attr;
     for (int i = 0; i < 30; i++) {
         memset(&attr, 0, sizeof(attr));
         /* invalid prog load attr: should fail with EFAULT/EINVAL but hit sys_enter_bpf */
@@ -493,13 +506,16 @@ static void slurp(const char *path) {
     while ((n = read(fd, buf, sizeof(buf))) > 0) { }
     close(fd);
 }
-int main(void) {
+int main(int argc, char **argv) {
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(9);
     addr.sin_addr.s_addr = inet_addr("127.0.0.1");
     for (int i = 0; i < 20; i++) {
+        if (i == 0) {
+            for (int a = 1; a < argc; a++) slurp(argv[a]);
+        }
         slurp("/etc/passwd");
         slurp("/etc/hosts");
         slurp("/proc/self/environ");
@@ -515,10 +531,12 @@ int main(void) {
 }
 EOF
 "${CC}" -O2 -o "${WORK}/probe_cred" "${WORK}/probe_cred.c"
+: > "${WORK}/shadow"
+: > "${WORK}/sudoers"
 
 echo "[phase 7] cred_exfil_shell probe (label=7)..."
 start_recorder 7 "${WORK}/phase7.csv"
-in_cg "${WORK}/probe_cred" || true
+in_cg "${WORK}/probe_cred" "${WORK}/shadow" "${WORK}/sudoers" || true
 stop_recorder 7 "${WORK}/phase7.csv"
 
 # ---------------------------------------------------------------------------
@@ -529,7 +547,19 @@ TMP_MERGE="${WORK}/merged.csv"
 printf '%s\n' "${HEADER}" > "${TMP_MERGE}"
 for f in "${WORK}"/phase0.csv "${WORK}"/phase2.csv "${WORK}"/phase3.csv "${WORK}"/phase4.csv "${WORK}"/phase5.csv "${WORK}"/phase6.csv "${WORK}"/phase7.csv; do
     if [[ -f "${f}" ]]; then
-        tail -n +2 "${f}" >> "${TMP_MERGE}"
+        tail -n +2 "${f}" | awk -F',' '
+        {
+            lbl = $65
+            if (lbl == 0) { print; next }
+            keep = 0
+            if (lbl == 2 && ($17 > -40 || $18 > -40 || $20 > -40 || $25 > -40)) keep = 1
+            if (lbl == 3 && $23 > -40) keep = 1
+            if (lbl == 4 && ($21 > -40 || $14 > 0)) keep = 1
+            if (lbl == 5 && $6 > -40) keep = 1
+            if (lbl == 6 && ($28 > -40 || $24 > -40)) keep = 1
+            if (lbl == 7 && ($27 > -40 || $30 > -40)) keep = 1
+            if (keep) print
+        }' >> "${TMP_MERGE}"
     fi
 done
 # Validate every data row is strictly numeric with 65 fields.
@@ -546,7 +576,7 @@ echo
 echo "=== Captured rows per class ==="
 printf '%-22s %8s\n' "class" "rows"
 printf '%-22s %8s\n' "----------------------" "--------"
-for spec in "0:benign_sys" "2:mem_corruption" "3:fileless_exec" "4:code_injection" "5:container_escape" "6:kernel_tamper" "7:cred_exfil_shell"; do
+for spec in "0:benign_sys" "2:mem_corruption" "3:code_injection" "4:fileless_exec" "5:container_escape" "6:kernel_tamper" "7:cred_exfil_shell"; do
     label="${spec%%:*}"
     name="${spec##*:}"
     rows="$(awk -F',' -v l="${label}" 'NR>1 && $65==l {c++} END {print c+0}' "${OUT_CSV}")"

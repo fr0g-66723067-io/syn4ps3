@@ -1148,10 +1148,14 @@ func cmdSysRecord(args []string) error {
 		ConfThreshold: 220,
 		Flags:         synbpf.SysFlagRecordFeatures,
 	}
+	sigCtx, sigCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer sigCancel()
+
 	runner, err := synbpf.LoadAndAttachSys(synbpf.SysLoadOptions{
-		PinDir: *pinDir,
-		Models: map[uint8]nn.V2Model{0: model},
-		Ctrl:   ctrl,
+		PinDir:    *pinDir,
+		Models:    map[uint8]nn.V2Model{0: model},
+		Ctrl:      ctrl,
+		EnableLSM: true,
 	})
 	if err != nil {
 		return err
@@ -1162,8 +1166,6 @@ func cmdSysRecord(args []string) error {
 		}
 	}()
 
-	sigCtx, sigCancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer sigCancel()
 	ctx, cancel := context.WithTimeout(sigCtx, *duration)
 	defer cancel()
 
