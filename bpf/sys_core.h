@@ -213,15 +213,12 @@ static __always_inline __u32 sys_popcount64(__u64 x) {
     return (__u32)((x * 0x0101010101010101ULL) >> 56);
 }
 
-/*
- * Saturating unsigned-64 -> signed-8 conversion. Values above 127 saturate at
- * 127; avoids the implementation-defined/UB-adjacent overflow of casting a
- * large unsigned magnitude to a signed type before clamping.
- */
-static __always_inline __s8 sys_u64_to_s8(__u64 v) {
-    if (v > 127ULL)
-        return 127;
-    return (__s8)v;
+/* Saturating, centered unsigned-counter scaler: clamp to [-128, 127]. */
+static __always_inline __s8 sys_scale_u32(__u32 v, __u32 shift, __s64 bias) {
+    __u64 cap = (__u64)v;
+    if (cap > 1024ULL)
+        cap = 1024ULL;
+    return v2_clamp_s8_s64(((__s64)(cap << shift)) + bias);
 }
 
 /*
@@ -239,45 +236,53 @@ static __always_inline void sys_proc_to_features(const struct sys_proc_state *ps
     __u64 flags = (__u64)ps->flags;
     __u64 gained_caps = ps->last_caps & ~ps->start_caps;
 
-    /* Block A: identity / privilege. */
-    out[0]  = sys_u64_to_s8(ps->event_count);
-    out[1]  = sys_u64_to_s8((__u64)ps->fork_count);
-    out[2]  = sys_u64_to_s8((__u64)ps->exec_count);
-    out[3]  = sys_u64_to_s8((__u64)ps->setuid_count);
-    out[4]  = sys_u64_to_s8((__u64)ps->capable_count);
-    out[5]  = sys_u64_to_s8((__u64)ps->start_euid);
-    out[6]  = sys_u64_to_s8((__u64)ps->last_euid);
-    out[7]  = (ps->start_euid != ps->last_euid) ? 1 : 0;
-    out[8]  = sys_u64_to_s8((__u64)sys_popcount64(ps->start_caps));
-    out[9]  = sys_u64_to_s8((__u64)sys_popcount64(ps->last_caps));
-    out[10] = sys_u64_to_s8((__u64)sys_popcount64(gained_caps));
-    out[11] = (flags & SYS_PFLAG_CRED_DRIFT) ? 1 : 0;
-    out[12] = (flags & SYS_PFLAG_PARENT_PRIV_JUMP) ? 1 : 0;
-    out[13] = sys_u64_to_s8((__u64)ps->syscall_cat_mask);
-    out[14] = v2_clamp_s8_s64((__s64)ps->pid_ns_level);
-    out[15] = v2_clamp_s8_s64((__s64)trigger_hook);
+    /* Block A: identity / privilege / control. */
+    out[0]  = (ps->start_euid != 0U && ps->last_euid == 0U) ? 120 :
+              ((ps->start_euid != ps->last_euid) ? 70 : -40);
+    out[1]  = (flags & SYS_PFLAG_CRED_DRIFT) ? 120 : -40;
+    out[2]  = sys_scale_u32(sys_popcount64(gained_caps), 4, -40);
+    out[3]  = sys_scale_u32(ps->setuid_count, 4, -40);
+    out[4]  = sys_scale_u32(ps->capable_count, 3, -40);
+    out[5]  = sys_scale_u32(ps->ns_count, 4, -40);
+    out[6]  = (ps->pid_ns_level > 0U || (flags & SYS_PFLAG_IN_CONTAINER)) ? 90 : -40;
+    out[7]  = (flags & SYS_PFLAG_PARENT_PRIV_JUMP) ? 110 : -40;
+    out[8]  = sys_scale_u32(ps->exec_count, 3, -40);
+    out[9]  = sys_scale_u32(ps->fork_count, 2, -40);
+    out[10] = v2_clamp_s8_s64(100LL - (__s64)(ps->ewma_iat_us >> 6));
+    out[11] = sys_scale_u32(sys_popcount64(ps->last_caps), 2, -40);
+    out[12] = v2_clamp_s8_s64(((__s64)trigger_hook << 3) - 64LL);
+    out[13] = v2_clamp_s8_s64(((flags & SYS_PFLAG_MEMFD_EXEC) ? 60LL : 0LL) +
+                              ((flags & SYS_PFLAG_TMP_EXEC) ? 40LL : 0LL) +
+                              ((flags & SYS_PFLAG_DELETED_EXEC) ? 60LL : 0LL) - 40LL);
+    out[14] = v2_clamp_s8_s64(((flags & SYS_PFLAG_PTRACE_SEEN) ? 40LL : 0LL) +
+                              ((flags & SYS_PFLAG_KMOD_SEEN) ? 60LL : 0LL) +
+                              ((flags & SYS_PFLAG_BPF_SEEN) ? 60LL : 0LL) +
+                              ((flags & SYS_PFLAG_NS_CHANGE) ? 40LL : 0LL) - 40LL);
+    out[15] = v2_clamp_s8_s64(((__s64)((ps->event_count > 1024ULL ? 1024ULL
+                                                             : ps->event_count) >> 1)) - 40LL);
 
     /* Block B: memory / injection / kernel / network. */
-    out[16] = sys_u64_to_s8((__u64)ps->ewma_severity);
-    out[17] = sys_u64_to_s8((__u64)ps->ewma_iat_us);
-    out[18] = (flags & SYS_PFLAG_MEMFD_EXEC) ? 1 : 0;
-    out[19] = (flags & SYS_PFLAG_TMP_EXEC) ? 1 : 0;
-    out[20] = (flags & SYS_PFLAG_DELETED_EXEC) ? 1 : 0;
-    out[21] = (flags & SYS_PFLAG_RWX_SEEN) ? 1 : 0;
-    out[22] = sys_u64_to_s8((__u64)ps->mprotect_exec_count);
-    out[23] = sys_u64_to_s8((__u64)ps->mmap_rwx_count);
-    out[24] = sys_u64_to_s8((__u64)ps->rwx_seq_count);
-    out[25] = sys_u64_to_s8((__u64)ps->memfd_count);
-    out[26] = (flags & SYS_PFLAG_PTRACE_SEEN) ? 1 : 0;
-    out[27] = sys_u64_to_s8((__u64)ps->ptrace_count +
-                            (__u64)ps->exploit_prim_count);
-    out[28] = sys_u64_to_s8((__u64)ps->bpf_kmod_count);
-    out[29] = sys_u64_to_s8((__u64)((flags & SYS_PFLAG_KMOD_SEEN) ? 1U : 0U) +
-                            (__u64)((flags & SYS_PFLAG_BPF_SEEN) ? 1U : 0U));
-    out[30] = sys_u64_to_s8((__u64)((flags & SYS_PFLAG_NS_CHANGE) ? 1U : 0U) +
-                            (__u64)((flags & SYS_PFLAG_IN_CONTAINER) ? 1U : 0U));
-    out[31] = sys_u64_to_s8((__u64)ps->sensitive_open_count +
-                            (__u64)ps->sock_connect_count);
+    out[16] = sys_scale_u32(ps->sigsegv_count, 5, -40);
+    out[17] = sys_scale_u32(ps->sigabort_count, 5, -40);
+    out[18] = sys_scale_u32(ps->mprotect_exec_count, 4, -40);
+    out[19] = sys_scale_u32(ps->mmap_rwx_count, 4, -40);
+    out[20] = sys_scale_u32(ps->memfd_count, 5, -40);
+    out[21] = (flags & SYS_PFLAG_RWX_SEEN) ? 100 : -40;
+    out[22] = sys_scale_u32(ps->ptrace_count, 5, -40);
+    out[23] = sys_scale_u32(ps->exploit_prim_count, 5, -40);
+    out[24] = sys_scale_u32(ps->rwx_seq_count, 5, -40);
+    out[25] = sys_scale_u32(ps->crash_respawn_count, 5, -40);
+    out[26] = sys_scale_u32(ps->sensitive_open_count, 5, -40);
+    out[27] = sys_scale_u32(ps->bpf_kmod_count, 5, -40);
+    out[28] = sys_scale_u32(ps->sock_connect_count, 4, -40);
+    out[29] = ((ps->sock_connect_count > 0U) &&
+               (ps->sensitive_open_count > 0U || ps->memfd_count > 0U ||
+                (flags & (SYS_PFLAG_RWX_SEEN | SYS_PFLAG_CRED_DRIFT |
+                          SYS_PFLAG_MEMFD_EXEC | SYS_PFLAG_SENSITIVE_OPEN))))
+                  ? 120 : -40;
+    out[30] = sys_scale_u32(sys_popcount64((__u64)ps->syscall_cat_mask), 4, -40);
+    out[31] = v2_clamp_s8_s64((__s64)(ps->ewma_severity > 1024U ? 1024U
+                                                                    : ps->ewma_severity) - 40LL);
 
     /* Block C: recent event history. */
     for (int i = 0; i < SYS_HIST_LEN; i++) {

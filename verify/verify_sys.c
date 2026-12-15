@@ -374,36 +374,41 @@ int main(void) {
         for (int i = 0; i < V2_IN_DIM; i++)
             assert(in[i] >= -128 && in[i] <= 127);
 
-        assert(in[0] == 127);  /* event_count UINT64_MAX saturates */
-        assert(in[5] == 127 && in[6] == 127);
-        assert(in[7] == 0);    /* start_euid == last_euid */
-        assert(in[8] == 64 && in[9] == 64);
-        assert(in[10] == 0);   /* gained = last & ~start = 0 */
-        assert(in[11] == 1 && in[12] == 1);
-        assert(in[14] == 127); /* pid_ns_level 255 saturates via v2_clamp_s8_s64 */
-        assert(in[15] == 127); /* trigger_hook 255 saturates */
+        assert(in[0] == -40);  /* same non-root euid on both ends */
+        assert(in[1] == 120);  /* CRED_DRIFT */
+        assert(in[2] == -40);  /* gained = last & ~start = 0 */
+        assert(in[3] == 127 && in[4] == 127 && in[5] == 127);
+        assert(in[6] == 90);   /* pid_ns_level > 0 */
+        assert(in[7] == 110);  /* PARENT_PRIV_JUMP */
+        assert(in[8] == 127 && in[9] == 127);
+        assert(in[10] == -128); /* ewma_iat_us UINT32_MAX -> negative saturate */
+        assert(in[11] == 127); /* popcount(last_caps)=64 saturates */
+        assert(in[12] == 127); /* trigger_hook 255 saturates */
+        assert(in[13] == 120); /* MEMFD_EXEC+TMP_EXEC+DELETED_EXEC */
+        assert(in[14] == 127); /* PTRACE+KMOD+BPF+NS_CHANGE saturates */
+        assert(in[15] == 127); /* event_count capped at 1024 */
         assert(in[16] == 127 && in[17] == 127);
-        assert(in[18] == 1 && in[19] == 1 && in[20] == 1 && in[21] == 1);
+        assert(in[18] == 127 && in[19] == 127 && in[20] == 127);
+        assert(in[21] == 100); /* RWX_SEEN */
         assert(in[22] == 127 && in[23] == 127 && in[24] == 127 && in[25] == 127);
-        assert(in[26] == 1);
-        assert(in[27] == 127); /* u32+u32 sum saturates */
-        assert(in[28] == 127);
-        assert(in[29] == 2);   /* KMOD_SEEN + BPF_SEEN */
-        assert(in[30] == 2);   /* NS_CHANGE + IN_CONTAINER */
-        assert(in[31] == 127);
+        assert(in[26] == 127 && in[27] == 127 && in[28] == 127);
+        assert(in[29] == 120); /* sock_connect + sensitive_open */
+        assert(in[30] == 127); /* popcount(mask)=32 saturates */
+        assert(in[31] == 127); /* ewma_severity capped at 1024 */
         for (int i = 0; i < SYS_HIST_LEN; i++) {
             assert(in[32 + i] == -128);
             assert(in[48 + i] == 127);
         }
     }
 
-    /* 3. All 16 hook IDs propagate into feature 15. */
+    /* 3. All 16 hook IDs propagate into feature 12. */
     for (__u8 hook = SYS_HOOK_FORK; hook <= SYS_HOOK_EXPLOIT_PRIM; hook++) {
         struct sys_proc_state ps;
         memset(&ps, 0, sizeof(ps));
         __s8 in[V2_IN_DIM];
         sys_proc_to_features(&ps, hook, in);
-        assert(in[15] == (__s8)hook);
+        assert(in[12] == (__s8)(((int)hook << 3) - 64));
+        assert(in[15] == -40); /* event_count 0 */
     }
 
     struct v2_luts luts;
@@ -414,20 +419,20 @@ int main(void) {
         struct sys_proc_state ps;
         __s8 benign[V2_IN_DIM], priv[V2_IN_DIM], memc[V2_IN_DIM];
         const __s8 exp_benign[V2_IN_DIM] = {
-            12, 2, 1, 0, 1, 101, 101, 0, 0, 0, 0, 0, 0, 1, 0, 2,
-            10, 40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3,
+            -40, -40, -40, -40, -32, -40, -40, -40, -32, -32, 100, -40, -48, -40, -40, -34,
+            -40, -40, -40, -40, -40, -40, -40, -40, -40, -40, -8, -40, -8, 120, -24, -30,
             2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40, 40
         };
         const __s8 exp_priv[V2_IN_DIM] = {
-            50, 3, 4, 3, 8, 127, 0, 1, 1, 41, 40, 1, 1, 15, 1, 5,
-            110, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2,
+            120, 120, 127, 8, 24, -40, 90, 110, -8, -28, 100, 124, -24, -40, -40, -15,
+            -40, -40, -40, -40, -40, -40, -40, -40, -40, -40, 24, -40, -40, -40, 24, 70,
             5, 10, 2, 5, 10, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
         };
         const __s8 exp_memc[V2_IN_DIM] = {
-            80, 1, 2, 0, 0, 127, 127, 0, 0, 0, 0, 0, 0, 51, 2, 16,
-            125, 8, 1, 1, 1, 1, 5, 4, 6, 3, 1, 4, 1, 0, 0, 3,
+            -40, -40, -40, -40, -40, -24, 90, -40, -24, -36, 100, -40, 64, 120, 0, 0,
+            -8, -40, 40, 24, 56, 100, 24, 24, 127, -8, 24, -8, -24, 120, 24, 85,
             6, 7, 8, 16, 9, 6, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
         };
@@ -436,26 +441,28 @@ int main(void) {
         sys_proc_to_features(&ps, SYS_HOOK_EXEC, benign);
         print_hex("golden_benign", benign);
         assert(memcmp(benign, exp_benign, sizeof(benign)) == 0);
-        assert((__u8)benign[0] == 12 && (__u8)benign[15] == SYS_HOOK_EXEC);
+        assert(benign[0] == -40 && benign[10] == 100 && benign[29] == 120);
+        assert(benign[12] == (__s8)(((int)SYS_HOOK_EXEC << 3) - 64));
 
         make_priv_escalation(&ps);
         sys_proc_to_features(&ps, SYS_HOOK_COMMIT_CREDS, priv);
         print_hex("golden_priv_escalation", priv);
         assert(memcmp(priv, exp_priv, sizeof(priv)) == 0);
-        assert((__u8)priv[3] == 3 && (__u8)priv[6] == 0 && (__u8)priv[7] == 1);
-        assert((__u8)priv[11] == 1 && (__u8)priv[12] == 1);
-        assert((__u8)priv[15] == SYS_HOOK_COMMIT_CREDS);
-        assert((__u8)priv[10] == (__u8)sys_popcount64(
-            0x000001FFFFFFFFFFULL & ~0x1ULL));
+        assert(priv[0] == 120 && priv[1] == 120 && priv[6] == 90 && priv[7] == 110);
+        assert(priv[2] == 127); /* gained_caps popcount 40 scales past saturation */
+        assert(priv[11] == 124); /* popcount(last_caps)=41 */
+        assert(priv[12] == (__s8)(((int)SYS_HOOK_COMMIT_CREDS << 3) - 64));
+        assert(priv[15] == -15);
 
         make_mem_corruption(&ps);
         sys_proc_to_features(&ps, SYS_HOOK_EXPLOIT_PRIM, memc);
         print_hex("golden_mem_corruption", memc);
         assert(memcmp(memc, exp_memc, sizeof(memc)) == 0);
-        assert((__u8)memc[18] == 1 && (__u8)memc[21] == 1);
-        assert((__u8)memc[22] == 5 && (__u8)memc[25] == 3);
-        assert((__u8)memc[26] == 1 && (__u8)memc[27] == 4);
-        assert((__u8)memc[15] == SYS_HOOK_EXPLOIT_PRIM);
+        assert(memc[13] == 120 && memc[14] == 0 && memc[15] == 0);
+        assert(memc[16] == -8 && memc[18] == 40 && memc[19] == 24);
+        assert(memc[20] == 56 && memc[21] == 100 && memc[24] == 127);
+        assert(memc[29] == 120);
+        assert(memc[12] == (__s8)(((int)SYS_HOOK_EXPLOIT_PRIM << 3) - 64));
 
         /* Run each golden vector through a deterministic MLP as a smoke check. */
         uint32_t mrng = 0x53594E35U;
@@ -492,7 +499,7 @@ int main(void) {
 
             for (int i = 0; i < V2_IN_DIM; i++)
                 assert(in[i] >= -128 && in[i] <= 127);
-            assert(in[15] == (__s8)hook);
+            assert(in[12] == (__s8)(((int)hook << 3) - 64));
 
             __s8 out[V2_OUT_DIM];
             __u8 pred = 0, conf = 0;
