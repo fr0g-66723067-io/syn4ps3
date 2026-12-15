@@ -6,7 +6,7 @@
 
 ```mermaid
 flowchart LR
-    LLM["LLM / Agent Client"] <-->|"MCP JSON-RPC 2.0 (stdio, 18 tools)"| MCP["syn4ps3 mcp-serve / Coordinator"]
+    LLM["LLM / Agent Client"] <-->|"MCP JSON-RPC 2.0 (stdio, 19 tools)"| MCP["syn4ps3 mcp-serve / Coordinator"]
     MCP -->|"UDP :9998 SYN5 (272B, 256B SipHash-2-4)"| N1XDP["Node 1 XDP (xdp_v2_entry -> L1 -> L2 -> L3)"]
     N1XDP -->|"XDP_TX signed ACK (32B SipHash)"| MCP
     N1XDP -->|"OP_PLUGIN_EXEC tail-call"| N1PLUG["v2_plugins[0..7] (4 CO-RE modules)"]
@@ -17,11 +17,12 @@ flowchart LR
     N1ACT <-->|"UDP :9997 SYNK (Signed LWW KV, 16-Bucket Anti-Entropy, Locks, Blobs + sys_model)"| N2ACT
     N1ACT -->|"Signed 264B SWR1 SwarmResult (UDP)"| MCP
     N2ACT -->|"Signed 264B SWR1 SwarmResult (UDP)"| MCP
-    MCP <-->|"MCP JSON-RPC 2.0 (sys_stats/sys_procs/sys_policy_set/sys_allowlist)"| SYSS["sys-serve (tracepoints + fentry/commit_creds + optional BPF LSM)"]
+    MCP <-->|"MCP JSON-RPC 2.0 (sys_stats/sys_procs/sys_policy_set/sys_allowlist/sys_quarantine)"| SYSS["sys-serve (tracepoints + fentry/commit_creds + optional BPF LSM)"]
     KERN["Host processes / creds / signals / mm / BPF / sockets"] -->|"monotonic-counter 64-D features"| SYSS
     SYSS -->|"sys_model_map (4 slots) 3-layer MLP -> alert/audit"| KERN
-    SYSS -->|"sys_events_rb / sys_samples_rb"| SYSACT["sys-watch / sys-record / sys-procs / sys-policy"]
-    SYSS -->|"high-confidence alert peer quarantine (--xdp-pin-dir)"| N1XDP
+    SYSS -->|"sys_events_rb / sys_samples_rb"| SYSACT["sys-watch / sys-record / sys-procs / sys-policy / sys-quarantine"]
+    SYSS -->|"high-confidence alert peer quarantine (--xdp-pin-dir, TTL)"| N1XDP
+    N1XDP -->|"XDP-dropped peers -> sys_suspect_peer_map (1s sync)"| SYSS
     N1ACT -->|"SYNK sys_model chunks (2,928B)"| SYSS
 ```
 
@@ -79,21 +80,26 @@ flowchart LR
 ### 7. Host/Kernel-Event Neural Engine (`bpf/sys_v2.c`, `bpf/sys_core.h`, `internal/bpf/sys_loader.go`)
 - **23 CO-RE programs**: 14 Tier-1 always-on programs (13 tracepoints plus `fentry/commit_creds`) and 9 Tier-2 optional synchronous BPF LSM hooks (`sys_lsm_*`, disabled with `--no-lsm` on kernels without `CONFIG_BPF_LSM`). Phase 2 added `sys_tp_setns`, `sys_tp_io_uring`, and `sys_tp_process_vm_writev` tracepoints.
 - **Feature & model**: monotonic per-process counters (signals, rlimits/seccomp, exec, mprotect, memfd, ptrace, unshare, bpf, userfaultfd, setns, io_uring, process_vm_writev, etc.) mapped into the same 64-D `int8` 3-layer residual GELU MLP (`64->32->16->8`, `float_ops=0`) and 8 behavioral classes: `benign_sys`, `priv_escalation`, `mem_corruption`, `code_injection`, `fileless_exec`, `container_escape`, `kernel_tamper`, `cred_exfil_shell`.
+- **Two-stage fast pre-filter**: `--fast-filter=true` (default on `sys-serve`; auto-disabled with `--record-features` or `--audit-all`) sets `SYS_FLAG_FAST_FILTER`, skips inference for low-risk event paths, and increments `SYS_STAT_FAST_FILTER_SKIP=20` (`syn4ps3_sys_fast_filter_skip_total`). On live Linux 7.0 `make bench-sys` (`eval_stride=1`), `socket_connect_lo` drops from `13,247 ns/op` to `2,142 ns/op` (**6.18x**) and `mprotect_rw_rx` from `54,716 ns/op` to `8,494 ns/op` (**6.44x**), with `eval_count` `8,971 -> 1,140` (`fast_filter_skip=7,866`, `ring_drop=0`, `reentrant_skip=0`).
 - **Hardening & evasion closures**:
   - **`(dev, ino)` binary identity allowlist (`sys_allow_inode_map`)**: resolves `mm->exe_file->f_inode` via CO-RE (converting kernel `s_dev` with `new_encode_dev` to match `stat(2)` `st_dev`), so `prctl(PR_SET_NAME)` comm spoofing cannot bypass LSM enforcement. CLI: `--allow-binary` on `sys-serve`, `--binary`/`--dev`/`--ino` on `sys-allowlist`; MCP `sys_allowlist` accepts `binary`/`dev`/`ino`.
   - **Cross-process taint lineage**: parent→child taint inheritance with a per-cgroup shared taint map (`sys_cgroup_map`), decayed across `sched_process_fork`.
   - **IPv6 socket tracking**: `socket_connect` records `peer_family` + `peer_ip6[16]` inside the 128-byte `sys_event` ringbuf record.
   - **Burst cost control**: `--eval-stride` gates inference on high-frequency syscalls (`sys-policy --eval-stride` updates it live).
+  - **Bidirectional XDP ↔ Host correlation & timed quarantine**: `sys_suspect_peer_map` (`LRU_HASH`, 4096 entries, unified 16-byte IPv6/IPv4-mapped key, TTL expiry via `CLOCK_BOOTTIME`) is populated every 1s from XDP-dropped peers when `--xdp-pin-dir` is set; `sys_lsm_socket_connect` checks it and taints local processes (`SYS_STAT_XDP_PEER_TAINT=21`, `syn4ps3_sys_xdp_peer_taint_total`). Host→XDP quarantines release cleanly after `--quarantine-ttl` (default `5m`). Managed by CLI `sys-quarantine` and MCP `sys_quarantine` (`list` read-only; `add`/`remove` require `--allow-mutations`).
+  - **Ed25519 signed `"SYNS"` sys models & canary auto-rollback**: 72-byte `"SYNS"` binary header (`magic + version + reserved + 64-byte Ed25519 sig`) wrapping the 2,928-byte model (`3,000` bytes total). `--sys-model-pubkey` enforces fail-closed verification on `sys-serve`, `sys-swap`, and `swarm-node`; `swarm-node` can require `--sys-model-privkey` and watch `syn4ps3_sys_lsm_deny_total` over `--canary-window` with `--canary-max-deny-spike`, auto-rolling back to the previous slot (`syn4ps3_sys_canary_rollback_total`). `syn4ps3_sys_model_info{sha256="..."}` exposes the active model digest.
+  - **Kubernetes/container cgroup workload enrichment**: `internal/sysmeta` maps `cgroup_id` to `{runtime, namespace, pod_uid, pod_name, container_id, unit}` (systemd & cgroupfs kubepods, Docker, Podman, systemd units); `--cgroup-root` and `--k8s-pod-meta` enrich JSONL alerts with `"workload"` metadata.
   - **Closed-loop Host ↔ XDP**: `--xdp-pin-dir` automatically quarantines the peer IP into a pinned XDP `v2_flow_map` (`V2_VERDICT_DROP`) on high-confidence `c2_exfil` / `memory_corrupt` / `kernel_tamper` alerts.
   - **Closed-loop Host ↔ Swarm**: `BlobKindSysModel = 2` (`kind="sys_model"`) distributes 2,928-byte sys models across `SYNK` peers (`--sys-pin-dir` on `swarm-node` / `mcp-serve`).
 - **Real-host calibration & regression gates**: 600 real Linux 7.0 benign host vectors captured via `sys-record` and committed in `testdata/v2_sys_benign_baseline.csv`. PyTorch QAT recalibration (`tools/qat_v2.py` → `export_weights.py` → `v2-quantize`) cut real-host benign false positives from 16/600 (2.67%) to **0/600 (0.000%, 0 high-confidence ≥220)** while keeping **640/640 (100.00%)** unseen 8-class synthetic recall, enforced in CI by `TestSysModelRealBenignFalsePositiveGate` and `TestSysModelAnomalyRecallGate`.
-- **`[sys]` CO-RE bundle metrics (Linux 7.0)**: `.BTF = 86,765 bytes`, `.BTF.ext = 127,348 bytes`.
+- **Real workload + adversarial replay corpus**: `make eval-sys-corpus` (`scripts/eval_sys_corpus.sh`) captures 942 post-trigger Linux 7.0 kernel vectors across 7 classes (real `cc`, Python compute, benign W^X JIT, loopback TCP, `tar`/`gzip`, plus real `mem_corruption`, `code_injection`, `fileless_exec`, `container_escape`, `kernel_tamper`, `cred_exfil_shell` probes) into `testdata/v2_sys_real_corpus.csv`. QAT on a stratified 70% train / 30% held-out split raised unseen real attack recall from **0.00%** (synthetic-only) to **95.83%–100.00%** across classes 2–7 with **0/72 (0.000%)** unseen benign FP, **0/600 (0.000%)** workstation benign FP, and **640/640 (100.00%)** unseen synthetic 8-class recall, gated by `TestSysModelRealCorpusConfusionMatrixGate`.
+- **`[sys]` CO-RE bundle metrics (Linux 7.0)**: 14 BPF maps, 22 stat counters (`SYS_STAT_MAX=22`), verifier `processed=93..80,415`, `stack=16..72 B`, `.BTF = 89,927 bytes`, `.BTF.ext = 133,252 bytes`.
 - **Safety guardrails**: default `audit` enforcement; PID 1, kernel threads, and the tracer itself are hard-exempted in kernel space; optional `--scope-cgroup` / PID / cgroup / comm / inode allowlists; `--enforce lsm|signal-stop|signal-kill` are opt-in; `sys-policy` can revert live to `audit` without re-attaching programs.
 - **Honest boundary**: host-event enforcement is a heuristic fixed-point classifier over observable counters. `audit` mode is the safe default; synchronous LSM denial and signal delivery are best-effort, may lag or miss short-lived processes, and must be paired with conventional security tooling rather than treated as a sole containment boundary.
 
 ## Verified CO-RE eBPF Program Inventory (Linux 7.0.0-44-generic)
 
-All 37 CO-RE eBPF programs (6 `v1` + 4 `v2` + 4 `plugins` + 23 `sys`) compile with `clang -O2 -g -Wall -Werror` against BTF-generated `bpf/vmlinux.h` and pass `sudo ./bin/syn4ps3 verify` with `float_ops=0` (37/37 verified on Linux 7.0 x86_64 and on real Linux `6.8.0-147-generic` aarch64 via `make verify-arm64`). On Linux 7.0 x86_64 the 23 `sys` programs span **58..3,336 bytecode insns**, **93..70,455 processed insns**, and **16..72 B stack**; on aarch64 Linux `6.8.0-147-generic` they verify with **93..73,097 processed insns** and **16..72 B stack**:
+All 37 CO-RE eBPF programs (6 `v1` + 4 `v2` + 4 `plugins` + 23 `sys`) compile with `clang -O2 -g -Wall -Werror` against BTF-generated `bpf/vmlinux.h` and pass `sudo ./bin/syn4ps3 verify` with `float_ops=0` (37/37 verified on Linux 7.0 x86_64 and on real Linux `6.8.0-147-generic` aarch64 via `make verify-arm64`). On Linux 7.0 x86_64 the 23 `sys` programs span **58..3,994 bytecode insns**, **93..80,415 processed insns**, and **16..72 B stack**; on aarch64 Linux `6.8.0-147-generic` they verify with **93..83,404 processed insns** and **16..72 B stack**:
 
 | Bundle | Program | Role | Bytecode Insns | Verified Insns | Stack | Peak States |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -111,29 +117,29 @@ All 37 CO-RE eBPF programs (6 `v1` + 4 `v2` + 4 `plugins` + 23 `sys`) compile wi
 | `plugins` | `mod_xor_cipher` | Keyed XOR stream transform + 64-bit FNV-1a hash | 1,028 | 1,690 | 152 B | 47 |
 | `plugins` | `mod_pattern_guard` | Dual-signature 4-byte DPI + optional `XDP_DROP` + adapt | 1,199 | 3,086 | 168 B | 173 |
 | `plugins` | `mod_latency_beacon` | Kernel `ktime_ns`, SMP CPU ID, `ifindex`, hit counter | 989 | 1,486 | 120 B | 14 |
-| `sys` | `sys_fentry_commit_creds` | `fentry/commit_creds` credential-change feature capture | 2,484 | 69,073 | 48 B | 563 |
+| `sys` | `sys_fentry_commit_creds` | `fentry/commit_creds` credential-change feature capture | 3,144 | 79,324 | 48 B | 887 |
 | `sys` | `sys_tp_fork` | `sched_process_fork` process lineage tracking + taint inheritance | 109 | 180 | 16 B | 10 |
-| `sys` | `sys_tp_exec` | `sched_process_exec` exec/argv feature capture | 3,046 | 70,058 | 48 B | 664 |
+| `sys` | `sys_tp_exec` | `sched_process_exec` exec/argv feature capture | 3,706 | 80,304 | 48 B | 989 |
 | `sys` | `sys_tp_exit` | `sched_process_exit` process teardown | 58 | 93 | 16 B | 8 |
-| `sys` | `sys_tp_signal` | `signal_generate` signal/fault feature capture | 2,527 | 69,185 | 48 B | 571 |
-| `sys` | `sys_tp_mprotect` | `sys_enter_mprotect` memory-protection changes | 2,514 | 69,147 | 48 B | 566 |
-| `sys` | `sys_tp_memfd_create` | `sys_enter_memfd_create` fileless-exec indicator | 2,498 | 69,078 | 40 B | 562 |
-| `sys` | `sys_tp_ptrace` | `sys_enter_ptrace` process-injection indicator | 2,498 | 69,078 | 40 B | 562 |
-| `sys` | `sys_tp_unshare` | `sys_enter_unshare` namespace/escape indicator | 2,498 | 69,078 | 40 B | 562 |
-| `sys` | `sys_tp_bpf` | `sys_enter_bpf` kernel-tamper indicator | 2,498 | 69,069 | 40 B | 561 |
-| `sys` | `sys_tp_userfaultfd` | `sys_enter_userfaultfd` userfault exploitation indicator | 2,495 | 69,072 | 40 B | 562 |
-| `sys` | `sys_tp_setns` | `sys_enter_setns` namespace-switch indicator | 2,498 | 69,078 | 40 B | 562 |
-| `sys` | `sys_tp_io_uring` | `sys_enter_io_uring_setup` async-I/O attack-surface indicator | 2,495 | 69,072 | 40 B | 562 |
-| `sys` | `sys_tp_process_vm_writev` | `sys_enter_process_vm_writev` cross-process memory-write indicator | 2,498 | 69,078 | 40 B | 562 |
-| `sys` | `sys_lsm_bprm` | LSM `bprm_check_security` synchronous exec gate | 3,336 | 70,455 | 48 B | 691 |
-| `sys` | `sys_lsm_file_open` | LSM `file_open` synchronous file-open gate | 2,948 | 69,623 | 72 B | 600 |
-| `sys` | `sys_lsm_mprotect` | LSM `file_mprotect` synchronous mprotect gate | 2,839 | 69,472 | 56 B | 584 |
-| `sys` | `sys_lsm_mmap` | LSM `mmap_file` synchronous mmap gate | 2,813 | 69,459 | 40 B | 582 |
-| `sys` | `sys_lsm_setuid` | LSM `task_fix_setuid` synchronous privilege gate | 2,848 | 69,506 | 48 B | 586 |
-| `sys` | `sys_lsm_ptrace` | LSM `ptrace_access_check` synchronous ptrace gate | 2,800 | 69,426 | 40 B | 579 |
-| `sys` | `sys_lsm_socket_connect` | LSM `socket_connect` synchronous network gate (IPv4 & IPv6 peer tracking) | 2,903 | 69,610 | 72 B | 588 |
-| `sys` | `sys_lsm_bpf` | LSM `bpf` synchronous BPF-gate | 2,800 | 69,427 | 40 B | 579 |
-| `sys` | `sys_lsm_kmod` | LSM `kernel_module_request` kernel-module gate | 2,800 | 69,426 | 40 B | 579 |
+| `sys` | `sys_tp_signal` | `signal_generate` signal/fault feature capture | 3,187 | 79,391 | 48 B | 894 |
+| `sys` | `sys_tp_mprotect` | `sys_enter_mprotect` memory-protection changes | 3,174 | 80,050 | 48 B | 921 |
+| `sys` | `sys_tp_memfd_create` | `sys_enter_memfd_create` fileless-exec indicator | 3,158 | 79,332 | 40 B | 886 |
+| `sys` | `sys_tp_ptrace` | `sys_enter_ptrace` process-injection indicator | 3,158 | 79,332 | 40 B | 886 |
+| `sys` | `sys_tp_unshare` | `sys_enter_unshare` namespace/escape indicator | 3,158 | 79,332 | 40 B | 886 |
+| `sys` | `sys_tp_bpf` | `sys_enter_bpf` kernel-tamper indicator | 3,158 | 79,323 | 40 B | 885 |
+| `sys` | `sys_tp_userfaultfd` | `sys_enter_userfaultfd` userfault exploitation indicator | 3,155 | 79,323 | 40 B | 886 |
+| `sys` | `sys_tp_setns` | `sys_enter_setns` namespace-switch indicator | 3,158 | 79,332 | 40 B | 886 |
+| `sys` | `sys_tp_io_uring` | `sys_enter_io_uring_setup` async-I/O attack-surface indicator | 3,155 | 79,323 | 40 B | 886 |
+| `sys` | `sys_tp_process_vm_writev` | `sys_enter_process_vm_writev` cross-process memory-write indicator | 3,158 | 79,332 | 40 B | 886 |
+| `sys` | `sys_lsm_bprm` | LSM `bprm_check_security` synchronous exec gate | 3,994 | 80,373 | 48 B | 1,016 |
+| `sys` | `sys_lsm_file_open` | LSM `file_open` synchronous file-open gate | 3,606 | 80,223 | 72 B | 959 |
+| `sys` | `sys_lsm_mprotect` | LSM `file_mprotect` synchronous mprotect gate | 3,497 | 80,050 | 56 B | 941 |
+| `sys` | `sys_lsm_mmap` | LSM `mmap_file` synchronous mmap gate | 3,471 | 80,051 | 40 B | 940 |
+| `sys` | `sys_lsm_setuid` | LSM `task_fix_setuid` synchronous privilege gate | 3,506 | 79,392 | 48 B | 910 |
+| `sys` | `sys_lsm_ptrace` | LSM `ptrace_access_check` synchronous ptrace gate | 3,458 | 79,318 | 40 B | 903 |
+| `sys` | `sys_lsm_socket_connect` | LSM `socket_connect` synchronous network gate (IPv4 & IPv6 peer tracking) | 3,646 | 80,415 | 72 B | 957 |
+| `sys` | `sys_lsm_bpf` | LSM `bpf` synchronous BPF-gate | 3,458 | 79,319 | 40 B | 903 |
+| `sys` | `sys_lsm_kmod` | LSM `kernel_module_request` kernel-module gate | 3,458 | 79,318 | 40 B | 903 |
 
 ## BPF Map Inventory
 
@@ -162,7 +168,7 @@ All 37 CO-RE eBPF programs (6 `v1` + 4 `v2` + 4 `plugins` + 23 `sys`) compile wi
 - `v2_swarm_rb` (`RINGBUF`, 512 KiB): 216-byte `v2_swarm_event` dispatch stream to `swarm-node`.
 - `v2_fwd_rb` (`RINGBUF`, 256 KiB): 280-byte `v2_fwd_fallback` zero-drop cold-ARP queue to `swarm-node`.
 
-### sys Host/Kernel-Event Maps (`bpf/sys_v2.c`, 13 maps)
+### sys Host/Kernel-Event Maps (`bpf/sys_v2.c`, 14 maps)
 - `sys_model_map` (`ARRAY`, 4 × 2 double-buffered slots of `struct v2_model`): 4 concurrent sys models.
 - `sys_ctrl_map` (`ARRAY`, 4 × `struct sys_ctrl`): active slot, `enforce_mode` (default `audit`), `policy_mask`, `conf_threshold`, `eval_stride`, `audit_all`.
 - `sys_lut_map` (`ARRAY`, 1 × `struct v2_luts`): shared quantized GELU and Softmax LUTs.
@@ -171,7 +177,8 @@ All 37 CO-RE eBPF programs (6 `v1` + 4 `v2` + 4 `plugins` + 23 `sys`) compile wi
 - `sys_allow_pid_map`, `sys_allow_cgroup_map`, `sys_allow_comm_map`: PID, cgroup, and 16-byte comm allowlists (plus kernel-space PID 1/kthread/self exemptions).
 - `sys_allow_inode_map` (`HASH`, 1024 entries, of `(dev, ino)` → `u8`): executable binary identity allowlist resolved from `mm->exe_file->f_inode`, defeating `prctl(PR_SET_NAME)` comm spoofing.
 - `sys_cgroup_map` (`LRU_HASH`, 4096 entries): per-cgroup shared taint state inherited parent→child across `sched_process_fork` and decayed over time.
-- `sys_stats_map` (`PERCPU_ARRAY`): per-CPU evaluation/alert/enforcement counters, including `SYS_STAT_INODE_ALLOW_SKIP=18` (`syn4ps3_sys_inode_allow_skip_total`) and `SYS_STAT_CGROUP_TAINT=19` (`syn4ps3_sys_cgroup_taint_total`).
+- `sys_suspect_peer_map` (`LRU_HASH`, 4096 entries, 16-byte unified IPv6/IPv4-mapped key → `struct sys_suspect_peer` with `CLOCK_BOOTTIME` expiry): peers flagged by XDP sync (`--xdp-pin-dir`, 1s poll) or CLI/MCP quarantine; consulted by `sys_lsm_socket_connect` to taint local processes.
+- `sys_stats_map` (`PERCPU_ARRAY`, 22 counters, `SYS_STAT_MAX=22`): per-CPU evaluation/alert/enforcement counters, including `SYS_STAT_INODE_ALLOW_SKIP=18` (`syn4ps3_sys_inode_allow_skip_total`), `SYS_STAT_CGROUP_TAINT=19` (`syn4ps3_sys_cgroup_taint_total`), `SYS_STAT_FAST_FILTER_SKIP=20` (`syn4ps3_sys_fast_filter_skip_total`), and `SYS_STAT_XDP_PEER_TAINT=21` (`syn4ps3_sys_xdp_peer_taint_total`).
 - `sys_events_rb` (`RINGBUF`): asynchronous alert/audit telemetry stream (`sys-watch`).
 - `sys_samples_rb` (`RINGBUF`): raw feature-sample stream for `sys-record`/retraining.
 
