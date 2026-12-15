@@ -133,3 +133,70 @@ func VerifyV2All() (VerifyReport, error) {
 func VerifyPluginsAll() (VerifyReport, error) {
 	return verifyELFStatic("xdpplug", _XdpplugBytes, loadXdpplug)
 }
+
+// SysRunner is a non-Linux stub for the sys behavioral tracer manager.
+type SysRunner struct{}
+
+func HasBPFLSM() bool { return false }
+
+func ResolveCgroupID(cgroupPath string) (uint64, error) { return 0, ErrLinuxOnly }
+
+func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) { return nil, ErrLinuxOnly }
+
+func (r *SysRunner) LSMAttached() bool { return false }
+func (r *SysRunner) Stats() (SysStats, error) {
+	return SysStats{}, ErrLinuxOnly
+}
+func (r *SysRunner) HotSwapModel(modelID uint8, model nn.V2Model) (uint32, error) {
+	return 0, ErrLinuxOnly
+}
+func (r *SysRunner) SetCtrl(modelID uint8, ctrl SysCtrl) error { return ErrLinuxOnly }
+func (r *SysRunner) AddAllowPID(pid uint32) error              { return ErrLinuxOnly }
+func (r *SysRunner) DelAllowPID(pid uint32) error              { return ErrLinuxOnly }
+func (r *SysRunner) AddAllowCgroup(cgid uint64) error          { return ErrLinuxOnly }
+func (r *SysRunner) DelAllowCgroup(cgid uint64) error          { return ErrLinuxOnly }
+func (r *SysRunner) AddAllowComm(comm string) error            { return ErrLinuxOnly }
+func (r *SysRunner) DelAllowComm(comm string) error            { return ErrLinuxOnly }
+func (r *SysRunner) ListAllowlist() (SysAllowlistSnapshot, error) {
+	return SysAllowlistSnapshot{}, ErrLinuxOnly
+}
+func (r *SysRunner) ListProcs() ([]SysProcEntry, error) { return nil, ErrLinuxOnly }
+func (r *SysRunner) WatchEvents(ctx context.Context, handler func(SysEvent) bool) error {
+	return ErrLinuxOnly
+}
+func (r *SysRunner) WatchSamples(ctx context.Context, handler func(SysSampleEvent) bool) error {
+	return ErrLinuxOnly
+}
+func (r *SysRunner) Close() error { return nil }
+
+func ReadSysStatsPinned(pinDir string) (SysStats, error) {
+	return SysStats{}, ErrLinuxOnly
+}
+func ReadSysProcsPinned(pinDir string) ([]SysProcEntry, error) { return nil, ErrLinuxOnly }
+func HotSwapSysPinned(pinDir string, modelID uint8, model nn.V2Model) (uint32, error) {
+	return 0, ErrLinuxOnly
+}
+func ReadSysCtrlPinned(pinDir string, modelID uint8) (SysCtrl, error) {
+	return SysCtrl{}, ErrLinuxOnly
+}
+func SetSysCtrlPinned(pinDir string, modelID uint8, ctrl SysCtrl) error {
+	return ErrLinuxOnly
+}
+func WatchSysEvents(ctx context.Context, pinDir string, handler func(SysEvent) bool) error {
+	return ErrLinuxOnly
+}
+func AddSysAllowPIDPinned(pinDir string, pid uint32) error     { return ErrLinuxOnly }
+func DelSysAllowPIDPinned(pinDir string, pid uint32) error     { return ErrLinuxOnly }
+func AddSysAllowCgroupPinned(pinDir string, cgid uint64) error { return ErrLinuxOnly }
+func DelSysAllowCgroupPinned(pinDir string, cgid uint64) error { return ErrLinuxOnly }
+func AddSysAllowCommPinned(pinDir string, comm string) error   { return ErrLinuxOnly }
+func DelSysAllowCommPinned(pinDir string, comm string) error   { return ErrLinuxOnly }
+func ListSysAllowlistPinned(pinDir string) (SysAllowlistSnapshot, error) {
+	return SysAllowlistSnapshot{}, ErrLinuxOnly
+}
+func TightenXDPFromSysPinned(xdpPinDir string, bump uint8) error { return ErrLinuxOnly }
+
+// VerifySysAll performs static CO-RE ELF (.BTF/.BTF.ext + bytecode) verification on non-Linux hosts.
+func VerifySysAll() (VerifyReport, error) {
+	return verifyELFStatic("sysv2", _Sysv2Bytes, loadSysv2)
+}

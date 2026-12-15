@@ -1,0 +1,229 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
+)
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	fn()
+	_ = w.Close()
+	os.Stdout = old
+	out := <-done
+	_ = r.Close()
+	return out
+}
+
+func TestSysTrainSyntheticAndDataset(t *testing.T) {
+	tmp := t.TempDir()
+	weights := filepath.Join(tmp, "sys_model.json")
+	samples := filepath.Join(tmp, "sys_samples.json")
+	var rc int
+	stdout := captureStdout(t, func() {
+		rc = run([]string{
+			"sys-train",
+			"--epochs", "1",
+			"--seed", "2026",
+			"--out-weights", weights,
+			"--out-samples", samples,
+			"--json",
+		})
+	})
+	if rc != 0 {
+		t.Fatalf("sys-train synthetic rc=%d", rc)
+	}
+	var summary struct {
+		TrainSamples  int     `json:"train_samples"`
+		TestSamples   int     `json:"test_samples"`
+		QuantAccuracy float64 `json:"quant_accuracy"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &summary); err != nil {
+		t.Fatalf("decode sys-train --json: %v\n%s", err, stdout)
+	}
+	if summary.TrainSamples == 0 || summary.TestSamples == 0 {
+		t.Fatalf("unexpected sample counts: %+v", summary)
+	}
+	if _, err := nn.LoadV2JSON(weights); err != nil {
+		t.Fatalf("load trained sys weights: %v", err)
+	}
+	if _, err := os.Stat(samples); err != nil {
+		t.Fatalf("out-samples missing: %v", err)
+	}
+
+	// Dataset path with --label-map and --out-scaler.
+	dsPath := filepath.Join(tmp, "custom_labels.csv")
+	var b strings.Builder
+	header := make([]string, 0, nn.V2InDim+1)
+	for i := range nn.V2InDim {
+		header = append(header, "f"+string(rune('0'+i/10))+string(rune('0'+i%10)))
+	}
+	header = append(header, "kind")
+	b.WriteString(strings.Join(header, ","))
+	b.WriteByte('\n')
+	names := []string{"benign_sys", "priv_escalation", "mem_corruption", "code_injection", "fileless_exec", "container_escape", "kernel_tamper", "cred_exfil_shell"}
+	for c := range 8 {
+		for range 4 {
+			for i := range nn.V2InDim {
+				if i >= c*8 && i < (c+1)*8 {
+					b.WriteString("100")
+				} else {
+					b.WriteString("-20")
+				}
+				if i < nn.V2InDim-1 {
+					b.WriteByte(',')
+				}
+			}
+			b.WriteByte(',')
+			b.WriteString(names[c])
+			b.WriteByte('\n')
+		}
+	}
+	if err := os.WriteFile(dsPath, []byte(b.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dsWeights := filepath.Join(tmp, "sys_ds_model.json")
+	dsScaler := filepath.Join(tmp, "sys_ds_scaler.json")
+	if rc := run([]string{
+		"sys-train",
+		"--dataset", dsPath,
+		"--label-col", "kind",
+		"--epochs", "1",
+		"--out-weights", dsWeights,
+		"--out-scaler", dsScaler,
+	}); rc != 0 {
+		t.Fatalf("sys-train --dataset rc=%d", rc)
+	}
+	if _, err := nn.LoadV2JSON(dsWeights); err != nil {
+		t.Fatalf("load dataset-trained sys weights: %v", err)
+	}
+	if _, err := os.Stat(dsScaler); err != nil {
+		t.Fatalf("out-scaler missing: %v", err)
+	}
+
+	// Validation errors.
+	if rc := run([]string{"sys-train", "--out-scaler", dsScaler}); rc != 2 {
+		t.Fatalf("expected rc=2 for --out-scaler without --dataset, got %d", rc)
+	}
+	if rc := run([]string{"sys-train", "--label-map", "badentry"}); rc != 2 {
+		t.Fatalf("expected rc=2 for invalid --label-map, got %d", rc)
+	}
+}
+
+func TestSysFlagParsingAndValidation(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"sys_train_neg_epochs", []string{"sys-train", "--epochs", "-1"}, 2},
+		{"sys_serve_bad_enforce", []string{"sys-serve", "--enforce", "bogus"}, 2},
+		{"sys_serve_bad_mask", []string{"sys-serve", "--policy-mask", "zzz"}, 2},
+		{"sys_serve_bad_conf", []string{"sys-serve", "--conf-threshold", "300"}, 2},
+		{"sys_serve_bad_stride", []string{"sys-serve", "--eval-stride", "0"}, 2},
+		{"sys_serve_lsm_conflict", []string{"sys-serve", "--enforce", "lsm", "--no-lsm"}, 2},
+		{"sys_serve_bad_pid", []string{"sys-serve", "--allow-pid", "notapid"}, 2},
+		{"sys_serve_bad_cgroup", []string{"sys-serve", "--allow-cgroup", "notacgroup"}, 2},
+		{"sys_record_missing_out", []string{"sys-record"}, 2},
+		{"sys_record_bad_ext", []string{"sys-record", "--out", "/tmp/x.txt"}, 2},
+		{"sys_record_bad_label", []string{"sys-record", "--out", "/tmp/x.csv", "--label", "nope"}, 2},
+		{"sys_swap_missing_weights", []string{"sys-swap"}, 2},
+		{"sys_swap_bad_model", []string{"sys-swap", "--weights", "x.json", "--model-id", "9"}, 2},
+		{"sys_policy_bad_model", []string{"sys-policy", "--model-id", "9"}, 2},
+		{"sys_policy_bad_enforce", []string{"sys-policy", "--enforce", "bogus"}, 2},
+		{"sys_policy_bad_mask", []string{"sys-policy", "--policy-mask", "zzz"}, 2},
+		{"sys_policy_bad_conf_hi", []string{"sys-policy", "--conf-threshold", "300"}, 2},
+		{"sys_policy_bad_conf_lo", []string{"sys-policy", "--conf-threshold", "-2"}, 2},
+		{"sys_policy_bad_stride", []string{"sys-policy", "--eval-stride", "0"}, 2},
+		{"sys_policy_bad_audit_all", []string{"sys-policy", "--audit-all", "maybe"}, 2},
+		{"sys_allowlist_bad_op", []string{"sys-allowlist", "bogus"}, 2},
+		{"sys_allowlist_add_no_target", []string{"sys-allowlist", "add"}, 2},
+		{"sys_allowlist_bad_cgroup", []string{"sys-allowlist", "add", "--cgroup", "notacgroup"}, 2},
+		{"sys_watch_neg_count", []string{"sys-watch", "--count", "-1"}, 2},
+		{"sys_procs_neg_limit", []string{"sys-procs", "--limit", "-1"}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := run(tc.args); got != tc.want {
+				t.Fatalf("run(%v) = %d, want %d", tc.args, got, tc.want)
+			}
+		})
+	}
+
+	// Help for every sys-* subcommand must exit 0.
+	for _, cmd := range []string{
+		"sys-train", "sys-serve", "sys-record", "sys-watch", "sys-procs",
+		"sys-stats", "sys-swap", "sys-policy", "sys-allowlist",
+	} {
+		t.Run("help_"+cmd, func(t *testing.T) {
+			if got := run([]string{cmd, "-h"}); got != 0 {
+				t.Fatalf("run([%s -h]) = %d, want 0", cmd, got)
+			}
+		})
+	}
+}
+
+func TestSysVerifyJSONAndHelp(t *testing.T) {
+	var rc int
+	stdout := captureStdout(t, func() {
+		rc = run([]string{"verify", "--json"})
+	})
+	if rc != 0 {
+		t.Fatalf("verify --json rc=%d", rc)
+	}
+	var out struct {
+		Sys struct {
+			HasBTF    bool `json:"has_btf"`
+			HasBTFExt bool `json:"has_btf_ext"`
+			Programs  []struct {
+				Name     string `json:"name"`
+				FloatOps int    `json:"float_ops"`
+			} `json:"programs"`
+		} `json:"sys"`
+	}
+	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
+		t.Fatalf("decode verify --json: %v\n%s", err, stdout)
+	}
+	if !out.Sys.HasBTF || !out.Sys.HasBTFExt {
+		t.Fatalf("sys bundle missing BTF metadata: %+v", out.Sys)
+	}
+	if len(out.Sys.Programs) != 20 {
+		t.Fatalf("sys program count = %d, want 20", len(out.Sys.Programs))
+	}
+	for _, p := range out.Sys.Programs {
+		if p.FloatOps != 0 {
+			t.Fatalf("sys program %s has float_ops=%d, want 0", p.Name, p.FloatOps)
+		}
+	}
+
+	helpOut := captureStdout(t, func() {
+		if got := run([]string{"help"}); got != 0 {
+			t.Fatalf("help rc=%d", got)
+		}
+	})
+	for _, cmd := range []string{
+		"sys-train", "sys-serve", "sys-record", "sys-watch", "sys-procs",
+		"sys-stats", "sys-swap", "sys-policy", "sys-allowlist",
+	} {
+		if !strings.Contains(helpOut, cmd) {
+			t.Fatalf("help output missing %q", cmd)
+		}
+	}
+}

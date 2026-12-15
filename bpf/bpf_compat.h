@@ -123,6 +123,85 @@ static long (*bpf_spin_lock)(struct bpf_spin_lock *lock) =
 static long (*bpf_spin_unlock)(struct bpf_spin_lock *lock) =
     (void *)BPF_FUNC_spin_unlock;
 
+/* Standard Linux 5.8-5.17+ BPF helpers used by sys process/credential tracing. */
+static __u64 (*bpf_get_current_pid_tgid)(void) =
+    (void *)BPF_FUNC_get_current_pid_tgid;
+
+static __u64 (*bpf_get_current_uid_gid)(void) =
+    (void *)BPF_FUNC_get_current_uid_gid;
+
+static long (*bpf_get_current_comm)(void *buf, __u32 size_of_buf) =
+    (void *)BPF_FUNC_get_current_comm;
+
+static __u64 (*bpf_get_current_cgroup_id)(void) =
+    (void *)BPF_FUNC_get_current_cgroup_id;
+
+static __u64 (*bpf_get_current_task)(void) =
+    (void *)BPF_FUNC_get_current_task;
+
+static struct task_struct *(*bpf_get_current_task_btf)(void) =
+    (void *)BPF_FUNC_get_current_task_btf;
+
+static long (*bpf_probe_read_kernel)(void *dst, __u32 size,
+                                     const void *unsafe_ptr) =
+    (void *)BPF_FUNC_probe_read_kernel;
+
+static long (*bpf_probe_read_kernel_str)(void *dst, __u32 size,
+                                         const void *unsafe_ptr) =
+    (void *)BPF_FUNC_probe_read_kernel_str;
+
+static long (*bpf_probe_read_user_str)(void *dst, __u32 size,
+                                       const void *unsafe_ptr) =
+    (void *)BPF_FUNC_probe_read_user_str;
+
+static long (*bpf_send_signal)(__u32 sig) =
+    (void *)BPF_FUNC_send_signal;
+
+#ifndef EPERM
+#define EPERM 1
+#endif
+#ifndef PROT_READ
+#define PROT_READ 1
+#endif
+#ifndef PROT_WRITE
+#define PROT_WRITE 2
+#endif
+#ifndef PROT_EXEC
+#define PROT_EXEC 4
+#endif
+#ifndef MAP_ANONYMOUS
+#define MAP_ANONYMOUS 0x20
+#endif
+#ifndef PF_KTHREAD
+#define PF_KTHREAD 0x00200000U
+#endif
+#ifndef SIGILL
+#define SIGILL 4
+#endif
+#ifndef SIGABRT
+#define SIGABRT 6
+#endif
+#ifndef SIGBUS
+#define SIGBUS 7
+#endif
+#ifndef SIGKILL
+#define SIGKILL 9
+#endif
+#ifndef SIGSEGV
+#define SIGSEGV 11
+#endif
+#ifndef SIGSTOP
+#define SIGSTOP 19
+#endif
+#ifndef SIGSYS
+#define SIGSYS 31
+#endif
+
+/* CO-RE field read into a caller-provided destination via probe_read_kernel. */
+#define BPF_CORE_READ_INTO(dst, src, field) \
+    bpf_probe_read_kernel((dst), sizeof(*(dst)), \
+        &(__builtin_preserve_access_index((src)->field)))
+
 struct syn_vlan_hdr {
     __be16 h_vlan_TCI;
     __be16 h_vlan_encapsulated_proto;

@@ -3,6 +3,7 @@ BIN := bin/syn4ps3
 RELEASE_BIN ?= syn4ps3
 VERIFY_BIN := bin/verify_core
 VERIFY_V2_BIN := bin/verify_v2
+VERIFY_SYS_BIN := bin/verify_sys
 
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo none)
@@ -13,8 +14,8 @@ RELEASE_TARGETS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd
 DIST ?= dist
 RELEASE_LDFLAGS ?= -s -w $(LDFLAGS)
 
-.PHONY: all vmlinux generate build train v2-train python-env check verify-static verify-kernel verify verify-arm64 \
-	test test-bpf test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
+.PHONY: all vmlinux generate build train v2-train sys-train python-env check verify-static verify-kernel verify verify-arm64 \
+	test test-bpf test-sys test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
 	bench-e2e bench-v2 test-all release-gate release-binaries verify-release release clean
 
 all: build
@@ -52,6 +53,9 @@ v2-train: build
 	./$(BIN) v2-train-flow --seed 4242 --epochs 220 --out-weights testdata/v2_flow_model.json
 	./$(BIN) v2-train-swarm --seed 7777 --epochs 200 --out-weights testdata/v2_swarm_model.json
 
+sys-train: build
+	./$(BIN) sys-train --seed 2026 --epochs 200 --out-weights testdata/v2_sys_model.json --out-samples ""
+
 check:
 	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then echo "gofmt needed: $$unformatted" >&2; exit 1; fi
 	@set -e; for t in $(RELEASE_TARGETS); do \
@@ -59,19 +63,23 @@ check:
 	done
 
 verify-static: build
-	@echo "[1/3] Running Clang Static Analyzer on bpf/nn_core.h + bpf/v2_core.h..."
+	@echo "[1/4] Running Clang Static Analyzer on bpf/nn_core.h + bpf/v2_core.h + bpf/sys_core.h..."
 	clang --analyze -Xanalyzer -analyzer-output=text -Wall -Werror -Wextra -o /dev/null verify/verify_core.c
 	clang --analyze -Xanalyzer -analyzer-output=text -Wall -Werror -Wextra -o /dev/null verify/verify_v2.c
-	@echo "[2/3] Running v1 UBSan/ASan bounds & checksum proof harness (120,000 trials)..."
+	clang --analyze -Xanalyzer -analyzer-output=text -Wall -Werror -Wextra -o /dev/null verify/verify_sys.c
+	@echo "[2/4] Running v1 UBSan/ASan bounds & checksum proof harness (120,000 trials)..."
 	clang -O2 -Wall -Werror -Wextra -fsanitize=address,undefined,signed-integer-overflow,shift,bounds -fno-sanitize-recover=all verify/verify_core.c -o $(VERIFY_BIN)
 	./$(VERIFY_BIN)
-	@echo "[3/3] Running v2 3-layer residual GELU/Softmax UBSan/ASan harness (26.88M MACs)..."
+	@echo "[3/4] Running v2 3-layer residual GELU/Softmax UBSan/ASan harness (26.88M MACs)..."
 	clang -O2 -Wall -Werror -Wextra -fsanitize=address,undefined,signed-integer-overflow,shift,bounds -fno-sanitize-recover=all verify/verify_v2.c -lm -o $(VERIFY_V2_BIN)
 	./$(VERIFY_V2_BIN)
+	@echo "[4/4] Running sys host-event feature/MLP UBSan/ASan harness..."
+	clang -O2 -Wall -Werror -Wextra -fsanitize=address,undefined,signed-integer-overflow,shift,bounds -fno-sanitize-recover=all verify/verify_sys.c -lm -o $(VERIFY_SYS_BIN)
+	./$(VERIFY_SYS_BIN)
 	./$(BIN) verify
 
 verify-kernel: build
-	@echo "[4/4] Auditing CO-RE BTF metadata and Linux kernel eBPF verifier proofs (14 programs)..."
+	@echo "[4/4] Auditing CO-RE BTF metadata and Linux kernel eBPF verifier proofs (34 programs)..."
 	sudo ./$(BIN) verify
 
 verify: verify-static verify-kernel
@@ -84,6 +92,9 @@ test:
 
 test-bpf:
 	sudo env "PATH=$$PATH" "GOPATH=$$(go env GOPATH)" "GOMODCACHE=$$(go env GOMODCACHE)" $(GO) test -v -count=1 ./internal/bpf
+
+test-sys: build
+	sudo ./scripts/test_sys.sh
 
 test-e2e: build
 	sudo ./scripts/test_netns.sh
@@ -109,7 +120,7 @@ bench-e2e: build
 bench-v2: build
 	sudo ./scripts/bench_v2_netns.sh
 
-test-all: verify test test-bpf test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 bench-e2e
+test-all: verify test test-bpf test-sys test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 bench-e2e
 
 # The gate a tag must pass before release binaries are built or published.
 release-gate: check test

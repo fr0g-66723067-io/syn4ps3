@@ -1,0 +1,45 @@
+[Unit]
+Description=syn4ps3 System-Wide eBPF ML Behavior Monitor & Enforcer
+Documentation=https://github.com/fr0g-66723067-io/syn4ps3
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=syn4ps3
+Group=syn4ps3
+ExecStart=/usr/local/bin/syn4ps3 sys-serve \
+  --weights /etc/syn4ps3/v2_sys_model.json \
+  --enforce audit \
+  --pin-dir /sys/fs/bpf/syn4ps3_sys \
+  --metrics-listen 127.0.0.1:9110
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=10s
+
+# Required Linux capabilities. CAP_BPF and CAP_PERFMON cover program loading
+# and perf/ringbuf telemetry; CAP_SYS_ADMIN is required by the kernel to attach
+# BPF LSM trampolines (lsm/bpf). Drop CAP_SYS_ADMIN and run the unit with
+# --no-lsm when operating tracepoint-only.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
+AmbientCapabilities=CAP_BPF CAP_PERFMON CAP_SYS_ADMIN
+NoNewPrivileges=yes
+LimitMEMLOCK=infinity
+
+# Filesystem & kernel hardening
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictNamespaces=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadOnlyPaths=/etc/syn4ps3
+ReadWritePaths=/sys/fs/bpf
+
+[Install]
+WantedBy=multi-user.target

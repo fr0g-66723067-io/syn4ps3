@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/swarm"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
@@ -23,6 +25,8 @@ import (
 const (
 	defaultMaxLineBytes  = 4 * 1024 * 1024 // 4 MiB
 	defaultMaxConcurrent = 8
+	defaultSysPinDir     = "/sys/fs/bpf/syn4ps3_sys"
+	sysBPFPinRoot        = "/sys/fs/bpf/"
 )
 
 var supportedProtocolVersions = map[string]bool{
@@ -38,7 +42,40 @@ type ServerOptions struct {
 	AuditLog       io.Writer // structured JSON audit log sink (defaults to os.Stderr)
 	MaxLineBytes   int
 	MaxConcurrent  int
-	RequireInit    bool // if true, reject tools/list and tools/call until initialize completes
+	RequireInit    bool   // if true, reject tools/list and tools/call until initialize completes
+	SysPinDir      string // pinned sys tracer map directory (default /sys/fs/bpf/syn4ps3_sys)
+}
+
+// sysHooks wraps the pinned sys tracer BPF operations so tests can exercise the
+// MCP tools without root or live pinned maps.
+type sysHooks struct {
+	readStats      func(pinDir string) (bpf.SysStats, error)
+	readProcs      func(pinDir string) ([]bpf.SysProcEntry, error)
+	readCtrl       func(pinDir string, modelID uint8) (bpf.SysCtrl, error)
+	setCtrl        func(pinDir string, modelID uint8, ctrl bpf.SysCtrl) error
+	listAllowlist  func(pinDir string) (bpf.SysAllowlistSnapshot, error)
+	addAllowPID    func(pinDir string, pid uint32) error
+	delAllowPID    func(pinDir string, pid uint32) error
+	addAllowCgroup func(pinDir string, cgid uint64) error
+	delAllowCgroup func(pinDir string, cgid uint64) error
+	addAllowComm   func(pinDir string, comm string) error
+	delAllowComm   func(pinDir string, comm string) error
+}
+
+func defaultSysHooks() sysHooks {
+	return sysHooks{
+		readStats:      bpf.ReadSysStatsPinned,
+		readProcs:      bpf.ReadSysProcsPinned,
+		readCtrl:       bpf.ReadSysCtrlPinned,
+		setCtrl:        bpf.SetSysCtrlPinned,
+		listAllowlist:  bpf.ListSysAllowlistPinned,
+		addAllowPID:    bpf.AddSysAllowPIDPinned,
+		delAllowPID:    bpf.DelSysAllowPIDPinned,
+		addAllowCgroup: bpf.AddSysAllowCgroupPinned,
+		delAllowCgroup: bpf.DelSysAllowCgroupPinned,
+		addAllowComm:   bpf.AddSysAllowCommPinned,
+		delAllowComm:   bpf.DelSysAllowCommPinned,
+	}
 }
 
 // Server exposes the syn4ps3 XDP neural swarm to any LLM via MCP JSON-RPC 2.0 over stdio.
@@ -54,6 +91,8 @@ type Server struct {
 	maxLineBytes   int
 	maxConcurrent  int
 	requireInit    bool
+	sysPinDir      string
+	sys            sysHooks
 
 	initialized atomic.Bool
 	writeMu     sync.Mutex
@@ -83,6 +122,10 @@ func NewServerWithOptions(coord *swarm.Coordinator, opts ServerOptions) *Server 
 	if audit == nil {
 		audit = os.Stderr
 	}
+	sysPinDir := opts.SysPinDir
+	if sysPinDir == "" {
+		sysPinDir = defaultSysPinDir
+	}
 	var allowed map[string]bool
 	if len(opts.AllowedTools) > 0 {
 		allowed = make(map[string]bool, len(opts.AllowedTools))
@@ -102,6 +145,8 @@ func NewServerWithOptions(coord *swarm.Coordinator, opts ServerOptions) *Server 
 		maxLineBytes:   maxLine,
 		maxConcurrent:  maxConc,
 		requireInit:    opts.RequireInit,
+		sysPinDir:      sysPinDir,
+		sys:            defaultSysHooks(),
 	}
 }
 
@@ -488,7 +533,7 @@ func (s *Server) handleRequest(req rpcRequest) rpcResponse {
 
 func isAlwaysMutatingTool(name string) bool {
 	switch name {
-	case "swarm_dispatch_latent", "swarm_plugin_load", "swarm_plugin_unload", "swarm_adapt", "swarm_blob_sync":
+	case "swarm_dispatch_latent", "swarm_plugin_load", "swarm_plugin_unload", "swarm_adapt", "swarm_blob_sync", "sys_policy_set":
 		return true
 	default:
 		return false
@@ -721,7 +766,91 @@ func (s *Server) toolSpecs() []toolSpec {
 				},
 			},
 		},
+		{
+			Name:        "sys_stats",
+			Description: "Read live host/kernel-event behavioral tracer counters and enforcement state from the pinned sys BPF maps.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"pin_dir": map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
+				},
+			},
+		},
+		{
+			Name:        "sys_procs",
+			Description: "List live tracked processes from the pinned sys behavioral tracer process map.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"limit":   map[string]any{"type": "integer", "minimum": 1, "maximum": 256, "default": 50},
+					"pin_dir": map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
+				},
+			},
+		},
+		{
+			Name:        "sys_policy_set",
+			Description: "Update the pinned sys tracer control policy (enforcement mode, policy mask, confidence threshold, evaluation stride).",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"model_id":       map[string]any{"type": "integer", "minimum": 0, "default": 0},
+					"enforce_mode":   map[string]any{"type": "string", "enum": []string{"audit", "lsm", "sigstop", "sigkill", "signal-stop", "signal-kill"}},
+					"policy_mask":    map[string]any{"type": "integer", "minimum": 0},
+					"conf_threshold": map[string]any{"type": "integer", "minimum": 0, "maximum": 255},
+					"eval_stride":    map[string]any{"type": "integer", "minimum": 1, "maximum": 255},
+					"pin_dir":        map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
+				},
+			},
+		},
+		{
+			Name:        "sys_allowlist",
+			Description: "List or modify the pinned sys tracer allowlist (PIDs, cgroup IDs, process comms). list is read-only; add/del are mutating.",
+			InputSchema: map[string]any{
+				"type":     "object",
+				"required": []string{"op"},
+				"properties": map[string]any{
+					"op":        map[string]any{"type": "string", "enum": []string{"list", "add", "del"}},
+					"pid":       map[string]any{"type": "integer", "minimum": 1},
+					"cgroup_id": map[string]any{"type": "integer", "minimum": 1},
+					"comm":      map[string]any{"type": "string"},
+					"pin_dir":   map[string]any{"type": "string", "description": "optional; must match the server-configured sys pin directory"},
+				},
+			},
+		},
 	}
+}
+
+func validateSysPinDir(dir string) error {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return errInvalidParams("sys pin_dir must be an absolute path")
+	}
+	clean := filepath.Clean(dir)
+	if clean != dir {
+		return errInvalidParams("sys pin_dir %q must be clean (no . or .. components or trailing slash)", dir)
+	}
+	if !strings.HasPrefix(clean, sysBPFPinRoot) {
+		return errInvalidParams("sys pin_dir %q must reside under %s", dir, sysBPFPinRoot)
+	}
+	return nil
+}
+
+// resolveSysPinDir validates the optional per-call pin_dir argument and returns
+// the server-configured pin directory. Clients can never point the server at an
+// arbitrary filesystem path.
+func (s *Server) resolveSysPinDir(arg string) (string, error) {
+	if err := validateSysPinDir(s.sysPinDir); err != nil {
+		return "", err
+	}
+	if arg == "" {
+		return s.sysPinDir, nil
+	}
+	if err := validateSysPinDir(arg); err != nil {
+		return "", err
+	}
+	if arg != s.sysPinDir {
+		return "", errInvalidParams("pin_dir %q does not match configured sys pin directory", arg)
+	}
+	return s.sysPinDir, nil
 }
 
 func decodeOptionalArgs(raw json.RawMessage, dst any) error {
@@ -1158,7 +1287,272 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) (any, error) {
 		}
 		return s.coord.BlobSync(a.SourceNode, a.Kind, a.Path, a.ModelID)
 
+	case "sys_stats":
+		if err := s.toolPermitted(name, false); err != nil {
+			return nil, err
+		}
+		var a struct {
+			PinDir string `json:"pin_dir"`
+		}
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		pinDir, err := s.resolveSysPinDir(a.PinDir)
+		if err != nil {
+			return nil, err
+		}
+		if s.sys.readStats == nil {
+			return nil, fmt.Errorf("sys stats reader not configured")
+		}
+		stats, err := s.sys.readStats(pinDir)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"pin_dir": pinDir,
+			"stats":   stats,
+		}, nil
+
+	case "sys_procs":
+		if err := s.toolPermitted(name, false); err != nil {
+			return nil, err
+		}
+		var a struct {
+			Limit  int    `json:"limit"`
+			PinDir string `json:"pin_dir"`
+		}
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		limit := a.Limit
+		if limit == 0 {
+			limit = 50
+		}
+		if limit < 1 || limit > 256 {
+			return nil, errInvalidParams("limit %d out of range [1..256]", a.Limit)
+		}
+		pinDir, err := s.resolveSysPinDir(a.PinDir)
+		if err != nil {
+			return nil, err
+		}
+		if s.sys.readProcs == nil {
+			return nil, fmt.Errorf("sys procs reader not configured")
+		}
+		procs, err := s.sys.readProcs(pinDir)
+		if err != nil {
+			return nil, err
+		}
+		total := len(procs)
+		if len(procs) > limit {
+			procs = procs[:limit]
+		}
+		if procs == nil {
+			procs = []bpf.SysProcEntry{}
+		}
+		return map[string]any{
+			"pin_dir": pinDir,
+			"total":   total,
+			"limit":   limit,
+			"procs":   procs,
+		}, nil
+
+	case "sys_policy_set":
+		if err := s.toolPermitted(name, true); err != nil {
+			return nil, err
+		}
+		var a struct {
+			ModelID       uint8   `json:"model_id"`
+			EnforceMode   string  `json:"enforce_mode"`
+			PolicyMask    *uint32 `json:"policy_mask"`
+			ConfThreshold *int    `json:"conf_threshold"`
+			EvalStride    *int    `json:"eval_stride"`
+			PinDir        string  `json:"pin_dir"`
+		}
+		if err := decodeOptionalArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		if a.ModelID >= wire.V2MaxModels {
+			return nil, errInvalidParams("model_id %d out of range [0..%d]", a.ModelID, wire.V2MaxModels-1)
+		}
+		if a.EnforceMode == "" && a.PolicyMask == nil && a.ConfThreshold == nil && a.EvalStride == nil {
+			return nil, errInvalidParams("at least one of enforce_mode, policy_mask, conf_threshold, eval_stride is required")
+		}
+		var mode uint8
+		if a.EnforceMode != "" {
+			var err error
+			mode, err = parseSysEnforceModeArg(a.EnforceMode)
+			if err != nil {
+				return nil, errInvalidParams("%v", err)
+			}
+		}
+		if a.ConfThreshold != nil && (*a.ConfThreshold < 0 || *a.ConfThreshold > 255) {
+			return nil, errInvalidParams("conf_threshold %d out of range [0..255]", *a.ConfThreshold)
+		}
+		if a.EvalStride != nil && (*a.EvalStride < 1 || *a.EvalStride > 255) {
+			return nil, errInvalidParams("eval_stride %d out of range [1..255]", *a.EvalStride)
+		}
+		pinDir, err := s.resolveSysPinDir(a.PinDir)
+		if err != nil {
+			return nil, err
+		}
+		if s.sys.readCtrl == nil || s.sys.setCtrl == nil {
+			return nil, fmt.Errorf("sys policy accessor not configured")
+		}
+		ctrl, err := s.sys.readCtrl(pinDir, a.ModelID)
+		if err != nil {
+			return nil, err
+		}
+		if a.EnforceMode != "" {
+			ctrl.EnforceMode = mode
+		}
+		if a.PolicyMask != nil {
+			ctrl.PolicyMask = *a.PolicyMask
+		}
+		if a.ConfThreshold != nil {
+			ctrl.ConfThreshold = uint8(*a.ConfThreshold)
+		}
+		if a.EvalStride != nil {
+			ctrl.EvalStride = uint8(*a.EvalStride)
+		}
+		if err := s.sys.setCtrl(pinDir, a.ModelID, ctrl); err != nil {
+			return nil, err
+		}
+		return map[string]any{
+			"pin_dir":  pinDir,
+			"model_id": a.ModelID,
+			"ctrl":     ctrl,
+		}, nil
+
+	case "sys_allowlist":
+		var a struct {
+			Op       string  `json:"op"`
+			PID      *uint32 `json:"pid"`
+			CgroupID *uint64 `json:"cgroup_id"`
+			Comm     string  `json:"comm"`
+			PinDir   string  `json:"pin_dir"`
+		}
+		if err := decodeRequiredArgs(rawArgs, &a); err != nil {
+			return nil, err
+		}
+		isMutating := false
+		switch a.Op {
+		case "list":
+		case "add", "del":
+			isMutating = true
+		default:
+			return nil, errInvalidParams("unsupported allowlist op %q (use list, add, del)", a.Op)
+		}
+		if err := s.toolPermitted(name, isMutating); err != nil {
+			return nil, err
+		}
+		pinDir, err := s.resolveSysPinDir(a.PinDir)
+		if err != nil {
+			return nil, err
+		}
+		if a.Op == "list" {
+			if s.sys.listAllowlist == nil {
+				return nil, fmt.Errorf("sys allowlist reader not configured")
+			}
+			snap, err := s.sys.listAllowlist(pinDir)
+			if err != nil {
+				return nil, err
+			}
+			if snap.PIDs == nil {
+				snap.PIDs = []uint32{}
+			}
+			if snap.Cgroups == nil {
+				snap.Cgroups = []uint64{}
+			}
+			if snap.Comms == nil {
+				snap.Comms = []string{}
+			}
+			return map[string]any{
+				"pin_dir":   pinDir,
+				"allowlist": snap,
+			}, nil
+		}
+		// add / del: exactly one target selector must be provided.
+		provided := 0
+		if a.PID != nil {
+			provided++
+		}
+		if a.CgroupID != nil {
+			provided++
+		}
+		if a.Comm != "" {
+			provided++
+		}
+		if provided != 1 {
+			return nil, errInvalidParams("provide exactly one of pid, cgroup_id, comm for allowlist %s", a.Op)
+		}
+		var target map[string]any
+		switch {
+		case a.PID != nil:
+			if *a.PID == 0 {
+				return nil, errInvalidParams("pid must be non-zero")
+			}
+			var fn func(string, uint32) error
+			if a.Op == "add" {
+				fn = s.sys.addAllowPID
+			} else {
+				fn = s.sys.delAllowPID
+			}
+			if fn == nil {
+				return nil, fmt.Errorf("sys allowlist writer not configured")
+			}
+			if err := fn(pinDir, *a.PID); err != nil {
+				return nil, err
+			}
+			target = map[string]any{"pid": *a.PID}
+		case a.CgroupID != nil:
+			if *a.CgroupID == 0 {
+				return nil, errInvalidParams("cgroup_id must be non-zero")
+			}
+			var fn func(string, uint64) error
+			if a.Op == "add" {
+				fn = s.sys.addAllowCgroup
+			} else {
+				fn = s.sys.delAllowCgroup
+			}
+			if fn == nil {
+				return nil, fmt.Errorf("sys allowlist writer not configured")
+			}
+			if err := fn(pinDir, *a.CgroupID); err != nil {
+				return nil, err
+			}
+			target = map[string]any{"cgroup_id": *a.CgroupID}
+		default:
+			var fn func(string, string) error
+			if a.Op == "add" {
+				fn = s.sys.addAllowComm
+			} else {
+				fn = s.sys.delAllowComm
+			}
+			if fn == nil {
+				return nil, fmt.Errorf("sys allowlist writer not configured")
+			}
+			if err := fn(pinDir, a.Comm); err != nil {
+				return nil, err
+			}
+			target = map[string]any{"comm": a.Comm}
+		}
+		return map[string]any{
+			"pin_dir": pinDir,
+			"op":      a.Op,
+			"updated": target,
+		}, nil
+
 	default:
 		return nil, errInvalidParams("unknown tool %q", name)
 	}
+}
+
+func parseSysEnforceModeArg(s string) (uint8, error) {
+	switch s {
+	case "signal-stop":
+		s = "sigstop"
+	case "signal-kill":
+		s = "sigkill"
+	}
+	return bpf.ParseSysEnforceMode(s)
 }

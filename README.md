@@ -1,6 +1,6 @@
 # syn4ps3
 
-CPU-only Linux eBPF CO-RE XDP + Go neural inference engine, hot-pluggable kernel module fabric, and machine-speed binary swarm actuator. Executes quantized fixed-point MLPs directly inside XDP hooks over IPv4 UDP (`float_ops=0`), bridges LLMs to edge nodes via 14 MCP JSON-RPC 2.0 tools over 64-byte `int8` latent vectors, forwards quantized tensors node-to-node inside XDP across L2 and strict `rp_filter=1` routed L3 networks (`bpf_fib_lookup` + zero-drop cold-ARP fallback), and synchronizes distributed KV state, quorum lease locks, and multi-KB binary blobs/models across a self-healing binary peer mesh (`"SYNK"`).
+CPU-only Linux eBPF CO-RE XDP + host/kernel-event + Go neural inference engine, hot-pluggable kernel module fabric, and machine-speed binary swarm actuator. Executes quantized fixed-point MLPs directly inside XDP hooks over IPv4/IPv6 UDP and inside system-wide tracepoint/fentry/BPF LSM hooks (`float_ops=0`), bridges LLMs to edge nodes via 18 MCP JSON-RPC 2.0 tools over 64-byte `int8` latent vectors, forwards quantized tensors node-to-node inside XDP across L2 and strict `rp_filter=1` routed L3 networks (`bpf_fib_lookup` + zero-drop cold-ARP fallback), and synchronizes distributed KV state, quorum lease locks, and multi-KB binary blobs/models across a self-healing binary peer mesh (`"SYNK"`).
 
 ## Install
 
@@ -23,7 +23,7 @@ chmod +x "syn4ps3_${VERSION}_${OS}_${ARCH}"
 
 ### Build from source (pure Go, no Clang required)
 
-Precompiled CO-RE eBPF objects (`internal/bpf/xdp{nn,v2,plug}_bpfel.o`) are committed in the tree, so building the CLI requires only **Go `1.27.3+`** (`CGO_ENABLED=0`):
+Precompiled CO-RE eBPF objects (`internal/bpf/{xdpnn,xdpv2,xdpplug,sysv2}_bpfel.o`) are committed in the tree, so building the CLI requires only **Go `1.27.3+`** (`CGO_ENABLED=0`):
 
 ```bash
 go build -o bin/syn4ps3 ./cmd/syn4ps3
@@ -55,7 +55,7 @@ python3 -m venv .venv
 | Target | Build & CLI Clients / `serve-udp` / `mcp-serve` / Static `verify` | Linux XDP / eBPF Runtime | Status |
 | --- | --- | --- | --- |
 | `linux/amd64` | Full | Full (v1: Linux `5.8+`; v2 & plugins: Linux `5.17+` with `CONFIG_DEBUG_INFO_BTF=y`) | Tested & benchmarked on Linux `7.0` |
-| `linux/arm64` | Full | CO-RE little-endian (`bpfel`) compatible | Verified on Linux `6.8.0-147-generic` (`aarch64` QEMU: all 14 CO-RE programs + 9 `BPF_PROG_TEST_RUN` suites) |
+| `linux/arm64` | Full | CO-RE little-endian (`bpfel`) compatible | Verified on Linux `6.8.0-147-generic` (`aarch64` QEMU: all 34 CO-RE programs + `BPF_PROG_TEST_RUN` suites) |
 | `darwin/amd64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
 | `darwin/arm64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
 | `windows/amd64` | Full | Returns `ErrLinuxOnly` | Cross-compiled in CI |
@@ -67,7 +67,7 @@ Privileged Linux XDP/netns integration suites additionally require `CAP_BPF` + `
 ### Unprivileged (any OS: Linux, macOS, Windows)
 
 ```bash
-# Audit all 14 embedded CO-RE eBPF programs (.BTF, .BTF.ext, float_ops=0)
+# Audit all 34 embedded CO-RE eBPF programs (.BTF, .BTF.ext, float_ops=0)
 ./bin/syn4ps3 verify
 
 # Run userspace v1 UDP inference baseline and verify bit-exact parity
@@ -140,7 +140,7 @@ func main() {
 
 ### Runnable Examples (`examples/`)
 
-Four end-to-end applications built on `pkg/syn4ps3` run unprivileged on Linux, macOS, and Windows (via `ListenV2UDP` / `v2-serve-udp`) and switch to live Linux kernel XDP (`v2-serve` / `swarm-node`) with `--addr` or `--nodes`:
+Five end-to-end applications built on `pkg/syn4ps3` run unprivileged on Linux, macOS, and Windows (via `ListenV2UDP` / `v2-serve-udp`) and switch to live Linux kernel XDP (`v2-serve` / `swarm-node`) with `--addr` or `--nodes`:
 
 | Example | What it demonstrates | Quick Run |
 | --- | --- | --- |
@@ -148,13 +148,15 @@ Four end-to-end applications built on `pkg/syn4ps3` run unprivileged on Linux, m
 | [examples/02-adaptive-controller](examples/02-adaptive-controller/README.md) | Closed-loop SipHash-2-4 authenticated Observe -> Decide -> Act controller (`PolicySetV2`, atomic slot-flip `WeightDeltaV2`, replay rejection proof, `FlowResetV2`) | `go run ./examples/02-adaptive-controller` |
 | [examples/03-mcp-edge-swarm](examples/03-mcp-edge-swarm/README.md) | Zero-dependency Go MCP JSON-RPC 2.0 stdio client driving `syn4ps3 mcp-serve` (protocol negotiation, read-only policy denial + audit log, live `swarm_ping`, and `--live-swarm` 2-node XDP orchestration via `run_live_xdp.sh`) | `go run ./examples/03-mcp-edge-swarm` |
 | [examples/04-pcap-to-xdp-defense](examples/04-pcap-to-xdp-defense/README.md) | End-to-end PCAPNG capture -> `v2-extract-pcap` -> PyTorch QAT (`tools/qat_v2.py`) -> `v2-quantize` -> `v2-serve-udp --metrics-listen` -> Go SDK scoring + Prometheus `/metrics` scrape | `./examples/04-pcap-to-xdp-defense/run.sh` |
+| [examples/05-kernel-event-guard](examples/05-kernel-event-guard/README.md) | Host/kernel-event behavioral guard: `sys-train` -> `sys-serve` (audit-first, `--scope-cgroup`) -> `sys-record` -> retrain -> live `sys-policy` / `sys-allowlist` exercise with PID 1/kthread/self hard-exemptions | `./examples/05-kernel-event-guard/run.sh` |
 
 ### Privileged Linux XDP & Swarm Verification
 
 ```bash
 make build          # build bin/syn4ps3 (uses committed CO-RE .o; run 'make generate' to recompile C)
-make verify         # Clang Static Analyzer + UBSan/ASan + Linux kernel verifier audit (14 progs)
-make verify-arm64   # Boot Linux aarch64 kernel in QEMU and run 14 verifier proofs + BPF_PROG_TEST_RUN
+make verify         # Clang Static Analyzer + UBSan/ASan + Linux kernel verifier audit (34 progs)
+make verify-arm64   # Boot Linux aarch64 kernel in QEMU and run 34 verifier proofs + BPF_PROG_TEST_RUN
+make test-sys       # privileged sys tracepoint/fentry/LSM behavioral tracer E2E suite
 make test           # unprivileged Go -race unit suite
 make test-bpf       # privileged kernel BPF_PROG_TEST_RUN suite (v1 + v2 + all 4 plugins)
 make test-v2        # 2-netns native XDPDriverMode v2 inline-defense + throughput suite
@@ -171,12 +173,14 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 - **Dynamic Hot-Pluggable eBPF Kernel Modules ([bpf/xdp_plugins.c](bpf/xdp_plugins.c))**: 8 runtime slots (`v2_plugins[0..7]`) loading 4 independently verified CO-RE modules (`mod_entropy_probe`, `mod_xor_cipher`, dual-signature `mod_pattern_guard`, `mod_latency_beacon`) via `MapReplacements` with zero XDP detach, live Q8 EWMA telemetry, and autonomous in-kernel `conf_threshold` tightening.
 - **Zero-Copy XDP-to-XDP Forwarding & Cold-ARP/NDP Fallback (`OP_SWARM_FORWARD = 0x0C`)**: Source-IP-honest 2-node triangular forwarding over IPv4 (`AF_INET`) and IPv6 (`AF_INET6`) across L2 bridges (`69-87 us` median, 8-13x faster than userspace relay) and strict `rp_filter=1` routed L3 networks (`93 us` median) via `bpf_fib_lookup()`, authenticated at both Hop 1 and Hop 2, and backed by `v2_fwd_rb` zero-drop cold-neighbor fallback (`retries=0`).
 - **Zero-Downtime Key Rotation, Live Reload & Pure-Python Client**: Dual-key grace slot (`prev_auth_k0/k1`) in `v2_ctrl_map`, `v2-serve-udp`, and `"SYNK"` mesh enables rolling 128-bit key rotation via `SIGHUP` (`systemctl reload`) or `syn4ps3 v2-rotate-key` without detaching XDP or dropping packets. Pair with the zero-dependency pure-Python `"SYN5"` client ([tools/syn4ps3_client.py](tools/syn4ps3_client.py)) for direct ML-to-XDP scoring and policy control over IPv4/IPv6.
-- **Self-Healing Binary Peer Mesh & MCP Bridge (`"SYNK"` UDP `:9997`, `mcp-serve`)**: End-to-end domain-separated SipHash-2-4 authenticated control/return/peer frames, kernel-enforced `os.Root` filesystem sandboxing, 16-bucket hierarchical anti-entropy (verified under 30% `tc netem` loss), replicated Lamport GC watermarks + snapshot replacement, quorum lease locks with monotonic fencing tokens, multi-KB chunked file & live 2,928-byte model hot-swap sync, and 14 MCP tools over stdio (read-only by default).
+- **Self-Healing Binary Peer Mesh & MCP Bridge (`"SYNK"` UDP `:9997`, `mcp-serve`)**: End-to-end domain-separated SipHash-2-4 authenticated control/return/peer frames, kernel-enforced `os.Root` filesystem sandboxing, 16-bucket hierarchical anti-entropy (verified under 30% `tc netem` loss), replicated Lamport GC watermarks + snapshot replacement, quorum lease locks with monotonic fencing tokens, multi-KB chunked file & live 2,928-byte model hot-swap sync, and 18 MCP tools over stdio (read-only by default).
+- **Unified Host/Kernel-Event Neural Engine (`bpf/sys_v2.c`, `bpf/sys_core.h`, `sys-*`)**: 20 CO-RE programs (11 always-on tracepoint/`fentry` + 9 optional synchronous BPF LSM hooks) score per-process behavior over 64-D monotonic-counter features into 8 behavioral classes (`benign_sys`, `priv_escalation`, `mem_corruption`, `code_injection`, `fileless_exec`, `container_escape`, `kernel_tamper`, `cred_exfil_shell`). Defaults to `audit` mode, hard-exempts PID 1, kernel threads, and the tracer itself, supports `--scope-cgroup`, and exposes a live `sys-policy` failsafe plus PID/cgroup/comm allowlists (`sys-allowlist`).
 
 ## Security & Threat Model
 
 - **Secret management**: Authenticated commands (`v2-serve`, `v2-send` control ops, `v2-adapt`, `swarm-node`, `swarm-exec`, `mcp-serve`) require a non-zero 128-bit SipHash-2-4 key via `--auth-key-file <path>` (mode `0600`) or `SYN4PS3_AUTH_KEY`. Commands refuse to start with the development key unless `--insecure-dev-key` is passed explicitly.
-- **MCP read-only default**: `syn4ps3 mcp-serve` blocks mutating operations (`swarm_fs_op write`, `swarm_kv put/del`, `swarm_lock acquire/release`, `swarm_plugin_load/unload`, `swarm_adapt`, `swarm_blob_sync`, `swarm_dispatch_latent`) unless `--allow-mutations` or an explicit `--tools` allowlist is configured, and writes structured JSON audit logs to `stderr`.
+- **MCP read-only default**: `syn4ps3 mcp-serve` blocks mutating operations (`swarm_fs_op write`, `swarm_kv put/del`, `swarm_lock acquire/release`, `swarm_plugin_load/unload`, `swarm_adapt`, `swarm_blob_sync`, `swarm_dispatch_latent`, `sys_policy_set`, `sys_allowlist add/del`) unless `--allow-mutations` or an explicit `--tools` allowlist is configured, and writes structured JSON audit logs to `stderr`. `sys_stats`, `sys_procs`, and `sys_allowlist list` remain read-only.
+- **Host-event ML guardrails**: `sys-serve` starts in `audit` mode (enforcement is opt-in via `--enforce lsm|signal-stop|signal-kill`), hard-exempts PID 1, kthreads, and itself in kernel space, hard-enforces only within `--scope-cgroup`/allowlists when configured, and can be reverted live with `syn4ps3 sys-policy --enforce audit` or over MCP `sys_policy_set`.
 - **Network trust boundaries**: v1 `"SYN4"` (`:9999`) and v2 unauthenticated inference/telemetry opcodes (`OP_INFER`, `OP_BATCH_INFER`, `OP_POLICY_ENFORCE`, `OP_FLOW_INFER`, `OP_PING`, `OP_STATS`) are intended for trusted/segmented networks. All control, swarm actuation, Hop-1/Hop-2 forwarding, return-path (`"SWR1"`), and peer-sync (`"SYNK"`) frames require domain-separated SipHash-2-4 MACs and replay protection.
 - **Sandboxing**: `swarm-node` confines all filesystem and blob operations inside `--root` using Go's kernel-enforced `os.Root` (`openat2`), rejecting symlinks escaping root, non-regular files, and writes exceeding the 64 MiB sandbox quota. Host metrics (`hostname`, PID, RSS) require opt-in via `--allow-host-metrics`.
 
@@ -184,14 +188,14 @@ make test-all       # full verification, unit, BPF, E2E, and benchmark pipeline
 
 | Guide | Contents |
 | --- | --- |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology diagram, v1/v2/plugin internals, all 14 verified CO-RE eBPF programs, full BPF map inventory, cryptographic trust boundaries, bounded-memory GC |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology diagram, v1/v2/plugin internals, all 34 verified CO-RE eBPF programs (network + host-event), full BPF map inventory, cryptographic trust boundaries, bounded-memory GC |
 | [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Byte-accurate wire layouts for `"SYN4"` (29B), `"SYN5"` (272B, 12 opcodes), `"SWR1"` (264B signed `SwarmResult`), `"SYNK"` (11 peer mesh opcodes), domain-separated SipHash-2-4 MACs, and all 4 kernel ring buffers |
-| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 35 CLI subcommands & flags (`v2-extract-pcap`, `v2-rotate-key`, `v2-allowlist`, `keygen`, `--metrics-listen`), BYO-dataset/QAT/quantize workflows, all 14 MCP JSON-RPC 2.0 tools, 4 dynamic eBPF plugin parameter tables, `Makefile` test & `bench-v2` matrix |
+| [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | All 44 CLI subcommands & flags (`v2-extract-pcap`, `v2-rotate-key`, `v2-allowlist`, 9 `sys-*` host-event commands, `keygen`, `--metrics-listen`), BYO-dataset/QAT/quantize workflows, all 18 MCP JSON-RPC 2.0 tools, 4 dynamic eBPF plugin parameter tables, `Makefile` test & `bench-v2` matrix |
 | [deploy/systemd/README.md](deploy/systemd/README.md) | Hardened least-privilege Linux `systemd` units (`CAP_BPF` + `CAP_NET_ADMIN` + `CAP_PERFMON`, `ExecReload` `SIGHUP`, `ProtectSystem=strict`, local Prometheus `/metrics`) |
 | [deploy/k8s/README.md](deploy/k8s/README.md) | Multi-arch `scratch` `Dockerfile` (4.2 MB, automated GHCR + SLSA provenance on `v*` tags via `.github/workflows/container.yml`) and hardened Kubernetes `DaemonSet` pack (`CAP_BPF`/`CAP_NET_ADMIN`/`CAP_PERFMON`/`CAP_NET_RAW`, Secret-backed keys, `/healthz`, Prometheus scrape) |
 | [deploy/observability/README.md](deploy/observability/README.md) | Grafana dashboard JSON (`syn4ps3-xdp-v2`) and Prometheus alert rules (`syn4ps3-alerts.yml`) |
 | [tools/syn4ps3_client.py](tools/syn4ps3_client.py) | Zero-dependency pure-Python 3 `"SYN5"` + SipHash-2-4 client for direct IPv4/IPv6 inference, batching, and authenticated control |
-| [docs/USE_CASES.md](docs/USE_CASES.md) | 44 concrete use-cases across 10 domains, capability matrix, and honest architectural boundaries |
+| [docs/USE_CASES.md](docs/USE_CASES.md) | 48 concrete use-cases across 11 domains, capability matrix, and honest architectural boundaries |
 | [docs/release.md](docs/release.md) | Signed tag release process, artifact verification, and provenance |
 | [SECURITY.md](SECURITY.md) | Vulnerability reporting, security scope, and safe harbour |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |

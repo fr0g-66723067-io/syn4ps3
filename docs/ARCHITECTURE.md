@@ -1,12 +1,12 @@
 # syn4ps3 Architecture
 
-`syn4ps3` is a CPU-only Linux eBPF CO-RE XDP (minimum Linux `5.8+` for v1, `5.17+` for v2/plugins; verified and benchmarked on Linux `7.0`) and Go neural inference, dynamic kernel-plugin, and machine-speed swarm actuation engine. It executes quantized fixed-point multi-layer perceptrons (MLPs) directly inside XDP hooks over IPv4 UDP (`float_ops=0`), routes binary 64-D `int8` latent intents between LLMs and sandboxed Linux nodes without human-language serialization on the wire, forwards quantized tensors node-to-node inside XDP across both L2 bridges and strict `rp_filter=1` routed L3 subnets, and synchronizes distributed KV state, quorum lease locks, and multi-kilobyte binary blobs/weights across a self-healing binary peer mesh.
+`syn4ps3` is a CPU-only Linux eBPF CO-RE XDP + host/kernel-event (minimum Linux `5.8+` for v1, `5.17+` for v2/plugins, `5.8+` tracepoints/`fentry` and `5.7+` BPF LSM for `sys`; verified and benchmarked on Linux `7.0`) and Go neural inference, dynamic kernel-plugin, and machine-speed swarm actuation engine. It executes quantized fixed-point multi-layer perceptrons (MLPs) directly inside XDP hooks over IPv4/IPv6 UDP and inside system-wide tracepoint/`fentry`/BPF LSM hooks (`float_ops=0`), routes binary 64-D `int8` latent intents between LLMs and sandboxed Linux nodes without human-language serialization on the wire, forwards quantized tensors node-to-node inside XDP across both L2 bridges and strict `rp_filter=1` routed L3 subnets, and synchronizes distributed KV state, quorum lease locks, and multi-kilobyte binary blobs/weights across a self-healing binary peer mesh.
 
 ## System Topology
 
 ```mermaid
 flowchart LR
-    LLM["LLM / Agent Client"] <-->|"MCP JSON-RPC 2.0 (stdio, 14 tools)"| MCP["syn4ps3 mcp-serve / Coordinator"]
+    LLM["LLM / Agent Client"] <-->|"MCP JSON-RPC 2.0 (stdio, 18 tools)"| MCP["syn4ps3 mcp-serve / Coordinator"]
     MCP -->|"UDP :9998 SYN5 (272B, 256B SipHash-2-4)"| N1XDP["Node 1 XDP (xdp_v2_entry -> L1 -> L2 -> L3)"]
     N1XDP -->|"XDP_TX signed ACK (32B SipHash)"| MCP
     N1XDP -->|"OP_PLUGIN_EXEC tail-call"| N1PLUG["v2_plugins[0..7] (4 CO-RE modules)"]
@@ -17,6 +17,10 @@ flowchart LR
     N1ACT <-->|"UDP :9997 SYNK (Signed LWW KV, 16-Bucket Anti-Entropy, Locks, Blobs)"| N2ACT
     N1ACT -->|"Signed 264B SWR1 SwarmResult (UDP)"| MCP
     N2ACT -->|"Signed 264B SWR1 SwarmResult (UDP)"| MCP
+    MCP <-->|"MCP JSON-RPC 2.0 (sys_stats/sys_procs/sys_policy_set/sys_allowlist)"| SYSS["sys-serve (tracepoints + fentry/commit_creds + optional BPF LSM)"]
+    KERN["Host processes / creds / signals / mm / BPF / sockets"] -->|"monotonic-counter 64-D features"| SYSS
+    SYSS -->|"sys_model_map (4 slots) 3-layer MLP -> alert/audit"| KERN
+    SYSS -->|"sys_events_rb / sys_samples_rb"| SYSACT["sys-watch / sys-record / sys-procs / sys-policy"]
 ```
 
 ## Subsystems
@@ -70,9 +74,16 @@ flowchart LR
 - **External Float-to-XDP Quantizer (`internal/nn/quantize.go`, `tools/export_weights.py`)**: Converts externally trained float64 MLP weights (`FloatV1Weights` / `FloatV2Weights`, exported from PyTorch `.pt`/`.pth`, NumPy `.npz`, or JSON) into bit-exact XDP `int8`/`int32` models (supporting both v2 GELU+Residual and ReLU-only modes) with calibration parity reporting (`float_accuracy`, `quant_accuracy`, `top1_agreement`, `max_abs_logit_err`) and analytical fallback when calibration data is omitted.
 - **Importable Go SDK (`pkg/syn4ps3`)**: Exposes a pure-Go (`CGO_ENABLED=0`), 5-target cross-OS (`linux/{amd64,arm64}`, `darwin/{amd64,arm64}`, `windows/amd64`) public facade over `"SYN4"`/`"SYN5"`/`"SWR1"`/`"SYNK"` wire framing, SipHash-2-4 key/MAC utilities, `V1Client`/`V2Client` and high-level v2 helpers (`InferV2`, `BatchInferV2`, `PingV2`, `StatsV2`, `FlowInferV2`), `ListenV1UDP`, multi-node swarm `Coordinator`, dataset/scaler loaders, trainers, and quantizers while keeping Linux eBPF loader internals private under `internal/bpf`.
 
+### 7. Host/Kernel-Event Neural Engine (`bpf/sys_v2.c`, `bpf/sys_core.h`, `internal/bpf/sys_loader.go`)
+- **20 CO-RE programs**: 11 Tier-1 always-on programs (10 tracepoints plus `fentry/commit_creds`) and 9 Tier-2 optional synchronous BPF LSM hooks (`sys_lsm_*`, disabled with `--no-lsm` on kernels without `CONFIG_BPF_LSM`).
+- **Feature & model**: monotonic per-process counters (signals, rlimits/seccomp, exec, mprotect, memfd, ptrace, unshare, bpf, userfaultfd, etc.) mapped into the same 64-D `int8` 3-layer residual GELU MLP (`64->32->16->8`, `float_ops=0`) and 8 behavioral classes: `benign_sys`, `priv_escalation`, `mem_corruption`, `code_injection`, `fileless_exec`, `container_escape`, `kernel_tamper`, `cred_exfil_shell`.
+- **`[sys]` CO-RE bundle metrics (Linux 7.0)**: `.BTF = 59,905 bytes`, `.BTF.ext = 100,396 bytes`.
+- **Safety guardrails**: default `audit` enforcement; PID 1, kernel threads, and the tracer itself are hard-exempted in kernel space; optional `--scope-cgroup` / PID / cgroup / comm allowlists; `--enforce lsm|signal-stop|signal-kill` are opt-in; `sys-policy` can revert live to `audit` without re-attaching programs.
+- **Honest boundary**: host-event enforcement is a heuristic fixed-point classifier over observable counters. `audit` mode is the safe default; synchronous LSM denial and signal delivery are best-effort, may lag or miss short-lived processes, and must be paired with conventional security tooling rather than treated as a sole containment boundary.
+
 ## Verified CO-RE eBPF Program Inventory (Linux 7.0.0-44-generic)
 
-All 14 CO-RE eBPF programs compile with `clang -O2 -g -Wall -Werror` against BTF-generated `bpf/vmlinux.h` and pass `sudo ./bin/syn4ps3 verify` with `float_ops=0`:
+All 34 CO-RE eBPF programs (6 `v1` + 4 `v2` + 4 `plugins` + 20 `sys`) compile with `clang -O2 -g -Wall -Werror` against BTF-generated `bpf/vmlinux.h` and pass `sudo ./bin/syn4ps3 verify` with `float_ops=0`:
 
 | Bundle | Program | Role | Bytecode Insns | Verified Insns | Stack | Peak States |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
@@ -90,6 +101,26 @@ All 14 CO-RE eBPF programs compile with `clang -O2 -g -Wall -Werror` against BTF
 | `plugins` | `mod_xor_cipher` | Keyed XOR stream transform + 64-bit FNV-1a hash | 1,028 | 1,690 | 152 B | 47 |
 | `plugins` | `mod_pattern_guard` | Dual-signature 4-byte DPI + optional `XDP_DROP` + adapt | 1,199 | 3,086 | 168 B | 173 |
 | `plugins` | `mod_latency_beacon` | Kernel `ktime_ns`, SMP CPU ID, `ifindex`, hit counter | 989 | 1,486 | 120 B | 14 |
+| `sys` | `sys_fentry_commit_creds` | `fentry/commit_creds` credential-change feature capture | 2,298 | 81,305 | 64 B | 404 |
+| `sys` | `sys_tp_fork` | `sched_process_fork` process lineage tracking | 103 | 208 | 16 B | 11 |
+| `sys` | `sys_tp_exec` | `sched_process_exec` exec/argv feature capture | 2,860 | 82,302 | 64 B | 507 |
+| `sys` | `sys_tp_exit` | `sched_process_exit` process teardown | 61 | 90 | 16 B | 8 |
+| `sys` | `sys_tp_signal` | `signal_generate` signal/fault feature capture | 2,340 | 81,434 | 64 B | 416 |
+| `sys` | `sys_tp_mprotect` | `sys_enter_mprotect` memory-protection changes | 2,327 | 81,391 | 64 B | 409 |
+| `sys` | `sys_tp_memfd_create` | `sys_enter_memfd_create` fileless-exec indicator | 2,311 | 81,319 | 56 B | 406 |
+| `sys` | `sys_tp_ptrace` | `sys_enter_ptrace` process-injection indicator | 2,311 | 81,319 | 56 B | 406 |
+| `sys` | `sys_tp_unshare` | `sys_enter_unshare` namespace/escape indicator | 2,311 | 81,319 | 56 B | 406 |
+| `sys` | `sys_tp_bpf` | `sys_enter_bpf` kernel-tamper indicator | 2,311 | 81,319 | 56 B | 406 |
+| `sys` | `sys_tp_userfaultfd` | `sys_enter_userfaultfd` userfault exploitation indicator | 2,308 | 81,313 | 56 B | 406 |
+| `sys` | `sys_lsm_bprm` | LSM `bprm_check_security` synchronous exec gate | 3,091 | 82,550 | 64 B | 522 |
+| `sys` | `sys_lsm_file_open` | LSM `file_open` synchronous file-open gate | 2,703 | 81,719 | 88 B | 431 |
+| `sys` | `sys_lsm_mprotect` | LSM `file_mprotect` synchronous mprotect gate | 2,594 | 81,575 | 72 B | 416 |
+| `sys` | `sys_lsm_mmap` | LSM `mmap_file` synchronous mmap gate | 2,568 | 81,554 | 56 B | 413 |
+| `sys` | `sys_lsm_setuid` | LSM `task_fix_setuid` synchronous privilege gate | 2,604 | 81,583 | 64 B | 414 |
+| `sys` | `sys_lsm_ptrace` | LSM `ptrace_access_check` synchronous ptrace gate | 2,555 | 81,522 | 56 B | 410 |
+| `sys` | `sys_lsm_socket_connect` | LSM `socket_connect` synchronous network gate | 2,595 | 81,563 | 64 B | 416 |
+| `sys` | `sys_lsm_bpf` | LSM `bpf` synchronous BPF-gate | 2,555 | 81,523 | 56 B | 410 |
+| `sys` | `sys_lsm_kmod` | LSM `kernel_load_data` kernel-module gate | 2,555 | 81,522 | 56 B | 410 |
 
 ## BPF Map Inventory
 
@@ -117,6 +148,17 @@ All 14 CO-RE eBPF programs compile with `clang -O2 -g -Wall -Werror` against BTF
 - `v2_events_rb` (`RINGBUF`, 256 KiB): 32-byte `v2_event` telemetry stream.
 - `v2_swarm_rb` (`RINGBUF`, 512 KiB): 216-byte `v2_swarm_event` dispatch stream to `swarm-node`.
 - `v2_fwd_rb` (`RINGBUF`, 256 KiB): 280-byte `v2_fwd_fallback` zero-drop cold-ARP queue to `swarm-node`.
+
+### sys Host/Kernel-Event Maps (`bpf/sys_v2.c`, 11 maps)
+- `sys_model_map` (`ARRAY`, 4 × 2 double-buffered slots of `struct v2_model`): 4 concurrent sys models.
+- `sys_ctrl_map` (`ARRAY`, 4 × `struct sys_ctrl`): active slot, `enforce_mode` (default `audit`), `policy_mask`, `conf_threshold`, `eval_stride`, `audit_all`.
+- `sys_lut_map` (`ARRAY`, 1 × `struct v2_luts`): shared quantized GELU and Softmax LUTs.
+- `sys_scratch_map` (`PERCPU_ARRAY`, 1 × `struct v2_scratch`): per-CPU feature/inference scratch.
+- `sys_proc_map` (`LRU_HASH`): per-process 64-D monotonic-counter feature state.
+- `sys_allow_pid_map`, `sys_allow_cgroup_map`, `sys_allow_comm_map`: PID, cgroup, and 16-byte comm allowlists (plus kernel-space PID 1/kthread/self exemptions).
+- `sys_stats_map` (`PERCPU_ARRAY`): per-CPU evaluation/alert/enforcement counters.
+- `sys_events_rb` (`RINGBUF`): asynchronous alert/audit telemetry stream (`sys-watch`).
+- `sys_samples_rb` (`RINGBUF`): raw feature-sample stream for `sys-record`/retraining.
 
 ## Security & Cryptographic Boundaries
 

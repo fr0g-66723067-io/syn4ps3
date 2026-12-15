@@ -1,12 +1,12 @@
 # syn4ps3 Use-Cases & Application Catalog
 
-`syn4ps3` is not just a network packet classifier—it is a **generalized, microsecond-latency, kernel-level neural router, dynamic eBPF plugin fabric, and machine-speed binary swarm actuator**. Because its data plane executes quantized MLPs directly in Linux XDP (`~18–96 µs`), communicates via 64-byte `int8` latent vectors with zero human-language serialization on the wire, dynamically loads eBPF modules without detaching XDP, and maintains self-healing distributed KV, quorum locks, and multi-KB binary blob/weight sync across L2 and strict `rp_filter=1` routed L3 networks, it unlocks workloads across 10 distinct domains.
+`syn4ps3` is not just a network packet classifier—it is a **generalized, microsecond-latency, kernel-level neural router, dynamic eBPF plugin fabric, and machine-speed binary swarm actuator**. Because its data plane executes quantized MLPs directly in Linux XDP (`~18–96 µs`) and in system-wide tracepoint/`fentry`/BPF LSM hooks (host/kernel-event behavioral scoring), communicates via 64-byte `int8` latent vectors with zero human-language serialization on the wire, dynamically loads eBPF modules without detaching XDP, and maintains self-healing distributed KV, quorum locks, and multi-KB binary blob/weight sync across L2 and strict `rp_filter=1` routed L3 networks, it unlocks workloads across 11 distinct domains.
 
 ---
 
 ## Domain 1: Zero-Human-Language LLM-to-Swarm & Multi-Agent Machine-Speed Orchestration
 
-Traditional agent frameworks serialize JSON/Markdown over HTTP/TLS, parse text, spawn subshells, and burn tens to hundreds of milliseconds per hop. `syn4ps3` replaces the inner node-to-node loop with SipHash-2-4 authenticated 272-byte binary frames and 64-D quantized embeddings while still giving top-level LLMs a standard 14-tool MCP interface (`syn4ps3 mcp-serve`).
+Traditional agent frameworks serialize JSON/Markdown over HTTP/TLS, parse text, spawn subshells, and burn tens to hundreds of milliseconds per hop. `syn4ps3` replaces the inner node-to-node loop with SipHash-2-4 authenticated 272-byte binary frames and 64-D quantized embeddings while still giving top-level LLMs a standard 18-tool MCP interface (`syn4ps3 mcp-serve`).
 
 1. **Latent-Space Fleet Control by an Orchestrator LLM**
    - *How it works*: An LLM calls `swarm_dispatch_latent` or `swarm_fs_op`/`swarm_kv`/`swarm_lock`. On the wire, only a 64-byte `int8` intent vector + compact TLV operand traverses the network; each node's XDP 3-layer MLP decodes the action, confidence-gates it, and dispatches to the sandboxed actuator in ~34–340 µs.
@@ -147,17 +147,33 @@ Traditional agent frameworks serialize JSON/Markdown over HTTP/TLS, parse text, 
 
 ---
 
+## Domain 11: Host & Kernel-Event Behavioral Guard (`sys-*` tracepoint/`fentry`/BPF LSM)
+
+45. **Audit-First Host Behavioral Triage**
+    - *How it works*: `sys-serve` attaches 11 always-on tracepoint/`fentry` programs (fork/exec/exit/signal/mprotect/memfd/ptrace/unshare/bpf/userfaultfd + `commit_creds`), scores each process with the 8-class 3-layer MLP, and emits alerts to `sys_events_rb` (`sys-watch`, `sys-procs`, `sys-stats`) without blocking anything in the default `audit` mode.
+    - *Why `syn4ps3`*: Fixed-point `float_ops=0` classification runs in kernel hooks, giving per-process behavioral context (e.g. `fileless_exec`, `code_injection`, `priv_escalation`) with no userspace polling.
+46. **Scoped Rollout Before Enforcement (`--scope-cgroup` + allowlists)**
+    - *How it works*: Limit the monitored/enforced blast radius with `--scope-cgroup`, `--allow-pid`, `--allow-cgroup`, and `--allow-comm`; PID 1, kernel threads, and the tracer itself are hard-exempted in kernel space. Promote from `audit` to `lsm`/`signal-stop`/`signal-kill` only after validating telemetry.
+47. **Live Failsafe Revert & Closed-Loop Record-Retrain-Swap**
+    - *How it works*: `sys-record` captures labeled feature samples for `sys-train --dataset`, `sys-swap` atomically hot-swaps a pinned model slot (0..3), and `sys-policy --enforce audit` (or MCP `sys_policy_set`) reverts enforcement live without detaching BPF programs.
+48. **LLM/Agent-Driven Host Security Operations via MCP**
+    - *How it works*: An MCP client reads `sys_stats`, `sys_procs`, and `sys_allowlist list` read-only by default; mutating `sys_policy_set` and `sys_allowlist add/del` require `--allow-mutations` or explicit `--tools` opt-in, with structured JSON audit logs on `stderr`.
+    - *Why `syn4ps3`*: Exposes host behavioral telemetry and bounded policy controls to agents without granting raw shell access.
+
+---
+
 ## Capability-to-Use-Case Matrix
 
 | `syn4ps3` Primitive | Measured Speed / Scale | Primary Use-Case Families |
 | --- | --- | --- |
 | `OP_INFER` / `OP_BATCH_INFER` | 42k–90k infer/s (`18–47 µs` p50), 2,688–10,752 MACs/pkt | Pre-trade risk, speculative AI fast-path, SDR/scientific triggers, game anti-cheat |
 | `OP_POLICY_ENFORCE` + Inline Flow ML | Autonomous `XDP_DROP` on `v2_flow_map` | Edge DDoS/port-scan scrubbing, kill-switches, zero-trust enforcement |
-| `OP_SWARM_INTENT` + `mcp-serve` (14 tools) | 34–340 µs end-to-end, zero text on wire | LLM-to-swarm orchestration, sandboxed FS/metrics actuation, model-to-model relay |
+| `OP_SWARM_INTENT` + `mcp-serve` (18 tools) | 34–340 µs end-to-end, zero text on wire | LLM-to-swarm orchestration, sandboxed FS/metrics actuation, model-to-model relay |
 | `OP_PLUGIN_EXEC` + `v2_plugins[0..7]` | 28–79 µs RTT, zero-detach hot-plug | Ad-hoc dual-sig DPI, entropy triage, XOR/FNV hashing, kernel clock/CPU beacons |
 | `OP_SWARM_FORWARD` (`bpf_fib_lookup` + `v2_fwd_rb`) | 69–96 µs L2/L3 (8–13× vs userspace), strict `rp_filter=1` | Split-layer distributed AI, cross-subnet inspection chains, sensor-fusion relay |
 | `"SYNK"` KV + Quorum Locks + Blobs | 16-bucket anti-entropy (30% loss), GC watermark, 64 KiB blobs | Distributed locks, self-healing edge config, federated 2,928B model rollout |
 | `xdp_nn_offload_prog` | Hardware-offloadable (`netdevsim` verified) | SmartNIC line-rate telecom/CDN scrubbing |
+| `sys` tracepoint/`fentry`/BPF LSM (20 CO-RE progs) | 8 behavioral classes, `float_ops=0`, default `audit` | Host behavioral triage, scoped enforcement, record/retrain loops, MCP sys ops |
 
 ---
 
@@ -170,3 +186,4 @@ Being explicit about architectural boundaries keeps deployments reliable:
 - **Durable Disk-Backed Consensus Databases**: `KVMesh` is an ultra-lightweight in-memory LWW + quorum-lease coordination plane (with Lamport GC watermarks and bounded-memory GC). If you need disk-persisted ACID transactions across full cluster-wide power cycles, use etcd/Raft/SQLite and keep `syn4ps3` for real-time coordination.
 - **Stateful NAT Firewalls Between Coordinator and Swarm Nodes**: `OP_SWARM_FORWARD` triangular replies arrive directly from Node 2's IP (`n2 -> coord`). This passes strict `rp_filter=1` on plain L3 routers and VPCs, but a stateful NAT box sitting in between that rejects unsolicited replies from a second peer IP would require symmetric relay instead.
 - **Arbitrary Untrusted Bytecode Execution Over the Network**: Dynamic plugins load strictly by name from the compile-time verified CO-RE ELF bundle (`xdpplug_bpfel.o`). That is an intentional security boundary so a compromised coordinator key cannot inject unreviewed kernel code.
+- **Host-Event ML Enforcement**: `sys-serve` classification is a heuristic fixed-point model over monotonic counters, not a formally verified MAC/audit engine. `audit` is the default; `lsm`/`signal-stop`/`signal-kill` are opt-in, best-effort, and can miss or delay short-lived processes or race with concurrent hooks. Use `--scope-cgroup`, allowlists, and `sys-policy` as blast-radius controls, and keep conventional kernel/LSM security tooling as the primary containment boundary.

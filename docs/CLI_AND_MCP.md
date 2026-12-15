@@ -1,6 +1,6 @@
 # syn4ps3 CLI, MCP & Operations Reference
 
-This guide documents all **33 CLI subcommands**, all **14 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, the BYO-dataset/QAT/external-quantization helpers (`tools/export_weights.py`, `tools/qat_v2.py`), the public Go SDK (`pkg/syn4ps3`), Prometheus `/metrics`, least-privilege `systemd` units (`deploy/systemd/`), and the verification/benchmark harnesses.
+This guide documents all **44 CLI subcommands** (including 9 `sys-*` host/kernel-event commands), all **18 MCP JSON-RPC 2.0 tools**, the **4 hot-pluggable eBPF kernel modules**, the BYO-dataset/QAT/external-quantization helpers (`tools/export_weights.py`, `tools/qat_v2.py`), the public Go SDK (`pkg/syn4ps3`), Prometheus `/metrics`, least-privilege `systemd` units (`deploy/systemd/`), and the verification/benchmark harnesses.
 
 ---
 
@@ -13,19 +13,20 @@ This guide documents all **33 CLI subcommands**, all **14 MCP JSON-RPC 2.0 tools
 
 ```bash
 make build          # builds bin/syn4ps3 using committed CO-RE .o (no Clang needed)
-make generate       # dumps bpf/vmlinux.h and runs go generate ./internal/bpf (v1/v2/plugins)
+make generate       # dumps bpf/vmlinux.h and runs go generate ./internal/bpf (v1/v2/plugins/sys)
 make train          # trains & quantizes v1 4-class MLP -> testdata/weights_trained.json
 make v2-train       # trains & quantizes v2 8-class, flow-calibrated, and swarm latent-router MLPs
+make sys-train      # trains & quantizes the sys 8-class host-event model -> testdata/v2_sys_model.json
 make python-env     # creates .venv with CPU-only torch + numpy for tools/export_weights.py (.pt/.npz)
-make verify-static  # Clang Static Analyzer + UBSan/ASan (v1+v2) + unprivileged static ELF audit
-make verify         # verify-static + privileged Linux kernel verifier proof (14 progs)
+make verify-static  # Clang Static Analyzer + UBSan/ASan (v1+v2+sys) + unprivileged static ELF audit
+make verify         # verify-static + privileged Linux kernel verifier proof (34 progs)
 make release-gate   # format check, cross-OS vet, unit tests (-race), tag-check tests
 make clean          # removes bin/, dist/, and bpf/vmlinux.h
 ```
 
 ---
 
-## 2. Complete CLI Subcommand Reference (33 Subcommands)
+## 2. Complete CLI Subcommand Reference (44 Subcommands)
 
 ### v1 Compact XDP Engine (UDP `:9999`, `"SYN4"`)
 
@@ -45,7 +46,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 | `watch` | `--pin-dir`, `--count`, `--timeout`, `--json` | Stream 32-byte `events_rb` telemetry events asynchronously (text or NDJSON) |
 | `probe` | `--iface`, `--json` | Probe NIC drivers for `XDP_FLAGS_HW_MODE` SmartNIC offload support |
 | `keygen` | `--out` (mode `0600`) or `--stdout`, `--force` | Generate a cryptographically random non-zero 128-bit SipHash-2-4 secret key |
-| `verify` | `--json` | Audit `.BTF`/`.BTF.ext` metadata, zero float ops, and (on Linux with `CAP_BPF`/root) kernel verifier proofs across all **14 eBPF programs** |
+| `verify` | `--json` | Audit `.BTF`/`.BTF.ext` metadata, zero float ops, and (on Linux with `CAP_BPF`/root) kernel verifier proofs across all **34 eBPF programs** |
 | `version` | `--json` | Print build version, VCS commit, Go version, and OS/arch metadata (also `-v` / `--version`) |
 
 ### v2 Scalable Tail-Call Engine (UDP `:9998`, `"SYN5"`)
@@ -69,6 +70,20 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 | `v2-adapt` | `--pin-dir`, `--addr`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--model-id`, `--trigger-action` (`inline_drop`), `--target-neuron`, `--bias-delta`, `--start-update-seq`, `--max-updates`, `--timeout` | Closed-loop Observe(`v2_events_rb`) -> Decide -> Act(SipHash `OP_WEIGHT_DELTA`) controller |
 | `v2-bench` | `--addr`, `--count` (`1000`), `--warmup` (`50`), `--batch-len` (`1..4`), `--samples`, `--label` | Benchmark v2 throughput (`pps`, `infer/s`, `MMAC/s`) and p50/p95/p99 latency |
 
+### sys Host/Kernel-Event Neural Engine (tracepoint/`fentry`/BPF LSM)
+
+| Subcommand | Key Flags | Purpose |
+| --- | --- | --- |
+| `sys-train` | `--seed` (`2026`), `--epochs` (`200`), `--dataset`, `--format` (`auto\|json\|jsonl\|csv`), `--scale`, `--label-col`, `--label-map`, `--out-weights` (`testdata/v2_sys_model.json`), `--out-samples`, `--out-scaler`, `--json` | Train & INT8-quantize the 8-class host-event MLP (`benign_sys`, `priv_escalation`, `mem_corruption`, `code_injection`, `fileless_exec`, `container_escape`, `kernel_tamper`, `cred_exfil_shell`) |
+| `sys-serve` | `--weights`, `--enforce` (`audit` default, `lsm`, `signal-stop`, `signal-kill`), `--policy-mask` (`0xFE`), `--conf-threshold` (`220`), `--eval-stride` (`1`), `--audit-all`, `--no-lsm`, `--scope-cgroup`, `--allow-pid`, `--allow-cgroup`, `--allow-comm`, `--pin-dir` (`/sys/fs/bpf/syn4ps3_sys`), `--metrics-listen` (`127.0.0.1:9110`), `--node-name`, `--xdp-pin-dir`, `--json` | Attach system-wide 11 Tier-1 tracepoint/`fentry` programs + 9 optional BPF LSM hooks, score processes with the 3-layer MLP, default to audit-only, hard-exempt PID 1/kthreads/self, `SIGHUP` reload, Prometheus `/metrics`, optional XDP `conf_threshold` tightening on alerts |
+| `sys-record` | `--weights`, `--out` (`.csv`/`.jsonl`), `--label` (`benign_sys`), `--filter-comm`, `--filter-cgroup`, `--duration` (`30s`), `--max-samples` (`2000`), `--pin-dir` | Record live 64-D feature samples for retraining with `sys-train --dataset` |
+| `sys-watch` | `--pin-dir`, `--count` (`0`=stream), `--json` (default true) | Stream pinned `sys_events_rb` alert/audit events as NDJSON |
+| `sys-procs` | `--pin-dir`, `--limit` (`100`), `--json` | List tracked processes sorted by event count |
+| `sys-stats` | `--pin-dir`, `--json` | Read pinned per-CPU sys counters and runtime/enforcement state |
+| `sys-swap` | `--pin-dir`, `--model-id` (`0..3`), `--weights`, `--json` | Atomically hot-swap a pinned sys model slot |
+| `sys-policy` | `--pin-dir`, `--model-id` (`0..3`), `--enforce`, `--policy-mask`, `--conf-threshold`, `--eval-stride`, `--audit-all`, `--json` | Update pinned sys policy live (e.g. `--enforce audit` failsafe revert without detaching BPF) |
+| `sys-allowlist` | `--pin-dir`, `--op` (`add\|del\|list`), `--pid`, `--cgroup`, `--comm`, `--json` | Manage sys PID/cgroup/comm allowlists |
+
 ### Swarm Actuators & MCP LLM Bridge
 
 | Subcommand | Key Flags | Purpose |
@@ -79,7 +94,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 
 ---
 
-## 3. MCP JSON-RPC 2.0 Tool Reference (`syn4ps3 mcp-serve`, 14 Tools)
+## 3. MCP JSON-RPC 2.0 Tool Reference (`syn4ps3 mcp-serve`, 18 Tools)
 
 `mcp-serve` negotiates MCP protocol versions `2024-11-05` and `2025-03-26` (`serverInfo.name = "syn4ps3-xdp-swarm"`) over newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (4 MiB max line cap, bounded concurrent dispatch, structured JSON audit logs on `stderr`). By default, **mutating operations are denied** unless `--allow-mutations` or an explicit `--tools` allowlist is supplied.
 
@@ -99,6 +114,10 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 | 12 | `swarm_adapt` | — | `nodes`, `mode` (`config\|apply`), `slot`, `adapt_thresh`, `adapt_step`, `target_class`, `bias_delta`, `conf_step` | Configure in-kernel plugin adaptation thresholds or run a lock-coordinated atomic double-buffered online micro-update |
 | 13 | `swarm_kernel_forward` | `source_node`, `target_node` | `peer_slot` (`0`), `source_model` (`0`), `target_model` (`1`), `action`, `latent_vec` | Zero-copy XDP-to-XDP 2-node neural forwarding via Linux 7.0 `bpf_fib_lookup` (L2 & strict `rp_filter=1` L3) with cold-ARP zero-drop fallback |
 | 14 | `swarm_blob_sync` | `source_node`, `kind` (`model\|file`) | `model_id` (`0`), `path` | Stream multi-KB sandboxed file (up to 64 KiB) or live 2,928-byte `v2_model` over signed `SYNK` chunks with SHA-256 verification and atomic hot-swap |
+| 15 | `sys_stats` | — | `pin_dir` | Read-only: live sys tracer per-CPU counters and enforcement state |
+| 16 | `sys_procs` | — | `limit` (`1..256`, default `50`), `pin_dir` | Read-only: list tracked sys processes from the process map |
+| 17 | `sys_policy_set` | — (at least one of `enforce_mode`, `policy_mask`, `conf_threshold`, `eval_stride`) | `model_id` (`0`), `pin_dir` | Mutating: update pinned sys enforcement policy live (e.g. revert to `audit`) |
+| 18 | `sys_allowlist` | `op` (`list\|add\|del`) | `pid`, `cgroup_id`, `comm`, `pin_dir` | `list` is read-only; `add`/`del` are mutating: manage sys PID/cgroup/comm allowlists |
 
 ### Example MCP Client Configuration
 
@@ -117,7 +136,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 }
 ```
 
-Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mutating operations.
+Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mutating operations (`sys_policy_set` and `sys_allowlist add/del` are gated as mutating; `sys_stats`, `sys_procs`, and `sys_allowlist list` stay read-only).
 
 ### Example MCP JSON-RPC Calls
 
@@ -147,9 +166,10 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
 
 | Target | Privilege | What It Verifies |
 | --- | :---: | --- |
-| `make verify` | `sudo` | Clang Static Analyzer + UBSan/ASan (120k v1 trials + 26.88M v2 MACs + 256B/32B SipHash) + kernel verifier audit across all 14 CO-RE eBPF programs |
+| `make verify` | `sudo` | Clang Static Analyzer + UBSan/ASan (120k v1 trials + 26.88M v2 MACs + sys feature/MLP harness + 256B/32B SipHash) + kernel verifier audit across all 34 CO-RE eBPF programs |
 | `make test` | User | Unprivileged Go `-race` unit tests (`wire`, `nn`, `client`, `swarm` including 3-peer `SYNK` locking, bucketed anti-entropy, GC sweep, GC-watermark anti-resurrection, and coordinator forgery/replay rejection) |
-| `make test-bpf` | `sudo` | Kernel `BPF_PROG_TEST_RUN` suite for v1 and v2 tail-call MLPs, SipHash tampering/replay, and signed XDP reply MACs |
+| `make test-bpf` | `sudo` | Kernel `BPF_PROG_TEST_RUN` suite for v1 and v2 tail-call MLPs, SipHash tampering/replay, signed XDP reply MACs, and `TestVerifySysAll` sys program audit |
+| `make test-sys` | `sudo` | [scripts/test_sys.sh](../scripts/test_sys.sh): sys tracepoint/`fentry`/LSM behavioral tracer E2E, default audit mode, PID 1/kthread/self exemptions, allowlists, live `sys-policy` failsafe |
 | `make test-e2e` | `sudo` | [scripts/test_netns.sh](../scripts/test_netns.sh): v1 native `XDPDriverMode`, dedup/replay, 50% loss retry, atomic swap, ringbuf `watch` |
 | `make test-chain` | `sudo` | [scripts/test_chain.sh](../scripts/test_chain.sh): v1 3-netns 2-node chained inference (`bpf_redirect` + `XDP_TX`) |
 | `make test-offload` | `sudo` | [scripts/test_offload.sh](../scripts/test_offload.sh): NIC capability probe + Linux `netdevsim` `xdpoffload` verification |
@@ -158,8 +178,8 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
 | `make test-swarm-l3` | `sudo` | [scripts/test_swarm_l3_routed.sh](../scripts/test_swarm_l3_routed.sh): 4-netns 3-subnet **strict `rp_filter=1`** routed L3 `bpf_fib_lookup` forward + cross-subnet `SYNK` KV & quorum locking |
 | `make bench-e2e` | `sudo` | [scripts/bench_netns.sh](../scripts/bench_netns.sh): v1 driver/generic XDP (+/- ringbuf) vs userspace UDP server |
 | `make bench-v2` | `sudo` | [scripts/bench_v2_netns.sh](../scripts/bench_v2_netns.sh): v2 `64->32->16->8` native `XDPDriverMode` vs userspace UDP baseline across IPv4 & IPv6 (`batch=1` and `batch=4`) |
-| `make verify-arm64` | User (QEMU) | [scripts/verify_arm64_qemu.sh](../scripts/verify_arm64_qemu.sh): boot real Linux `6.8` `aarch64` kernel in QEMU and verify all 14 CO-RE eBPF programs + all `BPF_PROG_TEST_RUN` suites |
-| `make test-all` | `sudo` | Complete verification + unit + BPF + all E2E + benchmark pipeline |
+| `make verify-arm64` | User (QEMU) | [scripts/verify_arm64_qemu.sh](../scripts/verify_arm64_qemu.sh): boot real Linux `6.8` `aarch64` kernel in QEMU and verify all 34 CO-RE eBPF programs (`v1`, `v2`, `plugins`, `sys`) + `BPF_PROG_TEST_RUN` suites (including `TestVerifySysAll`) |
+| `make test-all` | `sudo` | Complete verification + unit + BPF + `test-sys` + all E2E + benchmark pipeline |
 
 ### Measured Linux 7.0 Performance Summary (veth `XDPDriverMode`, single worker)
 
@@ -178,4 +198,5 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
 ### Operational Troubleshooting Notes
 - **`ip netns exec` and `bpffs`**: Entering a mount-namespaced `netns` can hide host `/sys/fs/bpf`. All E2E scripts mount a private `bpffs` under `/run/syn4ps3-*-bpffs-$$` and clean it up on exit.
 - **Native `XDPDriverMode` on `veth`**: Linux requires an XDP program on *both* ends of a `veth` pair for driver-mode `XDP_TX`; run `syn4ps3 stub --iface <peer-veth> --mode driver` on the peer side.
+- **Host-event ML boundaries**: `sys-serve` defaults to `audit`; `lsm`/`signal-stop`/`signal-kill` are opt-in heuristic enforcement over fixed-point counters (short-lived processes and racy hooks can be missed or delayed). Use `--scope-cgroup` and allowlists for blast-radius control, and `sys-policy --enforce audit` as a live failsafe. PID 1, kernel threads, and the tracer itself are hard-exempted in kernel space.
 - **Monotonic Anti-Replay on Coordinator Restarts**: `Coordinator` seeds `taskSeq` from a millisecond wall-clock counter so restarted MCP sessions stay strictly ahead of XDP's per-node `update_seq`. If manually invoking `v2-send` across multiple commands, pass increasing `--update-seq` values.
