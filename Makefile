@@ -131,6 +131,7 @@ test-all: verify test test-bpf test-sys test-e2e test-chain test-offload test-v2
 # The gate a tag must pass before release binaries are built or published.
 release-gate: check test
 	sh tools/release/tag-check_test.sh
+	@ext=$$($(GO) list -f '{{range .Deps}}{{println .}}{{end}}' ./pkg/syn4ps3 | xargs $(GO) list -f '{{if not .Standard}}{{.ImportPath}}{{end}}' | grep -v '^github\.com/fr0g-66723067-io/syn4ps3/' || true); if [ -n "$$ext" ]; then echo "pkg/syn4ps3 must have zero third-party deps: $$ext" >&2; exit 1; fi
 
 release: release-binaries verify-release
 
