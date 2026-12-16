@@ -86,6 +86,7 @@ _Static_assert(sizeof(struct sys_cgroup_policy) == 8,
 #define SYS_PFLAG_IN_CONTAINER       (1U << 10)
 #define SYS_PFLAG_PARENT_PRIV_JUMP   (1U << 11)
 #define SYS_PFLAG_XDP_PEER_TAINT     (1U << 12)
+#define SYS_PFLAG_SHELL_FROM_SVC     (1U << 13)
 
 /* Normalized peer address key (IPv4 as ::ffff:a.b.c.d, IPv6 raw 16 bytes). */
 struct sys_peer_key {
@@ -390,6 +391,8 @@ static __always_inline void sys_proc_to_features(const struct sys_proc_state *ps
                           SYS_PFLAG_MEMFD_EXEC | SYS_PFLAG_SENSITIVE_OPEN))))
                   ? 120 : -40;
     if (flags & SYS_PFLAG_XDP_PEER_TAINT)
+        out[29] = 120;
+    if (flags & SYS_PFLAG_SHELL_FROM_SVC)
         out[29] = 120;
     out[30] = sys_scale_u32(sys_popcount64((__u64)ps->syscall_cat_mask), 4, -40);
     out[31] = v2_clamp_s8_s64((__s64)(ps->ewma_severity > 1024U ? 1024U

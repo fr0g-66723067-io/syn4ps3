@@ -1,0 +1,90 @@
+# Default values for the syn4ps3 production Helm chart.
+# Deploy audit-first, validate telemetry/alerts, then opt in to enforcement.
+
+image:
+  repository: ghcr.io/fr0g-66723067-io/syn4ps3
+  tag: v0.8.0
+  pullPolicy: IfNotPresent
+
+sys:
+  enabled: true
+  # Enforcement mode: audit (observe only) | lsm | signal-stop | signal-kill
+  enforce: audit
+  fastFilter: true
+  # Alert output format: json | ocsf | ecs (ecs auto-enables /proc lineage)
+  alertFormat: ecs
+  lineage: true
+  # Kubernetes cgroup/pod metadata attribution from the kubelet/API
+  k8sAuto: true
+  # Optional pod metadata JSON path (mount required); empty disables the flag
+  k8sPodMetaPath: ""
+  # Policy bitmask and confidence threshold for enforcement
+  policyMask: "0xFE"
+  confThreshold: 220
+  # Optional cgroup v2 path scoping enforcement (e.g. /sys/fs/cgroup/kubepods.slice)
+  scopeCgroup: ""
+  # Tracepoint-only mode (no BPF LSM trampolines); cannot combine with enforce=lsm
+  noLsm: false
+  # BPF pin directory on bpffs
+  pinDir: /sys/fs/bpf/syn4ps3_sys
+  # Model ConfigMap mounted at /etc/syn4ps3 (must contain sysModelKey)
+  modelConfigMap: syn4ps3-sys-model
+  sysModelKey: v2_sys_model.json
+  # Autopilot: automated canary/rollout guardrails
+  autopilot:
+    enabled: false
+    soak: 24h
+    maxDenySpike: 5
+  # Fail-closed Ed25519 SYNS v2 signed model verification
+  signedModel:
+    enabled: false
+    pubkeySecretName: ""
+    pubkeyKey: sys-model.pub
+    minEpoch: 1
+  # Alert sink (Elastic bulk, webhook, etc.)
+  alertSink:
+    url: ""
+    format: elastic-bulk
+    indexName: syn4ps3-sys-alerts
+    spoolDir: /var/lib/syn4ps3/spool
+    spoolMaxBytes: 16777216
+    # Optional bearer/API key secret for the sink (secretName/key)
+    tokenSecretName: ""
+    tokenSecretKey: token
+  metricsPort: 9110
+  hostNetwork: true
+  hostPID: true
+  # Extra args appended to sys-serve
+  extraArgs: []
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+    limits:
+      cpu: 500m
+      memory: 128Mi
+  # Optional explicit pod labels/annotations
+  podAnnotations: {}
+
+serviceAccount:
+  create: true
+  name: ""
+
+rbac:
+  # Read-only pods [get, list, watch] for --k8s-auto workload enrichment
+  create: true
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+    # Extra PrometheusRule groups (merged with built-in syn4ps3_sys rules)
+    extraGroups: []

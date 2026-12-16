@@ -1,0 +1,20 @@
+apiVersion: v2
+name: syn4ps3
+version: 0.8.0
+appVersion: "v0.8.0"
+description: Kernel-event and XDP neural security guard for Kubernetes nodes (syn4ps3 sys-serve DaemonSet with metrics, alerts, lineage, and signed model verification)
+type: application
+keywords:
+  - ebpf
+  - bpf
+  - security
+  - kernel
+  - xdp
+  - anomaly-detection
+  - kubernetes
+home: https://github.com/fr0g-66723067-io/syn4ps3
+sources:
+  - https://github.com/fr0g-66723067-io/syn4ps3
+maintainers:
+  - name: fr0g
+    email: fr0g@66723067.io

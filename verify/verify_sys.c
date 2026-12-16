@@ -330,6 +330,10 @@ int main(void) {
         chg = base;
         chg.flags |= SYS_PFLAG_XDP_PEER_TAINT;
         assert(sys_proc_risk_sig(&chg) != s0);
+
+        chg = base;
+        chg.flags |= SYS_PFLAG_SHELL_FROM_SVC;
+        assert(sys_proc_risk_sig(&chg) != s0);
     }
 
     /* 1. SWAR popcount64 vs reference loop. */
@@ -496,6 +500,22 @@ int main(void) {
         assert(memc[20] == 56 && memc[21] == 100 && memc[24] == 127);
         assert(memc[29] == 120);
         assert(memc[12] == (__s8)(((int)SYS_HOOK_EXPLOIT_PRIM << 3) - 64));
+
+        /* SYS_PFLAG_SHELL_FROM_SVC sets out[29] = 120 (exfil/shell
+         * correlation) and flips the risk signature. */
+        __s8 shell_off[V2_IN_DIM], shell_on[V2_IN_DIM];
+        struct sys_proc_state svc;
+        memset(&svc, 0, sizeof(svc));
+        svc.start_euid = 1000;
+        svc.last_euid = 1000;
+        svc.ewma_severity = 10;
+        sys_proc_to_features(&svc, SYS_HOOK_EXEC, shell_off);
+        assert(shell_off[29] == -40);
+        __u32 sig_off = sys_proc_risk_sig(&svc);
+        svc.flags |= SYS_PFLAG_SHELL_FROM_SVC;
+        assert(sys_proc_risk_sig(&svc) != sig_off);
+        sys_proc_to_features(&svc, SYS_HOOK_EXEC, shell_on);
+        assert(shell_on[29] == 120);
 
         /* Run each golden vector through a deterministic MLP as a smoke check. */
         uint32_t mrng = 0x53594E35U;

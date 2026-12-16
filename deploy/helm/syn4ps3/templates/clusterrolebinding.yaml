@@ -1,0 +1,16 @@
+{{- if and .Values.rbac.create .Values.sys.enabled .Values.sys.k8sAuto -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "syn4ps3.sysName" . }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "syn4ps3.sysName" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "syn4ps3.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end -}}

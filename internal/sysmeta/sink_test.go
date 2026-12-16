@@ -1,0 +1,382 @@
+package sysmeta
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, msg string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timeout waiting for %s", msg)
+}
+
+func TestAlertSinkElasticBulkDelivery(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		path     string
+		auth     string
+		ctype    string
+		bodyText string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		path = r.URL.Path
+		auth = r.Header.Get("Authorization")
+		ctype = r.Header.Get("Content-Type")
+		bodyText = string(b)
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sink, err := NewAlertSink(AlertSinkConfig{
+		URL:           srv.URL,
+		Format:        "elastic-bulk",
+		IndexName:     "custom-idx",
+		AuthHeader:    "ApiKey secret-token",
+		BatchSize:     10,
+		FlushInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertSink: %v", err)
+	}
+	sink.Start(context.Background())
+	defer sink.Close()
+
+	docs := []string{`{"event":"a"}`, `{"event":"b"}`}
+	for _, d := range docs {
+		if !sink.Enqueue([]byte(d)) {
+			t.Fatalf("Enqueue(%s) returned false", d)
+		}
+	}
+	waitFor(t, 2*time.Second, func() bool { return sink.Stats().Delivered == uint64(len(docs)) }, "delivery")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if path != "/_bulk" {
+		t.Fatalf("path = %q, want /_bulk", path)
+	}
+	if auth != "ApiKey secret-token" {
+		t.Fatalf("Authorization = %q", auth)
+	}
+	if ctype != "application/x-ndjson" {
+		t.Fatalf("Content-Type = %q", ctype)
+	}
+	want := "{\"index\":{\"_index\":\"custom-idx\"}}\n{\"event\":\"a\"}\n" +
+		"{\"index\":{\"_index\":\"custom-idx\"}}\n{\"event\":\"b\"}\n"
+	if bodyText != want {
+		t.Fatalf("bulk body = %q, want %q", bodyText, want)
+	}
+	if st := sink.Stats(); st.Delivered != 2 || st.Errors != 0 {
+		t.Fatalf("stats = %+v", st)
+	}
+}
+
+func TestAlertSinkOTLPDelivery(t *testing.T) {
+	var (
+		mu   sync.Mutex
+		body []byte
+		path string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		body = b
+		path = r.URL.Path
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sink, err := NewAlertSink(AlertSinkConfig{
+		URL:           srv.URL + "/v1/logs",
+		Format:        "otlp",
+		BatchSize:     8,
+		FlushInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertSink: %v", err)
+	}
+	sink.Start(context.Background())
+	defer sink.Close()
+
+	lines := []string{`{"n":1}`, `{"n":2}`}
+	for _, l := range lines {
+		if !sink.Enqueue([]byte(l)) {
+			t.Fatalf("Enqueue(%s) returned false", l)
+		}
+	}
+	waitFor(t, 2*time.Second, func() bool { return sink.Stats().Delivered == 2 }, "otlp delivery")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if path != "/v1/logs" {
+		t.Fatalf("path = %q", path)
+	}
+	var env struct {
+		ResourceLogs []struct {
+			Resource struct {
+				Attributes []struct {
+					Key   string `json:"key"`
+					Value struct {
+						StringValue string `json:"stringValue"`
+					} `json:"value"`
+				} `json:"attributes"`
+			} `json:"resource"`
+			ScopeLogs []struct {
+				Scope struct {
+					Name string `json:"name"`
+				} `json:"scope"`
+				LogRecords []struct {
+					Body struct {
+						StringValue string `json:"stringValue"`
+					} `json:"body"`
+				} `json:"logRecords"`
+			} `json:"scopeLogs"`
+		} `json:"resourceLogs"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("unmarshal otlp: %v (%s)", err, body)
+	}
+	if len(env.ResourceLogs) != 1 {
+		t.Fatalf("resourceLogs len = %d", len(env.ResourceLogs))
+	}
+	rl := env.ResourceLogs[0]
+	if len(rl.Resource.Attributes) != 1 || rl.Resource.Attributes[0].Key != "service.name" ||
+		rl.Resource.Attributes[0].Value.StringValue != "syn4ps3-sys" {
+		t.Fatalf("resource attributes = %+v", rl.Resource.Attributes)
+	}
+	if len(rl.ScopeLogs) != 1 || rl.ScopeLogs[0].Scope.Name != "syn4ps3" {
+		t.Fatalf("scopeLogs = %+v", rl.ScopeLogs)
+	}
+	recs := rl.ScopeLogs[0].LogRecords
+	if len(recs) != len(lines) {
+		t.Fatalf("logRecords len = %d, want %d", len(recs), len(lines))
+	}
+	for i, l := range lines {
+		if recs[i].Body.StringValue != l {
+			t.Fatalf("logRecord[%d] = %q, want %q", i, recs[i].Body.StringValue, l)
+		}
+	}
+}
+
+func TestAlertSinkOutageSpoolAndReplay(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		requests int
+		received []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests++
+		reqNum := requests
+		mu.Unlock()
+		b, _ := io.ReadAll(r.Body)
+		if reqNum <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+			if line != "" {
+				mu.Lock()
+				received = append(received, line)
+				mu.Unlock()
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	spoolDir := t.TempDir()
+	sink, err := NewAlertSink(AlertSinkConfig{
+		URL:           srv.URL,
+		Format:        "webhook",
+		SpoolDir:      spoolDir,
+		SpoolMaxBytes: 1 << 20,
+		BatchSize:     4,
+		FlushInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertSink: %v", err)
+	}
+	sink.Start(context.Background())
+	defer sink.Close()
+
+	const n = 5
+	lines := []string{
+		`{"seq":0}`, `{"seq":1}`, `{"seq":2}`, `{"seq":3}`, `{"seq":4}`,
+	}
+	for _, l := range lines {
+		if !sink.Enqueue([]byte(l)) {
+			t.Fatalf("Enqueue(%s) returned false", l)
+		}
+	}
+
+	spoolPath := filepath.Join(spoolDir, spoolFileName)
+	// Observe outage: spool file appears and counters advance while server 503s.
+	waitFor(t, 3*time.Second, func() bool {
+		st := sink.Stats()
+		if st.Spooled == 0 || st.Errors == 0 {
+			return false
+		}
+		fi, err := os.Stat(spoolPath)
+		return err == nil && fi.Size() > 0
+	}, "spool to be populated during outage")
+
+	// Wait for replay after the server recovers.
+	waitFor(t, 5*time.Second, func() bool {
+		return sink.Stats().Delivered == n
+	}, "all alerts replayed")
+
+	mu.Lock()
+	got := append([]string(nil), received...)
+	mu.Unlock()
+	if len(got) != n {
+		t.Fatalf("received %d lines (%v), want %d", len(got), got, n)
+	}
+	for i, l := range lines {
+		if got[i] != l {
+			t.Fatalf("received[%d] = %q, want %q (order %v)", i, got[i], l, got)
+		}
+	}
+
+	fi, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if fi.Size() != 0 {
+		t.Fatalf("spool size = %d, want 0 after replay", fi.Size())
+	}
+	st := sink.Stats()
+	if st.Delivered != n {
+		t.Fatalf("Delivered = %d, want %d", st.Delivered, n)
+	}
+	if st.Spooled == 0 {
+		t.Fatalf("Spooled = 0, want > 0")
+	}
+	if st.Errors == 0 {
+		t.Fatalf("Errors = 0, want > 0")
+	}
+	if st.SpoolBytes != 0 {
+		t.Fatalf("SpoolBytes = %d, want 0", st.SpoolBytes)
+	}
+}
+
+func TestAlertSinkMemoryOnlyRetry(t *testing.T) {
+	var attempts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		n := attempts.Add(1)
+		if n <= 2 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	sink, err := NewAlertSink(AlertSinkConfig{
+		URL:           srv.URL,
+		Format:        "webhook",
+		SpoolDir:      "", // memory-only retry
+		BatchSize:     4,
+		FlushInterval: 10 * time.Millisecond,
+		QueueSize:     8,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertSink: %v", err)
+	}
+	sink.Start(context.Background())
+	defer sink.Close()
+
+	docs := []string{`{"event":"m1"}`, `{"event":"m2"}`}
+	for _, d := range docs {
+		if !sink.Enqueue([]byte(d)) {
+			t.Fatalf("Enqueue(%s) returned false", d)
+		}
+	}
+
+	waitFor(t, 5*time.Second, func() bool {
+		return sink.Stats().Delivered == uint64(len(docs))
+	}, "memory-only retry delivery")
+	if attempts.Load() < 3 {
+		t.Fatalf("attempts = %d, want >= 3", attempts.Load())
+	}
+	if st := sink.Stats(); st.Dropped != 0 {
+		t.Fatalf("stats = %+v, want Dropped=0", st)
+	}
+}
+
+func TestAlertSinkSpoolMaxBytesCap(t *testing.T) {
+	var reqs atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	spoolDir := t.TempDir()
+	const maxBytes = int64(256)
+	sink, err := NewAlertSink(AlertSinkConfig{
+		URL:           srv.URL,
+		Format:        "webhook",
+		SpoolDir:      spoolDir,
+		SpoolMaxBytes: maxBytes,
+		BatchSize:     4,
+		FlushInterval: 10 * time.Millisecond,
+		QueueSize:     4,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertSink: %v", err)
+	}
+	sink.Start(context.Background())
+	defer sink.Close()
+
+	// Enqueue many lines far larger than the spool cap.
+	payload := strings.Repeat("x", 60)
+	for range 50 {
+		sink.Enqueue([]byte(`{"pad":"` + payload + `"}`))
+	}
+
+	spoolPath := filepath.Join(spoolDir, spoolFileName)
+	waitFor(t, 3*time.Second, func() bool {
+		st := sink.Stats()
+		return st.Errors > 0 && st.SpoolBytes > 0
+	}, "spool write")
+
+	// Give the worker time for several failed flush attempts.
+	time.Sleep(300 * time.Millisecond)
+
+	fi, err := os.Stat(spoolPath)
+	if err != nil {
+		t.Fatalf("stat spool: %v", err)
+	}
+	if fi.Size() > maxBytes {
+		t.Fatalf("spool size = %d, exceeds cap %d", fi.Size(), maxBytes)
+	}
+	if st := sink.Stats(); st.SpoolBytes > maxBytes {
+		t.Fatalf("Stats().SpoolBytes = %d, exceeds cap %d", st.SpoolBytes, maxBytes)
+	}
+	if reqs.Load() == 0 {
+		t.Fatalf("expected at least one delivery attempt")
+	}
+}

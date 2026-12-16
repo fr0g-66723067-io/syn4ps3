@@ -90,6 +90,7 @@ const (
 	SysPFlagInContainer    uint32 = 1 << 10
 	SysPFlagParentPrivJump uint32 = 1 << 11
 	SysPFlagXDPPeerTaint   uint32 = 1 << 12
+	SysPFlagShellFromSvc   uint32 = 1 << 13
 )
 
 // Stats array indices (SYS_STAT_*); backing map has SysStatMax entries.

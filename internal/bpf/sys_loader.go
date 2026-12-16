@@ -184,6 +184,7 @@ type sysv2Tier1Objects struct {
 	SysTpExit            *ebpf.Program `ebpf:"sys_tp_exit"`
 	SysTpFork            *ebpf.Program `ebpf:"sys_tp_fork"`
 	SysTpIoUring         *ebpf.Program `ebpf:"sys_tp_io_uring"`
+	SysTpIoUringSubmit   *ebpf.Program `ebpf:"sys_tp_io_uring_submit"`
 	SysTpMemfdCreate     *ebpf.Program `ebpf:"sys_tp_memfd_create"`
 	SysTpMprotect        *ebpf.Program `ebpf:"sys_tp_mprotect"`
 	SysTpProcessVmWritev *ebpf.Program `ebpf:"sys_tp_process_vm_writev"`
@@ -243,6 +244,7 @@ func (o *sysv2Objects) assignTier1(t sysv2Tier1Objects) {
 	o.SysTpExit = t.SysTpExit
 	o.SysTpFork = t.SysTpFork
 	o.SysTpIoUring = t.SysTpIoUring
+	o.SysTpIoUringSubmit = t.SysTpIoUringSubmit
 	o.SysTpMemfdCreate = t.SysTpMemfdCreate
 	o.SysTpMprotect = t.SysTpMprotect
 	o.SysTpProcessVmWritev = t.SysTpProcessVmWritev
@@ -395,6 +397,14 @@ func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) {
 	}
 	if l, err := link.Tracepoint("signal", "signal_generate", objs.SysTpSignal, nil); err != nil {
 		return fail(fmt.Errorf("attach signal/signal_generate: %w", err), links)
+	} else {
+		links = append(links, l)
+	}
+	if l, err := link.Tracepoint("io_uring", "io_uring_submit_req", objs.SysTpIoUringSubmit, nil); err != nil {
+		// Kernels without CONFIG_IO_URING lack this tracepoint.
+		if !errors.Is(err, os.ErrNotExist) {
+			return fail(fmt.Errorf("attach io_uring/io_uring_submit_req: %w", err), links)
+		}
 	} else {
 		links = append(links, l)
 	}

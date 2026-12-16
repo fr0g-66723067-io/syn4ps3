@@ -1,0 +1,202 @@
+{
+  "index_patterns": [
+    "syn4ps3-sys-alerts-*"
+  ],
+  "priority": 200,
+  "template": {
+    "settings": {
+      "index.number_of_shards": 1,
+      "index.number_of_replicas": 1,
+      "index.refresh_interval": "5s",
+      "index.codec": "best_compression"
+    },
+    "mappings": {
+      "_meta": {
+        "description": "syn4ps3 sys-serve ECS 8.11 kernel-event alerts",
+        "ecs.version": "8.11"
+      },
+      "dynamic": true,
+      "properties": {
+        "@timestamp": {
+          "type": "date"
+        },
+        "ecs": {
+          "properties": {
+            "version": {
+              "type": "keyword"
+            }
+          }
+        },
+        "event": {
+          "properties": {
+            "kind": {
+              "type": "keyword"
+            },
+            "category": {
+              "type": "keyword"
+            },
+            "type": {
+              "type": "keyword"
+            },
+            "action": {
+              "type": "keyword"
+            },
+            "outcome": {
+              "type": "keyword"
+            }
+          }
+        },
+        "process": {
+          "properties": {
+            "pid": {
+              "type": "long"
+            },
+            "ppid": {
+              "type": "long"
+            },
+            "name": {
+              "type": "keyword",
+              "ignore_above": 256
+            },
+            "executable": {
+              "type": "keyword",
+              "ignore_above": 1024
+            },
+            "command_line": {
+              "type": "text",
+              "fields": {
+                "keyword": {
+                  "type": "keyword",
+                  "ignore_above": 1024
+                }
+              }
+            },
+            "parent": {
+              "properties": {
+                "pid": {
+                  "type": "long"
+                },
+                "name": {
+                  "type": "keyword",
+                  "ignore_above": 256
+                }
+              }
+            },
+            "ancestry": {
+              "type": "object",
+              "enabled": true,
+              "properties": {
+                "pid": {
+                  "type": "long"
+                },
+                "ppid": {
+                  "type": "long"
+                },
+                "name": {
+                  "type": "keyword",
+                  "ignore_above": 256
+                },
+                "executable": {
+                  "type": "keyword",
+                  "ignore_above": 1024
+                },
+                "command_line": {
+                  "type": "keyword",
+                  "ignore_above": 1024
+                }
+              }
+            }
+          }
+        },
+        "user": {
+          "properties": {
+            "id": {
+              "type": "keyword"
+            },
+            "effective": {
+              "properties": {
+                "id": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
+        "host": {
+          "properties": {
+            "name": {
+              "type": "keyword",
+              "ignore_above": 256
+            }
+          }
+        },
+        "destination": {
+          "properties": {
+            "ip": {
+              "type": "ip"
+            },
+            "port": {
+              "type": "long"
+            }
+          }
+        },
+        "syn4ps3": {
+          "properties": {
+            "class": {
+              "type": "keyword"
+            },
+            "hook": {
+              "type": "keyword"
+            },
+            "confidence": {
+              "type": "long"
+            },
+            "model_id": {
+              "type": "long"
+            },
+            "active_slot": {
+              "type": "long"
+            },
+            "enforced": {
+              "type": "boolean"
+            },
+            "cgroup_id": {
+              "type": "long"
+            },
+            "path_hint": {
+              "type": "keyword",
+              "ignore_above": 1024
+            }
+          }
+        },
+        "kubernetes": {
+          "properties": {
+            "namespace": {
+              "type": "keyword"
+            },
+            "pod": {
+              "properties": {
+                "uid": {
+                  "type": "keyword"
+                },
+                "name": {
+                  "type": "keyword"
+                }
+              }
+            }
+          }
+        },
+        "container": {
+          "properties": {
+            "id": {
+              "type": "keyword"
+            },
+            "runtime": {
+              "type": "keyword"
+            }
+          }
+        }
+      }
+    }
+  }
+}

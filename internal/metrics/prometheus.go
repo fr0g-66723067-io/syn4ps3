@@ -24,6 +24,16 @@ type Snapshot struct {
 	SysModelSHA256 string
 	// SysCanaryRollbacks is the cumulative automatic sys_model canary rollback count.
 	SysCanaryRollbacks uint64
+	// SysSinkDelivered is the cumulative count of alerts delivered to the external sink.
+	SysSinkDelivered uint64
+	// SysSinkSpooled is the cumulative count of alerts spooled to the bounded disk queue.
+	SysSinkSpooled uint64
+	// SysSinkErrors is the cumulative count of alert sink delivery errors.
+	SysSinkErrors uint64
+	// SysAutopilotPromotions is the cumulative count of autopilot audit->LSM promotions.
+	SysAutopilotPromotions uint64
+	// SysAutopilotReversions is the cumulative count of autopilot LSM->audit reversions.
+	SysAutopilotReversions uint64
 }
 
 // Server serves Prometheus text exposition format (0.0.4) at /metrics and health at /healthz.
@@ -236,6 +246,11 @@ func WritePrometheus(w io.Writer, snap Snapshot) {
 		writeCounter("syn4ps3_sys_fast_filter_skip_total", "Sys events skipped by the fast pre-filter", s.FastFilterSkip)
 		writeCounter("syn4ps3_sys_xdp_peer_taint_total", "Sys events tainted by XDP suspect peer map", s.XDPPeerTaint)
 		writeCounter("syn4ps3_sys_canary_rollback_total", "Automatic sys_model canary rollbacks", snap.SysCanaryRollbacks)
+		writeCounter("syn4ps3_sys_sink_delivered_total", "Sys alerts delivered to external durable alert sink", snap.SysSinkDelivered)
+		writeCounter("syn4ps3_sys_sink_spooled_total", "Sys alerts spooled to bounded disk queue on outage", snap.SysSinkSpooled)
+		writeCounter("syn4ps3_sys_sink_errors_total", "Sys alert sink delivery errors", snap.SysSinkErrors)
+		writeCounter("syn4ps3_sys_autopilot_promotions_total", "Cgroups automatically promoted from audit to LSM by autopilot", snap.SysAutopilotPromotions)
+		writeCounter("syn4ps3_sys_autopilot_reversions_total", "Cgroups automatically reverted from LSM to audit by autopilot", snap.SysAutopilotReversions)
 
 		lsm := 0
 		if s.LSMAttached {

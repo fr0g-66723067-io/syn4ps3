@@ -1,7 +1,7 @@
 #!/bin/sh
 # Artifact-level gate for syn4ps3 release binaries:
 #   1. version reports cleanly
-#   2. verify --json audits all 37 embedded CO-RE programs (.BTF/.BTF.ext, float_ops=0)
+#   2. verify --json audits all 38 embedded CO-RE programs (.BTF/.BTF.ext, float_ops=0)
 #   3. unprivileged loopback serve-udp + send round-trips bit-exact inference
 set -eu
 bin=${1:?usage: smoke.sh BINARY}
@@ -9,7 +9,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 
 "$bin" version >/dev/null
 
-# Audit all 37 embedded CO-RE eBPF programs (works unprivileged, no Clang/root needed).
+# Audit all 38 embedded CO-RE eBPF programs (works unprivileged, no Clang/root needed).
 verify_json=$("$bin" verify --json)
 python3 - "$verify_json" <<'PY'
 import json, sys
@@ -21,7 +21,7 @@ for key in ("v1", "v2", "plugins", "sys"):
     for p in b["programs"]:
         assert p["bytecode_insns"] > 0 and p["float_ops"] == 0, f"bad program {p}"
         total += 1
-assert total == 37, f"expected 37 embedded programs, got {total}"
+assert total == 38, f"expected 38 embedded programs, got {total}"
 PY
 
 # Unprivileged loopback userspace UDP round-trip with bit-exact parity check.
@@ -43,4 +43,4 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
 	sleep 0.1
 done
 [ "$ok" -eq 1 ] || { echo "smoke: serve-udp + send parity check failed" >&2; exit 1; }
-echo "   verify (37 CO-RE programs, BTF ok, float_ops=0) + loopback serve-udp/send bit-exact ok"
+echo "   verify (38 CO-RE programs, BTF ok, float_ops=0) + loopback serve-udp/send bit-exact ok"

@@ -718,6 +718,24 @@ func parseSysAlertFormat(s string) (string, error) {
 	}
 }
 
+func parseSysAlertSinkFormat(s string) (string, error) {
+	switch s {
+	case "webhook", "elastic-bulk", "otlp":
+		return s, nil
+	default:
+		return "", fmt.Errorf("unsupported --alert-sink-format %q (use webhook, elastic-bulk, or otlp)", s)
+	}
+}
+
+// encodeSysAlertLine renders ev into buf using the selected alert format.
+func encodeSysAlertLine(buf *bytes.Buffer, format string, ev synbpf.SysEvent, node string, meta *sysmeta.WorkloadMeta, lineage []sysmeta.ProcessAncestor, withLineage bool) error {
+	enc := json.NewEncoder(buf)
+	if format == "json" {
+		return printSysEventJSONRich(enc, ev, meta, lineage, withLineage)
+	}
+	return encodeSysAlertEvent(enc, format, ev, node, meta, withLineage)
+}
+
 // buildSysAlertInput assembles the OCSF/ECS AlertInput for a sys event.
 func buildSysAlertInput(ev synbpf.SysEvent, node string, meta *sysmeta.WorkloadMeta, withLineage bool) sysmeta.AlertInput {
 	var lineage []sysmeta.ProcessAncestor
@@ -935,6 +953,16 @@ func cmdSysServe(args []string) error {
 	asJSON := fs.Bool("json", false, "output NDJSON events")
 	alertFormat := fs.String("alert-format", "json", "alert output format: json, ocsf, or ecs")
 	lineage := fs.Bool("lineage", false, "include process-tree lineage in alert output (auto-enabled for ocsf/ecs)")
+	k8sAuto := fs.Bool("k8s-auto", false, "automatically poll in-cluster Kubernetes pod metadata into the resolver")
+	autopilotFlag := fs.Bool("autopilot", false, "enable staged per-cgroup audit->LSM promotion autopilot")
+	autopilotSoak := fs.Duration("autopilot-soak", 24*time.Hour, "clean soak duration before promoting a cgroup to LSM")
+	autopilotMaxDeny := fs.Uint64("autopilot-max-deny", 5, "LSM deny delta that triggers automatic revert to audit")
+	alertSinkURL := fs.String("alert-sink-url", "", "optional HTTP/HTTPS endpoint for durable non-blocking alert delivery")
+	alertSinkFormat := fs.String("alert-sink-format", "webhook", "alert sink wire format: webhook, elastic-bulk, or otlp")
+	alertSinkIndex := fs.String("alert-sink-index", "syn4ps3-sys-alerts", "Elastic index name for --alert-sink-format elastic-bulk")
+	alertSinkAuthEnv := fs.String("alert-sink-auth-env", "", "environment variable name holding the sink Authorization header value")
+	alertSpoolDir := fs.String("alert-spool-dir", "", "optional directory for durable bounded NDJSON disk spool (spool.ndjson)")
+	alertSpoolMaxBytes := fs.Int64("alert-spool-max-bytes", 16<<20, "maximum disk spool size in bytes")
 	minEpoch := fs.Uint64("min-epoch", 0, "minimum accepted SYNS v2 anti-rollback epoch for the sys model")
 	var modelSlotSpecs sysModelSlotFlags
 	fs.Var(&modelSlotSpecs, "model-slot", "additional model slot <id>=<path> (id 1..3; repeatable)")
@@ -944,6 +972,16 @@ func cmdSysServe(args []string) error {
 	format, err := parseSysAlertFormat(*alertFormat)
 	if err != nil {
 		return errUsage("%v", err)
+	}
+	sinkFormat, err := parseSysAlertSinkFormat(*alertSinkFormat)
+	if err != nil {
+		return errUsage("%v", err)
+	}
+	if *autopilotFlag && *autopilotSoak <= 0 {
+		return errUsage("--autopilot-soak must be > 0 when --autopilot is set")
+	}
+	if *alertSpoolMaxBytes <= 0 {
+		return errUsage("--alert-spool-max-bytes must be > 0")
 	}
 	withLineage := *lineage || format != "json"
 	slots, err := parseSysModelSlotSpecs(modelSlotSpecs)
@@ -1005,6 +1043,30 @@ func cmdSysServe(args []string) error {
 		models[slot.id] = sm
 		fmt.Printf("loaded sys model slot=%d path=%s model_sha256=%s\n", slot.id, slot.path, sha)
 	}
+	var sink *sysmeta.AlertSink
+	if *alertSinkURL != "" {
+		authHeader := ""
+		if *alertSinkAuthEnv != "" {
+			authHeader = os.Getenv(*alertSinkAuthEnv)
+		}
+		var serr error
+		sink, serr = sysmeta.NewAlertSink(sysmeta.AlertSinkConfig{
+			URL:           *alertSinkURL,
+			Format:        sinkFormat,
+			IndexName:     *alertSinkIndex,
+			AuthHeader:    authHeader,
+			SpoolDir:      *alertSpoolDir,
+			SpoolMaxBytes: *alertSpoolMaxBytes,
+		})
+		if serr != nil {
+			return errUsage("--alert-sink: %v", serr)
+		}
+		defer func() {
+			if cerr := sink.Close(); cerr != nil {
+				fmt.Fprintf(os.Stderr, "alert sink close warning: %v\n", cerr)
+			}
+		}()
+	}
 	ctrl := synbpf.SysCtrl{
 		PolicyMask:    mask,
 		ScopeCgroupID: scopeID,
@@ -1049,6 +1111,9 @@ func cmdSysServe(args []string) error {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	if sink != nil {
+		sink.Start(ctx)
+	}
 
 	node := strings.TrimSpace(*nodeName)
 	if node == "" {
@@ -1058,6 +1123,70 @@ func cmdSysServe(args []string) error {
 			node = "localhost"
 		}
 	}
+	var ap *sysmeta.Autopilot
+	if *autopilotFlag {
+		ap = sysmeta.NewAutopilot(sysmeta.AutopilotConfig{
+			SoakWindow:   *autopilotSoak,
+			MaxDenySpike: *autopilotMaxDeny,
+			OnPromote: func(cgroupID uint64, binaries []string) error {
+				for _, bin := range binaries {
+					key, kerr := synbpf.ResolveBinaryInode(bin)
+					if kerr != nil {
+						fmt.Fprintf(os.Stderr, "autopilot allow-inode warning for %s: %v\n", bin, kerr)
+						continue
+					}
+					if aerr := synbpf.AddSysAllowInodePinned(*pinDir, key); aerr != nil {
+						fmt.Fprintf(os.Stderr, "autopilot allow-inode warning for %s: %v\n", bin, aerr)
+					}
+				}
+				if err := synbpf.SetCgroupPolicyPinned(*pinDir, cgroupID, synbpf.SysCgroupPolicy{
+					ModelID:       0,
+					EnforceMode:   synbpf.SysEnforceLSM,
+					ConfThreshold: uint8(*confThreshold),
+					PolicyMask:    mask,
+				}); err != nil {
+					return err
+				}
+				fmt.Fprintf(os.Stderr, "autopilot promoted cgroup=%d to LSM (binaries=%d)\n", cgroupID, len(binaries))
+				return nil
+			},
+			OnRevert: func(cgroupID uint64, denyDelta uint64) error {
+				if err := synbpf.SetCgroupPolicyPinned(*pinDir, cgroupID, synbpf.SysCgroupPolicy{
+					ModelID:       0,
+					EnforceMode:   synbpf.SysEnforceAudit,
+					ConfThreshold: uint8(*confThreshold),
+					PolicyMask:    mask,
+				}); err != nil {
+					return err
+				}
+				fmt.Fprintf(os.Stderr, "autopilot reverted cgroup=%d to audit (deny_delta=%d)\n", cgroupID, denyDelta)
+				return nil
+			},
+		})
+		tickInterval := *autopilotSoak / 4
+		if tickInterval > time.Second {
+			tickInterval = time.Second
+		}
+		if tickInterval < 100*time.Millisecond {
+			tickInterval = 100 * time.Millisecond
+		}
+		go func() {
+			ticker := time.NewTicker(tickInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case now := <-ticker.C:
+					st, serr := runner.Stats()
+					if serr != nil {
+						continue
+					}
+					ap.Tick(now, st.LSMDeny)
+				}
+			}
+		}()
+	}
 	exporter := (*metrics.Server)(nil)
 	if *metricsListen != "" {
 		msrv, err := metrics.Start(ctx, *metricsListen, func() (metrics.Snapshot, error) {
@@ -1065,7 +1194,18 @@ func cmdSysServe(args []string) error {
 			if err != nil {
 				return metrics.Snapshot{}, err
 			}
-			return metrics.Snapshot{Node: node, Mode: "sys-" + enforceStr, Sys: &st}, nil
+			snap := metrics.Snapshot{Node: node, Mode: "sys-" + enforceStr, Sys: &st}
+			if sink != nil {
+				ss := sink.Stats()
+				snap.SysSinkDelivered = ss.Delivered
+				snap.SysSinkSpooled = ss.Spooled
+				snap.SysSinkErrors = ss.Errors
+			}
+			if ap != nil {
+				snap.SysAutopilotPromotions = ap.Promotions()
+				snap.SysAutopilotReversions = ap.Reversions()
+			}
+			return snap, nil
 		})
 		if err != nil {
 			return err
@@ -1077,10 +1217,19 @@ func cmdSysServe(args []string) error {
 	}
 
 	resolver := sysmeta.NewResolver(*cgroupRoot, *k8sPodMeta, 5*time.Second)
+	if *k8sAuto {
+		watcher, werr := sysmeta.NewInClusterK8sPodWatcher(resolver, node, 15*time.Second)
+		if werr != nil {
+			fmt.Fprintf(os.Stderr, "k8s-auto warning: in-cluster pod watcher disabled: %v\n", werr)
+		} else {
+			go watcher.Start(ctx)
+		}
+	}
 
-	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d allow_inodes=%d pin_dir=%s fast_filter=%v model_sha256=%s model_signed=%v model_epoch=%d model_slots=%d alert_format=%s lineage=%v\n",
+	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d allow_inodes=%d pin_dir=%s fast_filter=%v model_sha256=%s model_signed=%v model_epoch=%d model_slots=%d alert_format=%s lineage=%v k8s_auto=%v autopilot=%v alert_sink=%v\n",
 		enforceStr, runner.LSMAttached(), mask, *confThreshold, *evalStride, scopeID,
-		len(allowPIDs), len(allowCgroups), len(allowComms), len(allowInodes), *pinDir, useFastFilter, modelSHA, modelSigned, modelEpoch, len(models), format, withLineage)
+		len(allowPIDs), len(allowCgroups), len(allowComms), len(allowInodes), *pinDir, useFastFilter, modelSHA, modelSigned, modelEpoch, len(models), format, withLineage,
+		*k8sAuto, ap != nil, sink != nil)
 	if *xdpPinDir != "" {
 		fmt.Printf("xdp escalation enabled: pin_dir=%s bump=8 quarantine_ttl=%s\n", *xdpPinDir, *quarantineTTL)
 	}
@@ -1186,9 +1335,15 @@ func cmdSysServe(args []string) error {
 		}
 	})
 
-	enc := json.NewEncoder(os.Stdout)
 	var lastTighten time.Time
 	return runner.WatchEvents(ctx, func(ev synbpf.SysEvent) bool {
+		if ap != nil && ev.CgroupID != 0 {
+			exePath := ""
+			if ev.PredClass == 0 {
+				exePath, _ = os.Readlink(fmt.Sprintf("/proc/%d/exe", ev.PID))
+			}
+			ap.Observe(ev.CgroupID, ev.PredClass, ev.Confidence, uint8(*confThreshold), exePath, time.Now())
+		}
 		if *xdpPinDir != "" && isHighConfSysAlert(ev, uint8(*confThreshold)) && time.Since(lastTighten) >= 10*time.Second {
 			lastTighten = time.Now()
 			if terr := synbpf.TightenXDPFromSysPinned(*xdpPinDir, 8); terr != nil {
@@ -1214,7 +1369,9 @@ func cmdSysServe(args []string) error {
 				}
 			}
 		}
-		if *asJSON || format != "json" {
+		printRich := *asJSON || format != "json"
+		needSink := sink != nil && ev.Action >= synbpf.SysActAuditAlert
+		if printRich || needSink {
 			var meta *sysmeta.WorkloadMeta
 			if resolver != nil {
 				if m, ok := resolver.Resolve(ev.CgroupID); ok {
@@ -1222,20 +1379,26 @@ func cmdSysServe(args []string) error {
 					meta = &mm
 				}
 			}
-			if format == "json" {
-				var lineageEntries []sysmeta.ProcessAncestor
-				if withLineage {
-					lineageEntries = sysmeta.ResolveProcessLineage(ev.PID, 6)
-				}
-				if err := printSysEventJSONRich(enc, ev, meta, lineageEntries, withLineage); err != nil {
-					fmt.Fprintf(os.Stderr, "encode sys event: %v\n", err)
-					return false
-				}
-			} else if err := encodeSysAlertEvent(enc, format, ev, node, meta, true); err != nil {
+			var lineageEntries []sysmeta.ProcessAncestor
+			if format == "json" && withLineage {
+				lineageEntries = sysmeta.ResolveProcessLineage(ev.PID, 6)
+			}
+			var buf bytes.Buffer
+			if err := encodeSysAlertLine(&buf, format, ev, node, meta, lineageEntries, withLineage); err != nil {
 				fmt.Fprintf(os.Stderr, "encode sys alert: %v\n", err)
 				return false
 			}
-		} else {
+			if printRich {
+				if _, werr := os.Stdout.Write(buf.Bytes()); werr != nil {
+					fmt.Fprintf(os.Stderr, "write sys alert: %v\n", werr)
+					return false
+				}
+			}
+			if needSink {
+				sink.Enqueue(bytes.TrimSpace(buf.Bytes()))
+			}
+		}
+		if !printRich {
 			fmt.Println(formatSysEventLine(ev))
 		}
 		return true
