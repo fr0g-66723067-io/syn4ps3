@@ -1,0 +1,26 @@
+{{- if .Values.sys.enabled -}}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "syn4ps3.sysName" . }}-test-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+    app.kubernetes.io/component: test
+  annotations:
+    "helm.sh/hook": test
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  containers:
+    - name: curl
+      image: curlimages/curl:8.12.1
+      imagePullPolicy: IfNotPresent
+      command:
+        - sh
+        - -c
+        - |
+          set -eu
+          curl -fsS "http://{{ include "syn4ps3.sysName" . }}-metrics:{{ .Values.sys.metricsPort }}/healthz" >/dev/null
+          curl -fsS "http://{{ include "syn4ps3.sysName" . }}-metrics:{{ .Values.sys.metricsPort }}/metrics" | grep -q 'syn4ps3_sys_events_total'
+{{- end -}}

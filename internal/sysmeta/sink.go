@@ -3,6 +3,8 @@ package sysmeta
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,6 +54,14 @@ type AlertSinkConfig struct {
 	QueueSize int
 	// HTTPClient overrides the default client (5s timeout).
 	HTTPClient *http.Client
+	// CACertFile is an optional custom PEM root CA bundle for HTTPS endpoints.
+	CACertFile string
+	// ClientCertFile is an optional PEM client certificate for mTLS.
+	ClientCertFile string
+	// ClientKeyFile is an optional PEM client private key for mTLS.
+	ClientKeyFile string
+	// TLSInsecureSkipVerify disables server certificate verification (default false).
+	TLSInsecureSkipVerify bool
 }
 
 // AlertSinkStats is a snapshot of sink counters.
@@ -116,9 +126,42 @@ func NewAlertSink(cfg AlertSinkConfig) (*AlertSink, error) {
 	if cfg.QueueSize <= 0 {
 		cfg.QueueSize = defaultSinkQueueSize
 	}
+	if (cfg.ClientCertFile == "") != (cfg.ClientKeyFile == "") {
+		return nil, errors.New("sysmeta: alert sink ClientCertFile and ClientKeyFile must both be set or both be empty")
+	}
 	client := cfg.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: defaultSinkHTTPTimeout}
+		if cfg.CACertFile != "" || cfg.ClientCertFile != "" || cfg.ClientKeyFile != "" || cfg.TLSInsecureSkipVerify {
+			tlsCfg := &tls.Config{
+				MinVersion:         tls.VersionTLS12,
+				InsecureSkipVerify: cfg.TLSInsecureSkipVerify,
+			}
+			if cfg.CACertFile != "" {
+				pemData, err := os.ReadFile(cfg.CACertFile)
+				if err != nil {
+					return nil, fmt.Errorf("sysmeta: read CA cert file: %w", err)
+				}
+				pool := x509.NewCertPool()
+				if !pool.AppendCertsFromPEM(pemData) {
+					return nil, fmt.Errorf("sysmeta: no valid certificates found in CA cert file %q", cfg.CACertFile)
+				}
+				tlsCfg.RootCAs = pool
+			}
+			if cfg.ClientCertFile != "" {
+				cert, err := tls.LoadX509KeyPair(cfg.ClientCertFile, cfg.ClientKeyFile)
+				if err != nil {
+					return nil, fmt.Errorf("sysmeta: load client cert/key: %w", err)
+				}
+				tlsCfg.Certificates = []tls.Certificate{cert}
+			}
+			client = &http.Client{
+				Timeout: defaultSinkHTTPTimeout,
+				Transport: &http.Transport{
+					TLSClientConfig: tlsCfg,
+				},
+			}
+		}
 	}
 
 	s := &AlertSink{

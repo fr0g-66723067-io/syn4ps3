@@ -115,6 +115,7 @@ func sampleAlertInput() AlertInput {
 			PodUID:      "12345678-1234-1234-1234-123456789abc",
 			PodName:     "web-0",
 			ContainerID: "abcdef0123456789",
+			Image:       "docker.io/library/nginx@sha256:abc",
 		},
 		Lineage: []ProcessAncestor{
 			{PID: 1001, PPID: 500, Comm: "curl", Exe: "/usr/bin/curl", Cmdline: "curl http://x"},
@@ -142,6 +143,9 @@ func TestFormatOCSFDetectionFinding(t *testing.T) {
 	}
 	if _, ok := f["container"]; !ok {
 		t.Fatalf("container missing")
+	}
+	if img, ok := f["container"].(map[string]any)["image"].(map[string]any); !ok || img["name"] != "docker.io/library/nginx@sha256:abc" {
+		t.Fatalf("container.image.name = %v, want workload image", f["container"])
 	}
 	if _, ok := f["dst_endpoint"]; !ok {
 		t.Fatalf("dst_endpoint missing")
@@ -195,6 +199,9 @@ func TestFormatECSAlert(t *testing.T) {
 	if _, ok := f["container"]; !ok {
 		t.Fatalf("container missing")
 	}
+	if img, ok := f["container"].(map[string]any)["image"].(map[string]any); !ok || img["name"] != "docker.io/library/nginx@sha256:abc" {
+		t.Fatalf("container.image.name = %v, want workload image", f["container"])
+	}
 	if _, ok := f["destination"]; !ok {
 		t.Fatalf("destination missing")
 	}
@@ -246,6 +253,16 @@ func TestFormatECSAlert(t *testing.T) {
 	mo := FormatOCSFDetectionFinding(minimal)
 	if _, ok := mo["container"]; ok {
 		t.Fatalf("container should be omitted")
+	}
+
+	// Empty image omits container.image in both ECS and OCSF.
+	noImage := sampleAlertInput()
+	noImage.Workload.Image = ""
+	if _, ok := FormatECSAlert(noImage)["container"].(map[string]any)["image"]; ok {
+		t.Fatalf("ECS container.image should be omitted when image is empty")
+	}
+	if _, ok := FormatOCSFDetectionFinding(noImage)["container"].(map[string]any)["image"]; ok {
+		t.Fatalf("OCSF container.image should be omitted when image is empty")
 	}
 	if _, ok := mo["dst_endpoint"]; ok {
 		t.Fatalf("dst_endpoint should be omitted")

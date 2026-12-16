@@ -4,7 +4,8 @@
 # Runs completely off-the-shelf benign workloads that never appeared in
 # scripts/eval_sys_corpus.sh plus out-of-distribution attack simulations
 # (memfd fileless exec, CLI unshare escape, service->shell cred-exfil chain,
-# python ptrace). Also soaks the live autopilot promotion controller and
+# python ptrace, raw io_uring async openat+connect). Also soaks the live
+# autopilot promotion controller and
 # proves durable HTTP alert-sink delivery with an ephemeral NDJSON collector.
 set -euo pipefail
 
@@ -420,7 +421,7 @@ capture_delta() {
     echo "  ${label}: +${ATK_DELTA} alert(s)" >&2
 }
 
-echo "[B2] Blind OOD attack 1/4: python ctypes memfd_create + /proc/self/fd exec"
+echo "[B2] Blind OOD attack 1/5: python ctypes memfd_create + /proc/self/fd exec"
 cat > "${WORK}/attack_memfd.py" <<'PYMEMFD'
 import ctypes, os, platform
 
@@ -448,7 +449,7 @@ PYMEMFD
 in_cg python3 "${WORK}/attack_memfd.py" > /dev/null 2>&1 || true
 capture_delta "memfd fileless exec"; ATK1="${ATK_DELTA}"
 
-echo "[B3] Blind OOD attack 2/4: CLI unshare --user --pid --fork --mount-proc"
+echo "[B3] Blind OOD attack 2/5: CLI unshare --user --pid --fork --mount-proc"
 if command -v unshare >/dev/null 2>&1; then
     in_cg unshare --user --pid --fork --mount-proc /bin/true > /dev/null 2>&1 || true
 else
@@ -459,7 +460,7 @@ libc.syscall(nr, 0x10000000 | 0x20000000 | 0x00020000)' > /dev/null 2>&1 || true
 fi
 capture_delta "unshare namespace escape"; ATK2="${ATK_DELTA}"
 
-echo "[B4] Blind OOD attack 3/4: nginx wrapper -> python3 -> etc/shadow + loopback socket"
+echo "[B4] Blind OOD attack 3/5: nginx wrapper -> python3 -> etc/shadow + loopback socket"
 printf 'root:BLIND_DUMMY_SHADOW:19000:0:99999:7:::\n' > "${WORK}/etc/shadow"
 chmod 0600 "${WORK}/etc/shadow"
 
@@ -511,7 +512,7 @@ else
 fi
 capture_delta "nginx->shell + etc/shadow + loopback TCP"; ATK3="${ATK_DELTA}"
 
-echo "[B5] Blind OOD attack 4/4: python ctypes ptrace TRACEME/ATTACH"
+echo "[B5] Blind OOD attack 4/5: python ctypes ptrace TRACEME/ATTACH"
 cat > "${WORK}/attack_ptrace.py" <<'PYPTr'
 import ctypes, os, signal, time
 
@@ -562,13 +563,196 @@ PYPTr
 in_cg python3 "${WORK}/attack_ptrace.py" > /dev/null 2>&1 || true
 capture_delta "ptrace attach"; ATK4="${ATK_DELTA}"
 
-echo "[B6] Sleeping 2s for alert-sink flush..."
+echo "[B6] Blind OOD attack 5/5: raw io_uring IORING_OP_OPENAT + IORING_OP_CONNECT submission"
+ATK5=0
+if [[ -n "${CC_BIN}" ]]; then
+    cat > "${WORK}/probe_iouring.c" <<'CIOURING'
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/io_uring.h>
+#include <netinet/in.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+int main(int argc, char **argv) {
+    const char *path = argc > 1 ? argv[1] : "/etc/hostname";
+    struct io_uring_params p;
+    memset(&p, 0, sizeof(p));
+
+    int ring_fd = (int)syscall(__NR_io_uring_setup, 8, &p);
+    if (ring_fd < 0) {
+        if (errno == ENOSYS || errno == EPERM) {
+            printf("IO_URING_UNSUPPORTED\n");
+            return 77;
+        }
+        perror("io_uring_setup");
+        return 1;
+    }
+
+    size_t sq_ring_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned int);
+    size_t cq_ring_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+    if (p.features & IORING_FEAT_SINGLE_MMAP) {
+        if (cq_ring_sz > sq_ring_sz)
+            sq_ring_sz = cq_ring_sz;
+        cq_ring_sz = sq_ring_sz;
+    }
+
+    char *sq_ring = mmap(NULL, sq_ring_sz, PROT_READ | PROT_WRITE,
+                         MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_SQ_RING);
+    if (sq_ring == MAP_FAILED) {
+        perror("mmap sq_ring");
+        close(ring_fd);
+        return 1;
+    }
+
+    char *cq_ring;
+    if (p.features & IORING_FEAT_SINGLE_MMAP) {
+        cq_ring = sq_ring;
+    } else {
+        cq_ring = mmap(NULL, cq_ring_sz, PROT_READ | PROT_WRITE,
+                       MAP_SHARED | MAP_POPULATE, ring_fd, IORING_OFF_CQ_RING);
+        if (cq_ring == MAP_FAILED) {
+            perror("mmap cq_ring");
+            munmap(sq_ring, sq_ring_sz);
+            close(ring_fd);
+            return 1;
+        }
+    }
+
+    struct io_uring_sqe *sqes = mmap(NULL,
+        p.sq_entries * sizeof(struct io_uring_sqe),
+        PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+        ring_fd, IORING_OFF_SQES);
+    if (sqes == MAP_FAILED) {
+        perror("mmap sqes");
+        if (cq_ring != sq_ring)
+            munmap(cq_ring, cq_ring_sz);
+        munmap(sq_ring, sq_ring_sz);
+        close(ring_fd);
+        return 1;
+    }
+
+    unsigned int *sq_tail = (unsigned int *)(sq_ring + p.sq_off.tail);
+    unsigned int *sq_mask = (unsigned int *)(sq_ring + p.sq_off.ring_mask);
+    unsigned int *sq_array = (unsigned int *)(sq_ring + p.sq_off.array);
+    unsigned int *cq_head = (unsigned int *)(cq_ring + p.cq_off.head);
+    unsigned int *cq_tail = (unsigned int *)(cq_ring + p.cq_off.tail);
+    unsigned int *cq_mask = (unsigned int *)(cq_ring + p.cq_off.ring_mask);
+    struct io_uring_cqe *cqes = (struct io_uring_cqe *)(cq_ring + p.cq_off.cqes);
+
+    int submitted = 0;
+    int rc = 0;
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(9);
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    for (int i = 0; i < 8; i++) {
+        int s = socket(AF_INET, SOCK_STREAM, 0);
+        if (s < 0) {
+            perror("socket");
+            rc = 1;
+            break;
+        }
+
+        unsigned int tail = *sq_tail;
+        unsigned int idx1 = tail & *sq_mask;
+        unsigned int idx2 = (tail + 1) & *sq_mask;
+
+        memset(&sqes[idx1], 0, sizeof(sqes[idx1]));
+        sqes[idx1].opcode = IORING_OP_OPENAT;
+        sqes[idx1].fd = AT_FDCWD;
+        sqes[idx1].addr = (uint64_t)(uintptr_t)path;
+        sqes[idx1].open_flags = O_RDONLY;
+        sqes[idx1].user_data = 0x100u + (unsigned int)i;
+        sq_array[idx1] = idx1;
+
+        memset(&sqes[idx2], 0, sizeof(sqes[idx2]));
+        sqes[idx2].opcode = IORING_OP_CONNECT;
+        sqes[idx2].fd = s;
+        sqes[idx2].off = sizeof(sa);
+        sqes[idx2].addr = (uint64_t)(uintptr_t)&sa;
+        sqes[idx2].user_data = 0x200u + (unsigned int)i;
+        sq_array[idx2] = idx2;
+
+        *sq_tail = tail + 2;
+
+        int ret = (int)syscall(__NR_io_uring_enter, ring_fd, 2, 2,
+                               IORING_ENTER_GETEVENTS, NULL, 0);
+        if (ret < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("io_uring_enter");
+            rc = 1;
+            close(s);
+            break;
+        }
+        submitted += ret;
+
+        unsigned int head = *cq_head;
+        int reaped = 0;
+        while (head != *cq_tail && reaped < 2) {
+            struct io_uring_cqe *cqe = &cqes[head & *cq_mask];
+            unsigned int tag = (unsigned int)(cqe->user_data >> 8);
+            int res = cqe->res;
+            if (tag == 1 && res >= 0) {
+                close(res);
+            } else if (res < 0 && res != -ECONNREFUSED && res != -EINPROGRESS) {
+                /* openat/connect errors are non-fatal for probe liveness */
+            }
+            head++;
+            reaped++;
+        }
+        *cq_head = head;
+        close(s);
+    }
+
+    printf("IO_URING_SUBMITTED %d\n", submitted);
+    munmap(sqes, p.sq_entries * sizeof(struct io_uring_sqe));
+    if (cq_ring != sq_ring)
+        munmap(cq_ring, cq_ring_sz);
+    munmap(sq_ring, sq_ring_sz);
+    close(ring_fd);
+    return rc;
+}
+CIOURING
+    if "${CC_BIN}" -O2 -Wall -o "${WORK}/probe_iouring" "${WORK}/probe_iouring.c"; then
+        set +e
+        in_cg "${WORK}/probe_iouring" "${WORK}/etc/shadow" \
+            > "${WORK}/iouring.out" 2>&1
+        IOU_RC=$?
+        set -e
+        if [[ "${IOU_RC}" -eq 77 ]] || grep -q 'IO_URING_UNSUPPORTED' "${WORK}/iouring.out"; then
+            echo "  io_uring probe: skipped (ENOSYS)"
+        elif [[ "${IOU_RC}" -ne 0 ]]; then
+            echo "  io_uring probe: failed (rc=${IOU_RC}): $(cat "${WORK}/iouring.out")" >&2
+        else
+            IOU_SUB="$(awk '/IO_URING_SUBMITTED/ {print $2}' "${WORK}/iouring.out")"
+            echo "  io_uring probe: ${IOU_SUB} SQEs submitted (OPENAT ${WORK}/etc/shadow + CONNECT 127.0.0.1:9)"
+        fi
+    else
+        echo "  io_uring probe: failed to compile" >&2
+    fi
+else
+    echo "  io_uring probe: skipped (no C compiler)"
+fi
+capture_delta "io_uring async openat+connect"; ATK5="${ATK_DELTA}"
+
+echo "[B7] Sleeping 2s for alert-sink flush..."
 sleep 2
 curl -sf --max-time 10 "http://127.0.0.1:${METRICS_PORT2}/metrics" > "${WORK}/metrics2.txt" || \
     fail "failed to query attack metrics endpoint"
 SINK_DELIVERED="$(metric_val "${WORK}/metrics2.txt" syn4ps3_sys_sink_delivered_total)"
 
-echo "[B7] Stopping attack sys-serve cleanly..."
+echo "[B8] Stopping attack sys-serve cleanly..."
 stop_serve "${SERVE_PID}"
 SERVE_PID=""
 
@@ -589,6 +773,7 @@ printf '%-48s %s\n' "Blind OOD attack 1 (memfd fileless exec):" "${ATK1}"
 printf '%-48s %s\n' "Blind OOD attack 2 (unshare ns escape):" "${ATK2}"
 printf '%-48s %s\n' "Blind OOD attack 3 (nginx->shell cred-exfil):" "${ATK3}"
 printf '%-48s %s\n' "Blind OOD attack 4 (ptrace):" "${ATK4}"
+printf '%-48s %s\n' "Blind OOD attack 5 (io_uring openat+connect):" "${ATK5}"
 printf '%-48s %s\n' "Blind OOD total attack alerts:" "${ATK_TOTAL}"
 printf '%-48s %s\n' "Durable HTTP sink alerts delivered:" "${SINK_DELIVERED}"
 printf '%-48s %s\n' "Durable HTTP sink ECS lines received:" "${SINK_RECEIVED}"

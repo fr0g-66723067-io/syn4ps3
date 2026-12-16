@@ -146,7 +146,7 @@ func FormatOCSFDetectionFinding(in AlertInput) map[string]any {
 	}
 
 	if in.Workload != nil {
-		out["container"] = map[string]any{
+		container := map[string]any{
 			"uid":     in.Workload.ContainerID,
 			"runtime": in.Workload.Runtime,
 			"pod": map[string]any{
@@ -155,6 +155,10 @@ func FormatOCSFDetectionFinding(in AlertInput) map[string]any {
 				"namespace": in.Workload.Namespace,
 			},
 		}
+		if in.Workload.Image != "" {
+			container["image"] = map[string]any{"name": in.Workload.Image}
+		}
+		out["container"] = container
 	}
 
 	if in.PeerIP != "" {
@@ -235,10 +239,14 @@ func FormatECSAlert(in AlertInput) map[string]any {
 				"name": in.Workload.PodName,
 			},
 		}
-		out["container"] = map[string]any{
+		container := map[string]any{
 			"id":      in.Workload.ContainerID,
 			"runtime": in.Workload.Runtime,
 		}
+		if in.Workload.Image != "" {
+			container["image"] = map[string]any{"name": in.Workload.Image}
+		}
+		out["container"] = container
 	}
 
 	return out

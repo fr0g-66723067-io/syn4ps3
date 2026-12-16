@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,23 +20,25 @@ const (
 
 // WorkloadMeta describes the workload that owns a cgroup.
 type WorkloadMeta struct {
-	CgroupID    uint64 `json:"cgroup_id"`
-	CgroupPath  string `json:"cgroup_path,omitempty"`
-	Runtime     string `json:"runtime,omitempty"` // "containerd", "crio", "docker", "podman", "systemd", "host"
-	Namespace   string `json:"namespace,omitempty"`
-	PodUID      string `json:"pod_uid,omitempty"`
-	PodName     string `json:"pod_name,omitempty"`
-	ContainerID string `json:"container_id,omitempty"`
-	Image       string `json:"image,omitempty"`
-	Unit        string `json:"unit,omitempty"`
+	CgroupID    uint64               `json:"cgroup_id"`
+	CgroupPath  string               `json:"cgroup_path,omitempty"`
+	Runtime     string               `json:"runtime,omitempty"` // "containerd", "crio", "docker", "podman", "systemd", "host"
+	Namespace   string               `json:"namespace,omitempty"`
+	PodUID      string               `json:"pod_uid,omitempty"`
+	PodName     string               `json:"pod_name,omitempty"`
+	ContainerID string               `json:"container_id,omitempty"`
+	Image       string               `json:"image,omitempty"`
+	Unit        string               `json:"unit,omitempty"`
+	Policy      *PodPolicyAnnotation `json:"policy,omitempty"`
 }
 
 // PodMetaEntry maps a pod UID to its Kubernetes namespace and name.
 type PodMetaEntry struct {
-	PodUID    string `json:"pod_uid"`
-	Namespace string `json:"namespace"`
-	PodName   string `json:"pod_name"`
-	Image     string `json:"image,omitempty"`
+	PodUID    string               `json:"pod_uid"`
+	Namespace string               `json:"namespace"`
+	PodName   string               `json:"pod_name"`
+	Image     string               `json:"image,omitempty"`
+	Policy    *PodPolicyAnnotation `json:"policy,omitempty"`
 }
 
 // normalizePodUID converts systemd-escaped pod UIDs (underscores) to canonical
@@ -339,6 +342,7 @@ func (r *Resolver) enrich(meta WorkloadMeta) WorkloadMeta {
 		if entry.Image != "" {
 			meta.Image = entry.Image
 		}
+		meta.Policy = entry.Policy
 	}
 	return meta
 }
@@ -382,8 +386,32 @@ func (r *Resolver) UpdatePodMeta(entries map[string]PodMetaEntry) {
 		if entry.Image != "" {
 			meta.Image = entry.Image
 		}
+		meta.Policy = entry.Policy
 		r.cache[id] = meta
 	}
+}
+
+// CgroupIDsForPodUID returns all known cgroup IDs sorted ascending whose
+// normalized PodUID matches the given pod UID. It refreshes the cgroup table
+// if the cached walk is stale.
+func (r *Resolver) CgroupIDsForPodUID(podUID string) []uint64 {
+	key := normalizePodUID(podUID)
+	if key == "" {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastRefresh.IsZero() || time.Since(r.lastRefresh) >= r.refreshTTL {
+		r.refreshLocked()
+	}
+	var ids []uint64
+	for id, meta := range r.cache {
+		if meta.PodUID != "" && normalizePodUID(meta.PodUID) == key {
+			ids = append(ids, id)
+		}
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
 }
 
 // LookupByNamespace returns all known cgroup IDs belonging to the namespace.

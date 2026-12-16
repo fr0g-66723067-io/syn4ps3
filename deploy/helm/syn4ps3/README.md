@@ -5,23 +5,33 @@ DaemonSet) with least-privilege capabilities, read-only pod metadata RBAC, metri
 Prometheus Operator resources, alert sink spooling, autopilot, and signed `"SYNS"`
 v2 model verification.
 
-## Prerequisites
+## Install (zero-touch, audit-first)
 
-Create the model ConfigMap in the release namespace (key defaults to
-`v2_sys_model.json`):
-
-```bash
-kubectl create namespace syn4ps3
-
-kubectl -n syn4ps3 create configmap syn4ps3-sys-model \
-  --from-file=v2_sys_model.json=testdata/v2_sys_model.json
-```
-
-## Install (audit-first)
+The chart bundles the calibrated `v2_sys_model.json` and creates the model
+ConfigMap automatically, so no prerequisite steps are required:
 
 ```bash
 helm install syn4ps3 deploy/helm/syn4ps3 \
   --namespace syn4ps3 --create-namespace
+```
+
+Or install the published OCI chart from GHCR:
+
+```bash
+helm install syn4ps3 oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3 \
+  --version 0.9.0 --namespace syn4ps3 --create-namespace
+```
+
+To use a custom or signed `"SYNS"` model ConfigMap you manage yourself, set
+`sys.model.existingConfigMap=<name>` (disables the bundled ConfigMap) and
+optionally `sys.model.key=<key>`. The deprecated `sys.modelConfigMap` value
+remains supported as a fallback.
+
+Run the post-install smoke test (checks `/healthz` and
+`syn4ps3_sys_events_total` on `/metrics`):
+
+```bash
+helm test syn4ps3 --namespace syn4ps3
 ```
 
 Defaults ship in **audit** mode (`sys.enforce=audit`), `alertFormat=ecs`,
@@ -69,6 +79,17 @@ Notes:
   --set sys.alertSink.indexName=syn4ps3-sys-alerts` (spools under
   `/var/lib/syn4ps3/spool` on the host). An optional bearer token secret can be
   wired with `sys.alertSink.tokenSecretName`/`tokenSecretKey`.
+- Alert sink mTLS: set `sys.alertSink.tlsSecretName=<secret>` to mount the
+  Secret read-only at `/etc/syn4ps3-sink-tls` and pass `--alert-sink-ca`,
+  `--alert-sink-cert`, and `--alert-sink-key` from `caKey` (`ca.crt`),
+  `certKey` (`tls.crt`), and `keyKey` (`tls.key`).
+
+## GitOps pod annotations
+
+For GitOps/controller-managed node policies, pods may carry the annotations
+`syn4ps3.66723067.io/model-slot`, `syn4ps3.66723067.io/enforce`,
+`syn4ps3.66723067.io/conf-threshold`, and `syn4ps3.66723067.io/policy-mask`.
+Add them via `sys.podAnnotations`.
 
 ## Monitoring (`kube-prometheus-stack`)
 

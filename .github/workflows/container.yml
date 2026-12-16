@@ -8,6 +8,7 @@ on:
     paths:
       - 'Dockerfile'
       - '.dockerignore'
+      - 'deploy/helm/**'
       - '.github/workflows/container.yml'
   workflow_dispatch:
 
@@ -84,3 +85,45 @@ jobs:
           subject-name: ghcr.io/${{ github.repository }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+
+  helm-chart:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+
+      - name: Install Helm v3.17.3
+        run: |
+          mkdir -p /tmp/helm-verify
+          curl -fsSL https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz \
+            -o /tmp/helm-verify/helm-v3.17.3-linux-amd64.tar.gz
+          curl -fsSL https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz.sha256sum \
+            -o /tmp/helm-verify/helm-v3.17.3-linux-amd64.tar.gz.sha256sum
+          (cd /tmp/helm-verify && sha256sum -c helm-v3.17.3-linux-amd64.tar.gz.sha256sum)
+          tar -xzf /tmp/helm-verify/helm-v3.17.3-linux-amd64.tar.gz -C /tmp/helm-verify
+          echo "/tmp/helm-verify/linux-amd64" >> "${GITHUB_PATH}"
+
+      - name: Lint, package, and publish Helm chart to GHCR OCI
+        run: |
+          helm lint deploy/helm/syn4ps3
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            CHART_VERSION="${GITHUB_REF#refs/tags/v}"
+          else
+            CHART_VERSION="0.0.0-ci"
+          fi
+          APP_VERSION="v${CHART_VERSION}"
+          helm package deploy/helm/syn4ps3 \
+            --version "${CHART_VERSION}" \
+            --app-version "${APP_VERSION}" \
+            --destination /tmp/charts
+          ls -l /tmp/charts
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io \
+              -u "${{ github.actor }}" --password-stdin
+            helm push /tmp/charts/syn4ps3-*.tgz \
+              "oci://ghcr.io/${{ github.repository_owner }}/charts"
+          fi
