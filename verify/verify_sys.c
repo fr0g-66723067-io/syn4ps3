@@ -334,6 +334,18 @@ int main(void) {
         chg = base;
         chg.flags |= SYS_PFLAG_SHELL_FROM_SVC;
         assert(sys_proc_risk_sig(&chg) != s0);
+
+        /* sock_connect_count bucket transitions must invalidate the fast filter */
+        chg = base;
+        assert(chg.sock_connect_count == 0);
+        __u32 conn0 = sys_proc_risk_sig(&chg);
+        chg.sock_connect_count = 1;
+        __u32 conn1 = sys_proc_risk_sig(&chg);
+        assert(conn1 != conn0);
+        chg.sock_connect_count = 4;
+        __u32 conn4 = sys_proc_risk_sig(&chg);
+        assert(conn4 != conn1);
+        assert(conn4 != conn0);
     }
 
     /* 1. SWAR popcount64 vs reference loop. */

@@ -318,6 +318,7 @@ static __always_inline __u32 sys_risk_sig_part3(
     h = sys_risk_mix(h, sys_u32_bucket(ps->bpf_kmod_count));
     h = sys_risk_mix(h, sys_u32_bucket(ps->crash_respawn_count));
     h = sys_risk_mix(h, sys_u32_bucket(ps->rwx_seq_count));
+    h = sys_risk_mix(h, sys_u32_bucket(ps->sock_connect_count));
     h = sys_risk_mix(h, (ps->ewma_severity >= 128U) ? 1U : 0U);
     return h;
 }

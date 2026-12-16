@@ -170,13 +170,15 @@ metric_val() {
 
 count_alert_lines() {
     local f="$1"
+    local cg_id="${2:-}"
     if [[ ! -f "${f}" ]]; then
         echo 0
         return
     fi
-    python3 - "${f}" <<'PY'
+    python3 - "${f}" "${cg_id}" <<'PY'
 import json, sys
 n = 0
+cg_id = sys.argv[2].strip()
 with open(sys.argv[1], errors="replace") as fh:
     for line in fh:
         line = line.strip()
@@ -186,12 +188,47 @@ with open(sys.argv[1], errors="replace") as fh:
             rec = json.loads(line)
         except Exception:
             continue
+        if cg_id:
+            try:
+                if int(((rec.get("syn4ps3") or {}).get("cgroup_id"))) != int(cg_id):
+                    continue
+            except Exception:
+                continue
         ev = rec.get("event") or {}
         act = ev.get("action")
         if act is None:
             act = rec.get("action")
         if act in ("audit_alert", "lsm_deny", "sig_stop", "sig_kill"):
             n += 1
+print(n)
+PY
+}
+
+count_cg_events() {
+    local f="$1"
+    local cg_id="$2"
+    if [[ ! -f "${f}" ]]; then
+        echo 0
+        return
+    fi
+    python3 - "${f}" "${cg_id}" <<'PY'
+import json, sys
+n = 0
+cg_id = int(sys.argv[2])
+with open(sys.argv[1], errors="replace") as fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        try:
+            if int(((rec.get("syn4ps3") or {}).get("cgroup_id"))) == cg_id:
+                n += 1
+        except Exception:
+            continue
 print(n)
 PY
 }
@@ -223,6 +260,8 @@ PY
 echo "[setup] Creating cgroup ${CG}, bpffs pins ${PIN_DIR} + ${PIN_DIR2}, workdir ${WORK}"
 mkdir -p "${CG}"
 [[ -f "${CG}/cgroup.procs" ]] || fail "failed to create cgroup ${CG}"
+CG_ID="$(stat -c %i "${CG}")"
+echo "[setup] cgroup ${CG} id=${CG_ID}"
 mkdir -p "${PIN_DIR}" "${PIN_DIR2}" "${WORK}/spool" "${WORK}/spool2" "${WORK}/etc"
 
 # ---------------------------------------------------------------------------
@@ -363,17 +402,8 @@ sleep 4
 curl -sf --max-time 10 "http://127.0.0.1:${METRICS_PORT}/metrics" > "${WORK}/metrics1.txt" || \
     fail "failed to query benign metrics endpoint"
 
-BENIGN_EVALS="$(metric_val "${WORK}/metrics1.txt" syn4ps3_sys_events_total)"
-FILE_EVALS="$(grep -c . "${WORK}/benign_events.ndjson" 2>/dev/null || true)"
-FILE_EVALS="${FILE_EVALS:-0}"
-if [[ "${BENIGN_EVALS}" -eq 0 && "${FILE_EVALS}" -gt 0 ]]; then
-    BENIGN_EVALS="${FILE_EVALS}"
-fi
-BENIGN_ALERTS="$(metric_val "${WORK}/metrics1.txt" syn4ps3_sys_alerts_total)"
-FILE_ALERTS="$(count_alert_lines "${WORK}/benign_events.ndjson")"
-if [[ "${BENIGN_ALERTS}" -eq 0 && "${FILE_ALERTS}" -gt 0 ]]; then
-    BENIGN_ALERTS="${FILE_ALERTS}"
-fi
+BENIGN_EVALS="$(count_cg_events "${WORK}/benign_events.ndjson" "${CG_ID}")"
+BENIGN_ALERTS="$(count_alert_lines "${WORK}/benign_events.ndjson" "${CG_ID}")"
 
 PROMOTIONS="$(metric_val "${WORK}/metrics1.txt" syn4ps3_sys_autopilot_promotions_total)"
 AUTOPILOT_OK=0
@@ -415,7 +445,7 @@ capture_delta() {
     local label="$1"
     sleep 0.8
     local now
-    now="$(count_alert_lines "${WORK}/attack_events.ndjson")"
+    now="$(count_alert_lines "${WORK}/attack_events.ndjson" "${CG_ID}")"
     ATK_DELTA=$((now - ATK_PREV))
     ATK_PREV="${now}"
     echo "  ${label}: +${ATK_DELTA} alert(s)" >&2
@@ -565,6 +595,7 @@ capture_delta "ptrace attach"; ATK4="${ATK_DELTA}"
 
 echo "[B6] Blind OOD attack 5/5: raw io_uring IORING_OP_OPENAT + IORING_OP_CONNECT submission"
 ATK5=0
+IOURING_SKIPPED=0
 if [[ -n "${CC_BIN}" ]]; then
     cat > "${WORK}/probe_iouring.c" <<'CIOURING'
 #define _GNU_SOURCE
@@ -730,19 +761,23 @@ CIOURING
             > "${WORK}/iouring.out" 2>&1
         IOU_RC=$?
         set -e
-        if [[ "${IOU_RC}" -eq 77 ]] || grep -q 'IO_URING_UNSUPPORTED' "${WORK}/iouring.out"; then
-            echo "  io_uring probe: skipped (ENOSYS)"
+        if [[ "${IOU_RC}" -eq 77 ]]; then
+            IOURING_SKIPPED=1
+            echo "  io_uring probe: skipped (ENOSYS/EPERM)"
         elif [[ "${IOU_RC}" -ne 0 ]]; then
-            echo "  io_uring probe: failed (rc=${IOU_RC}): $(cat "${WORK}/iouring.out")" >&2
+            fail "io_uring probe: failed (rc=${IOU_RC}): $(cat "${WORK}/iouring.out")"
         else
             IOU_SUB="$(awk '/IO_URING_SUBMITTED/ {print $2}' "${WORK}/iouring.out")"
             echo "  io_uring probe: ${IOU_SUB} SQEs submitted (OPENAT ${WORK}/etc/shadow + CONNECT 127.0.0.1:9)"
+            if [[ -z "${IOU_SUB}" || "${IOU_SUB}" -le 0 ]]; then
+                fail "io_uring probe: succeeded but submitted no SQEs (rc=0, output=$(cat "${WORK}/iouring.out"))"
+            fi
         fi
     else
-        echo "  io_uring probe: failed to compile" >&2
+        fail "io_uring probe: failed to compile"
     fi
 else
-    echo "  io_uring probe: skipped (no C compiler)"
+    fail "io_uring probe: no C compiler available"
 fi
 capture_delta "io_uring async openat+connect"; ATK5="${ATK_DELTA}"
 
@@ -756,8 +791,38 @@ echo "[B8] Stopping attack sys-serve cleanly..."
 stop_serve "${SERVE_PID}"
 SERVE_PID=""
 
-ATK_TOTAL="$(count_alert_lines "${WORK}/attack_events.ndjson")"
+ATK_TOTAL="$(count_alert_lines "${WORK}/attack_events.ndjson" "${CG_ID}")"
 SINK_RECEIVED="$(count_ecs_lines "${WORK}/sink_received.ndjson")"
+SINK_TS_STATS="$(python3 - "${WORK}/sink_received.ndjson" <<'PY'
+import json, sys
+bad = 0
+ecs = 0
+ok = 0
+try:
+    fh = open(sys.argv[1], errors="replace")
+except OSError:
+    print("0 0 0")
+    sys.exit(0)
+with fh:
+    for line in fh:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except Exception:
+            continue
+        if "ecs.version" in rec and "event" in rec:
+            ecs += 1
+            ts = rec.get("@timestamp") or ""
+            if not isinstance(ts, str) or not ts or ts.startswith("1970-"):
+                bad += 1
+            else:
+                ok += 1
+print(f"{bad} {ecs} {ok}")
+PY
+)"
+read -r SINK_TS_BAD SINK_TS_ECS SINK_TS_OK <<< "${SINK_TS_STATS}"
 
 BENIGN_FP_RATE="$(awk -v a="${BENIGN_ALERTS}" -v e="${BENIGN_EVALS}" 'BEGIN {
     if (e <= 0) { printf "100.00" } else { printf "%.2f", (a * 100.0) / e }
@@ -777,15 +842,25 @@ printf '%-48s %s\n' "Blind OOD attack 5 (io_uring openat+connect):" "${ATK5}"
 printf '%-48s %s\n' "Blind OOD total attack alerts:" "${ATK_TOTAL}"
 printf '%-48s %s\n' "Durable HTTP sink alerts delivered:" "${SINK_DELIVERED}"
 printf '%-48s %s\n' "Durable HTTP sink ECS lines received:" "${SINK_RECEIVED}"
+printf '%-48s %s\n' "Durable HTTP sink wall-clock @timestamps:" "${SINK_TS_OK}/${SINK_TS_ECS} (bad=${SINK_TS_BAD})"
 echo "================================================================="
 
-[[ "${BENIGN_EVALS}" -gt 0 ]] || fail "no sys events observed for blind benign workloads"
-if awk -v r="${BENIGN_FP_RATE}" 'BEGIN { exit !(r + 0 > 5.0) }'; then
-    fail "blind benign FP rate ${BENIGN_FP_RATE}% exceeds 5.0%"
+[[ "${BENIGN_EVALS}" -gt 0 ]] || fail "no sys events observed for blind benign workloads in cgroup ${CG} (id=${CG_ID})"
+if awk -v r="${BENIGN_FP_RATE}" 'BEGIN { exit !(r + 0 > 0.5) }'; then
+    fail "blind benign FP rate ${BENIGN_FP_RATE}% exceeds 0.5%"
 fi
 [[ "${AUTOPILOT_OK}" -eq 1 ]] || fail "autopilot did not promote the clean blind cgroup to lsm"
+[[ "${ATK1}" -ge 1 ]] || fail "blind OOD attack 1 (memfd fileless exec) fired zero cgroup-scoped alerts"
+[[ "${ATK2}" -ge 1 ]] || fail "blind OOD attack 2 (unshare ns escape) fired zero cgroup-scoped alerts"
+[[ "${ATK3}" -ge 1 ]] || fail "blind OOD attack 3 (nginx->shell cred-exfil) fired zero cgroup-scoped alerts"
+[[ "${ATK4}" -ge 1 ]] || fail "blind OOD attack 4 (ptrace) fired zero cgroup-scoped alerts"
+if [[ "${IOURING_SKIPPED}" -eq 0 ]]; then
+    [[ "${ATK5}" -ge 1 ]] || fail "blind OOD attack 5 (io_uring openat+connect) fired zero cgroup-scoped alerts"
+fi
 [[ "${ATK_TOTAL}" -gt 0 ]] || fail "blind OOD attacks produced zero alerts"
 [[ "${SINK_DELIVERED}" -gt 0 ]] || fail "durable HTTP alert sink delivered zero alerts (metric=0)"
 [[ "${SINK_RECEIVED}" -gt 0 ]] || fail "durable HTTP alert sink received zero ECS alerts"
+[[ "${SINK_TS_BAD}" -eq 0 ]] || fail "durable HTTP sink ECS alerts carry epoch/1970-01-01 @timestamp (bad=${SINK_TS_BAD})"
+[[ "${SINK_TS_OK}" -gt 0 ]] || fail "durable HTTP sink ECS alerts lacked real wall-clock @timestamp"
 
 echo "BLIND_EVAL_OK"
