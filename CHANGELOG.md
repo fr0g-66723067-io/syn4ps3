@@ -6,6 +6,28 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-16
+
+### Added
+
+- **GitOps Kubernetes pod-annotation policy routing (`internal/sysmeta/{k8s_watcher,resolver}.go`, `cmd/syn4ps3/sys.go`)**:
+  Extended `--k8s-auto` to parse `syn4ps3.66723067.io/model-slot` (`0..3`), `syn4ps3.66723067.io/enforce` (`audit|lsm|signal-stop|signal-kill`), `syn4ps3.66723067.io/conf-threshold` (`0..255`), and `syn4ps3.66723067.io/policy-mask`, automatically upserting and pruning pinned `sys_cg_policy_map` entries as pods start, change annotations, or terminate.
+- **Custom CA & mTLS support for the durable alert sink (`internal/sysmeta/sink.go`, `cmd/syn4ps3/sys.go`, `deploy/helm/syn4ps3/`)**:
+  Added `--alert-sink-ca`, `--alert-sink-cert`, `--alert-sink-key`, and `--alert-sink-insecure-skip-verify` on `sys-serve` plus `sys.alertSink.tlsSecretName` secret mounts in the Helm chart, with unit-tested TLS 1.2+ mutual authentication (`TestAlertSinkMTLSDelivery`).
+- **Zero-touch Helm v3 install, `helm test` hook, CI flag-parity gate & OCI chart publishing (`deploy/helm/syn4ps3/`, `.github/workflows/{ci,container}.yml`)**:
+  Bundled a byte-synced default model ConfigMap (`sys.model.createConfigMap: true`, overridable via `sys.model.existingConfigMap`), added a `helm test` Pod checking `/healthz` and `/metrics`, gated every PR in CI with `helm lint`, full-toggle YAML parsing, and 24/24 CLI `--flag` parity against `sys-serve --help`, and added automated OCI Helm chart publishing (`oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3`) on version tags.
+- **Live `io_uring` submission probe & strict cgroup-scoped 5/5 OOD blind benchmark (`scripts/test_sys_redteam.sh`, `scripts/eval_sys_blind.sh`, `testdata/v2_sys_model.json`)**:
+  Added a raw-syscall `io_uring_setup` + `IORING_OP_OPENAT`/`IORING_OP_CONNECT` probe (zero `liburing` dependency, graceful `ENOSYS` skip) proving `sys_tp_io_uring_submit` fires live in `test_sys_redteam.sh` Check 6 (`16` SQEs) and `eval_sys_blind.sh` Attack 5/5; retrained Slot 0 (`testdata/v2_sys_model.json`, byte-synced to Helm) with 17 IAT columns (`f10, f48..f63`) masked to zero (`shifts=8,6,6`), achieving `0.00%` (`0/500`) cgroup-scoped blind benign FP, `5/5` unseen OOD attacks caught (including first-hit `memfd`, host `unshare`, 50ms slow-drip `nginx->python3` cred-exfil, `ptrace`, and `io_uring`), `0/600` high-conf baseline FP, `99.58%–100%` real corpus recall, and `667/667` wall-clock ECS `@timestamp` lines (`BLIND_EVAL_OK`).
+
+### Fixed
+
+- **Wall-clock UTC `@timestamp` & `container.image.name` in ECS/OCSF alerts (`internal/sysmeta/{ktime,ocsf}.go`, `cmd/syn4ps3/sys.go`)**:
+  Anchored monotonic kernel `bpf_ktime_get_ns()` timestamps to host boot time (`KtimeToWallTime`), fixing `1970-01-01` timestamps observed live on GKE, and emitted `container.image.name` from `WorkloadMeta.Image` in both ECS 8.11 and OCSF v1.1 alerts.
+- **Container-namespace-safe autopilot `(dev, ino)` resolution & active cgroup policy flag (`internal/bpf/sys_loader.go`, `internal/sysmeta/autopilot.go`, `cmd/syn4ps3/sys.go`)**:
+  Added `ResolvePIDExeInode` (`os.Stat("/proc/<pid>/exe")` without host symlink lookup) wired into `Autopilot.ObserveWithInode`/`OnPromoteInodes`, eliminating host `lstat` failures for containerized binaries, and forced `SysCGPolicyFlagActive` centrally in `cgroupPolicyToBPF` so every `SetCgroupPolicyPinned` entry is active in BPF.
+- **Fast pre-filter outbound-connection risk signature & Helm live-GKE template fixes (`bpf/sys_core.h`, `deploy/helm/syn4ps3/templates/{prometheusrule,daemonset-sys}.yaml`)**:
+  Mixed `sys_u32_bucket(ps->sock_connect_count)` into `sys_risk_sig_part3` (38/38 CO-RE programs verified on x86_64 Linux 7.0 and ARM64 Linux 6.8 QEMU `ARM64_KERNEL_PROOF_OK`, max `sys` stack `72 B`, zero `r11`) so outbound exfiltration bursts after sensitive file reads always re-evaluate the MLP; fixed `PrometheusRule` YAML quoting and `DaemonSet` `--autopilot-max-deny` / `--alert-sink-auth-env` / `pubkeyKey` template args caught during live GKE `helm upgrade`.
+
 ## [0.8.0] - 2026-12-15
 
 ### Added
