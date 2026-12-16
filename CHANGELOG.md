@@ -6,6 +6,28 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-15
+
+### Added
+
+- **Kernel signal fidelity closures & 24th `sys` CO-RE program (`bpf/sys_core.h`, `bpf/sys_v2.c`, `internal/bpf/sys_loader.go`, 38 total CO-RE programs)**:
+  Added parent-directory-aware sensitive path matching in `sys_lsm_file_open` (`etc/{shadow,gshadow,sudoers}`, `proc/kallsyms`, `dev/kmem`, `<pid>|self/mem`), eliminating basename false positives while preserving credential-exfil fidelity; added the parent-to-child service-to-shell role mismatch flag (`SYS_PFLAG_SHELL_FROM_SVC`, `f29=120`) in `sys_tp_exec` / `sys_lsm_bprm` for network/database services spawning shells or scripting/transfer tools; and added the post-setup `io_uring` submission tracepoint (`sys_tp_io_uring_submit` on `tracepoint/io_uring/io_uring_submit_req`, best-effort optional when `CONFIG_IO_URING` is absent) tracking async `CONNECT`, `OPENAT`, `OPENAT2`, `SOCKET`, and `URING_CMD` opcodes (max `sys` stack frame `72 B`, zero `r11`, verified 38/38 on x86_64 Linux 7.0 and ARM64 Linux 6.8 QEMU `ARM64_KERNEL_PROOF_OK`).
+- **Live in-cluster Kubernetes pod watcher (`--k8s-auto`) & staged audit-to-LSM autopilot (`--autopilot`) (`internal/sysmeta/{k8s_watcher,autopilot}.go`, `cmd/syn4ps3/sys.go`, `internal/metrics/prometheus.go`)**:
+  Added a zero-dependency stdlib HTTPS/TLS node-scoped pod informer populating `WorkloadMeta.Image` and pod metadata without external K8s client dependencies, plus a per-cgroup soak controller that records observed benign `(dev, ino)` binaries, promotes clean cgroups to `SysEnforceLSM`, and automatically reverts to audit on `lsm_deny` spikes without flapping; exposes `syn4ps3_sys_autopilot_{promotions,reversions}_total`.
+- **Durable non-blocking alert sink with bounded disk spool (`internal/sysmeta/sink.go`, `--alert-sink-*`, `--alert-spool-*`)**:
+  Added a non-blocking delivery worker supporting `webhook` (NDJSON), `elastic-bulk` (`/_bulk`), and `otlp` HTTP/JSON with bounded `spool.ndjson` outage persistence (default 16 MiB), FIFO replay, exponential backoff, and Prometheus counters `syn4ps3_sys_sink_{delivered,spooled,errors}_total`.
+- **Specialized 4-slot workload models & independent blind benchmark (`testdata/v2_sys_model_{jit,strict}.json`, `scripts/eval_sys_blind.sh`, `make eval-sys-blind`)**:
+  Added JIT/compiler-tolerant slot-1 (`v2_sys_model_jit.json`) and strict ingress/DB slot-2 (`v2_sys_model_strict.json`) models with automated gates in `internal/nn/sys_calibration_test.go`; added `make eval-sys-blind` exercising unseen off-the-shelf benign workloads (`go test`, `python3 sqlite3+multiprocessing`, `openssl speed`, `git`, local `http.server`) and 4 out-of-distribution attacks (`memfd`, CLI `unshare`, `nginx->python3` cred-exfil, ctypes `ptrace`) with live autopilot promotion and durable HTTP ECS sink verification (`0.26%–0.54%` blind benign FP across 15k–33k evaluations, 4/4 OOD attacks caught, `BLIND_EVAL_OK`).
+- **Production Helm v3 chart & Elastic / MCP integration packs (`deploy/helm/syn4ps3/`, `deploy/integrations/{elastic,mcp}/`)**:
+  Added a Helm v3 chart with least-privilege RBAC, GKE-proven DaemonSet security context, `ServiceMonitor`, and `PrometheusRule` (7 `syn4ps3_sys` alerts); Elastic 9.x ECS index template + 3 Elastic Security detection rules; and a 20-tool MCP stdio config and defensive containment runbook.
+
+### Fixed
+
+- **Quantized `sys` Softmax logit calibration (`testdata/v2_sys_model.json`, `internal/nn/sys_calibration_test.go`)**:
+  Re-quantized `testdata/v2_sys_model.json` with `--calib` (`shift3` calibrated from `10` to `6`), lifting `examples/05-kernel-event-guard` attack confidences from `34.9%–61.2%` to `95.3%–100.0%` (all `>= 220` threshold) while preserving `0/600` benign workstation baseline FP and `98.8%–100%` real 8-class corpus recall.
+- **Release smoke check & corpus decoy alignment (`tools/release/smoke.sh`, `scripts/eval_sys_corpus.sh`)**:
+  Updated `tools/release/smoke.sh` to verify all 38 CO-RE programs and placed `eval_sys_corpus.sh` Phase 7 decoys under `etc/{shadow,sudoers}` to match parent-dir-aware `sys_lsm_file_open`.
+
 ## [0.7.0] - 2026-12-15
 
 ### Added
