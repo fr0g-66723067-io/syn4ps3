@@ -96,7 +96,7 @@ spec:
             - --autopilot
             - --autopilot-soak
             - {{ .Values.sys.autopilot.soak | quote }}
-            - --autopilot-max-deny-spike
+            - --autopilot-max-deny
             - {{ .Values.sys.autopilot.maxDenySpike | quote }}
             {{- end }}
             {{- if .Values.sys.alertSink.url }}
@@ -110,10 +110,14 @@ spec:
             - {{ .Values.sys.alertSink.spoolDir | quote }}
             - --alert-spool-max-bytes
             - {{ .Values.sys.alertSink.spoolMaxBytes | quote }}
+            {{- if .Values.sys.alertSink.tokenSecretName }}
+            - --alert-sink-auth-env
+            - SYN4PS3_ALERT_SINK_TOKEN
+            {{- end }}
             {{- end }}
             {{- if .Values.sys.signedModel.enabled }}
             - --sys-model-pubkey
-            - /etc/syn4ps3-pubkey/sys-model.pub
+            - /etc/syn4ps3-pubkey/{{ .Values.sys.signedModel.pubkeyKey }}
             - --min-epoch
             - {{ .Values.sys.signedModel.minEpoch | quote }}
             {{- end }}
