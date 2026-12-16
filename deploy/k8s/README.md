@@ -1,6 +1,6 @@
 # Kubernetes DaemonSet Deployment (`deploy/k8s`)
 
-> **Recommended for `sys-serve`:** use the zero-touch Helm v3 chart in [`deploy/helm/syn4ps3/`](../helm/syn4ps3/README.md) (`oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3`, `v0.9.0`), which bundles the default model ConfigMap, RBAC, `helm test`, optional mTLS alert sink, and Prometheus Operator resources. Use the raw manifests in this directory when you need custom GitOps layering or the XDP network DaemonSet (`v2-serve`).
+> **Recommended for `sys-serve`:** use the zero-touch Helm v3 chart in [`deploy/helm/syn4ps3/`](../helm/syn4ps3/README.md) (`oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3`, `v0.9.1`), which bundles the default model ConfigMap, RBAC, `helm test`, optional mTLS alert sink, and Prometheus Operator resources. Use the raw manifests in this directory when you need custom GitOps layering or the XDP network DaemonSet (`v2-serve`).
 
 This directory provides:
 - **`daemonset.yaml`** (`v2-serve`): least-privilege XDP network ML DaemonSet (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_NET_RAW`, no `privileged: true`), Secret-mounted `0400` SipHash-2-4 key, `/healthz`, and `:9108/metrics`.
@@ -13,20 +13,20 @@ Live-verified on GCP GKE (`v1.36.6-gke.1146000`, `Ubuntu 24.04.5 LTS`, kernel `6
 Tagged releases (`vX.Y.Z`) automatically publish signed SLSA-attested multi-arch (`linux/amd64`, `linux/arm64`) `scratch` images via `.github/workflows/container.yml`:
 
 ```bash
-docker pull ghcr.io/fr0g-66723067-io/syn4ps3:v0.9.0
+docker pull ghcr.io/fr0g-66723067-io/syn4ps3:v0.9.1
 ```
 
 Or build locally:
 
 ```bash
 # Single-arch local build
-docker build --build-arg VERSION=v0.9.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
+docker build --build-arg VERSION=v0.9.1 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
   -t syn4ps3:local .
 
 # Multi-arch buildx push to your registry (linux/amd64 + linux/arm64)
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg VERSION=v0.9.0 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
-  -t <registry>/syn4ps3:v0.9.0 --push .
+  --build-arg VERSION=v0.9.1 --build-arg COMMIT=$(git rev-parse --short=12 HEAD) \
+  -t <registry>/syn4ps3:v0.9.1 --push .
 ```
 
 ## 2. Create Namespace, Secret Key, and Model ConfigMaps

@@ -72,7 +72,7 @@ The chart bundles the calibrated default host-event model and starts in safe `au
 
 ```bash
 helm install syn4ps3 oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3 \
-  --version 0.9.0 --namespace syn4ps3 --create-namespace
+  --version 0.9.1 --namespace syn4ps3 --create-namespace
 
 # Verify /healthz and live kernel event metrics
 helm test syn4ps3 --namespace syn4ps3
@@ -113,7 +113,7 @@ make python-env   # optional CPU-only .venv with torch + numpy
 Download a verified binary from [GitHub Releases](https://github.com/fr0g-66723067-io/syn4ps3/releases):
 
 ```bash
-VERSION=v0.9.0
+VERSION=v0.9.1
 OS=linux   # linux | darwin | windows
 ARCH=amd64 # amd64 | arm64 (windows: amd64)
 BASE="https://github.com/fr0g-66723067-io/syn4ps3/releases/download/${VERSION}"

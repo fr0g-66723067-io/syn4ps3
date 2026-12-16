@@ -6,6 +6,22 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-16
+
+### Changed
+
+- **Reader-first documentation & simplified guides (`README.md`, `docs/{ARCHITECTURE,CLI_AND_MCP,USE_CASES,release}.md`, `deploy/{k8s,observability}/README.md`)**:
+  Rewrote `README.md` around a plain-English overview, three clear capability pillars (XDP Network Defense, Host & Container Behavioral Security, Peer Mesh / SDK / MCP), an at-a-glance capability table, and four copy-paste quick starts; removed chronological `Phase N` walls from the architecture, CLI/MCP, use-case, observability, and Kubernetes guides; and updated `docs/release.md` to reflect all 38 embedded CO-RE eBPF programs and ARM64 QEMU verification.
+- **Helm chart version bump (`deploy/helm/syn4ps3/{Chart,values}.yaml`)**:
+  Bumped chart version and default image tag to `0.9.1` / `v0.9.1` so the published GHCR OCI chart (`oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3`) ships with the updated documentation.
+
+### Fixed
+
+- **MCP integration config CLI flag (`deploy/integrations/mcp/{syn4ps3-mcp-config.json,README.md}`)**:
+  Corrected `--key-file` to `--auth-key-file` across both MCP stdio profiles to match `syn4ps3 mcp-serve --help`.
+- **Helm chart README nodeSelector domain & GitOps annotation target (`deploy/helm/syn4ps3/README.md`)**:
+  Fixed the escaped nodeSelector example to use `syn4ps3.66723067.io/lsm=enforced` and clarified with a YAML snippet that GitOps `syn4ps3.66723067.io/*` annotations belong on workload Pods/Deployments rather than `sys.podAnnotations` on the DaemonSet.
+
 ## [0.9.0] - 2026-12-16
 
 ### Added

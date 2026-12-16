@@ -19,7 +19,7 @@ Or install the published OCI chart from GHCR:
 
 ```bash
 helm install syn4ps3 oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3 \
-  --version 0.9.0 --namespace syn4ps3 --create-namespace
+  --version 0.9.1 --namespace syn4ps3 --create-namespace
 ```
 
 To use a custom or signed `"SYNS"` model ConfigMap you manage yourself, set
