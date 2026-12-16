@@ -9,7 +9,7 @@ defensive investigation and autonomous containment workflow across all 20
 Use [`syn4ps3-mcp-config.json`](syn4ps3-mcp-config.json) as the MCP server
 configuration template. It defines two profiles:
 
-- **`syn4ps3` (read-only default)** — `syn4ps3 mcp-serve --nodes ... --key-file
+- **`syn4ps3` (read-only default)** — `syn4ps3 mcp-serve --nodes ... --auth-key-file
   ... --sys-pin-dir /sys/fs/bpf/syn4ps3_sys --require-init --audit-log=true`.
   Always-mutating tools (`swarm_dispatch_latent`, `swarm_plugin_load`,
   `swarm_plugin_unload`, `swarm_adapt`, `swarm_blob_sync`, `sys_policy_set`) are

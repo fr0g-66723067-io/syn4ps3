@@ -37,13 +37,12 @@ Asset names are `syn4ps3_vX.Y.Z_<os>_<arch>` for `linux/amd64`, `linux/arm64`,
 ### Embedded CO-RE eBPF objects and platform scope
 
 - All five binaries embed the precompiled CO-RE little-endian eBPF objects
-  (`internal/bpf/xdp{nn,v2,plug}_bpfel.o`) so `syn4ps3 verify` audits `.BTF`,
+  (`internal/bpf/{xdpnn,xdpv2,xdpplug,sysv2}_bpfel.o`) so `syn4ps3 verify` audits `.BTF`,
   `.BTF.ext`, bytecode instruction counts, and `float_ops=0` on every platform
   without Clang or `bpftool`.
-- Linux XDP/eBPF runtime execution (`serve`, `v2-serve`, `swarm-node`, `probe`,
+- Linux XDP/eBPF runtime execution (`serve`, `v2-serve`, `sys-serve`, `swarm-node`, `probe`,
   and kernel-verifier proofs in `verify`) runs on Linux only (`linux/amd64`
-  tested on Linux 7.0; `linux/arm64` cross-compiled and CO-RE little-endian
-  compatible, not hardware-tested in CI).
+  tested on Linux 7.0; `linux/arm64` verified via `make verify-arm64` on real Linux 6.8 QEMU).
 - On macOS and Windows, `syn4ps3` builds and runs all userspace clients,
   trainers, `serve-udp`, `mcp-serve`, `swarm-exec`, static `verify`, and
   `version`; Linux-only XDP subcommands return a clear error.
@@ -60,7 +59,7 @@ before publishing:
   OS/architecture;
 - the native binary's `version` — must name the tag;
 - `tools/release/smoke.sh` — runs the built release binary through `version`,
-  `verify --json` (asserting 14 programs, `.BTF`/`.BTF.ext`, `float_ops=0`),
+  `verify --json` (asserting 38 programs, `.BTF`/`.BTF.ext`, `float_ops=0`),
   and an unprivileged loopback `serve-udp` + `send` inference round-trip.
 
 `tools/release/publish.sh` is idempotent: a re-run edits the existing release

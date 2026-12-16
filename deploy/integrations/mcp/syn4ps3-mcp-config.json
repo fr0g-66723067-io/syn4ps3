@@ -5,7 +5,7 @@
       "args": [
         "mcp-serve",
         "--nodes", "node-1=10.0.0.11:9998,node-2=10.0.0.12:9998,node-3=10.0.0.13:9998",
-        "--key-file", "/run/secrets/syn4ps3/swarm.key",
+        "--auth-key-file", "/run/secrets/syn4ps3/swarm.key",
         "--sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys",
         "--require-init",
         "--audit-log=true"
@@ -20,7 +20,7 @@
       "args": [
         "mcp-serve",
         "--nodes", "node-1=10.0.0.11:9998,node-2=10.0.0.12:9998,node-3=10.0.0.13:9998",
-        "--key-file", "/run/secrets/syn4ps3/swarm.key",
+        "--auth-key-file", "/run/secrets/syn4ps3/swarm.key",
         "--sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys",
         "--allow-mutations",
         "--require-init",
@@ -38,7 +38,7 @@
       "args": [
         "mcp-serve",
         "--nodes", "<name=ip:port,...>",
-        "--key-file", "/run/secrets/syn4ps3/swarm.key",
+        "--auth-key-file", "/run/secrets/syn4ps3/swarm.key",
         "--sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys",
         "--require-init"
       ],
@@ -57,7 +57,7 @@
       "args": [
         "mcp-serve",
         "--nodes", "<name=ip:port,...>",
-        "--key-file", "/run/secrets/syn4ps3/swarm.key",
+        "--auth-key-file", "/run/secrets/syn4ps3/swarm.key",
         "--sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys",
         "--allow-mutations",
         "--require-init",

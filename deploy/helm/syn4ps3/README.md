@@ -60,7 +60,7 @@ validation:
 helm upgrade syn4ps3 deploy/helm/syn4ps3 --namespace syn4ps3 \
   --set sys.enforce=lsm \
   --set sys.scopeCgroup=/sys/fs/cgroup/kubepods.slice \
-  --set 'sys.nodeSelector.syn4ps3\.io/lsm=enforced'
+  --set 'sys.nodeSelector.syn4ps3\.66723067\.io/lsm=enforced'
 ```
 
 Notes:
@@ -86,10 +86,18 @@ Notes:
 
 ## GitOps pod annotations
 
-For GitOps/controller-managed node policies, pods may carry the annotations
-`syn4ps3.66723067.io/model-slot`, `syn4ps3.66723067.io/enforce`,
-`syn4ps3.66723067.io/conf-threshold`, and `syn4ps3.66723067.io/policy-mask`.
-Add them via `sys.podAnnotations`.
+With `sys.k8sAuto=true` (enabled by default), annotate any **workload Pod or Deployment template** to route its cgroup to a specific model slot or enforcement policy in `sys_cg_policy_map` automatically:
+
+```yaml
+metadata:
+  annotations:
+    syn4ps3.66723067.io/model-slot: "2"       # 0..3 (default: 0)
+    syn4ps3.66723067.io/enforce: "lsm"        # audit | lsm | signal-stop | signal-kill
+    syn4ps3.66723067.io/conf-threshold: "220" # 0..255
+    syn4ps3.66723067.io/policy-mask: "0xfe"   # bitmask of classes 1..7
+```
+
+(`sys.podAnnotations` in `values.yaml` adds annotations to the `syn4ps3-sys` DaemonSet pods themselves.)
 
 ## Monitoring (`kube-prometheus-stack`)
 
