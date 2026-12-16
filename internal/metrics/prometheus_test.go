@@ -114,7 +114,12 @@ func TestWritePrometheusSysMetrics(t *testing.T) {
 			XDPPeerTaint:   14,
 			LSMAttached:    true,
 		},
-		SysCanaryRollbacks: 2,
+		SysCanaryRollbacks:     2,
+		SysSinkDelivered:       31,
+		SysSinkSpooled:         4,
+		SysSinkErrors:          2,
+		SysAutopilotPromotions: 3,
+		SysAutopilotReversions: 1,
 	})
 	text := buf.String()
 	for _, want := range []string{
@@ -137,6 +142,11 @@ func TestWritePrometheusSysMetrics(t *testing.T) {
 		`syn4ps3_sys_fast_filter_skip_total{node="edge-1",mode="sys-ebpf"} 23`,
 		`syn4ps3_sys_xdp_peer_taint_total{node="edge-1",mode="sys-ebpf"} 14`,
 		`syn4ps3_sys_canary_rollback_total{node="edge-1",mode="sys-ebpf"} 2`,
+		`syn4ps3_sys_sink_delivered_total{node="edge-1",mode="sys-ebpf"} 31`,
+		`syn4ps3_sys_sink_spooled_total{node="edge-1",mode="sys-ebpf"} 4`,
+		`syn4ps3_sys_sink_errors_total{node="edge-1",mode="sys-ebpf"} 2`,
+		`syn4ps3_sys_autopilot_promotions_total{node="edge-1",mode="sys-ebpf"} 3`,
+		`syn4ps3_sys_autopilot_reversions_total{node="edge-1",mode="sys-ebpf"} 1`,
 		`syn4ps3_sys_lsm_attached{node="edge-1",mode="sys-ebpf"} 1`,
 	} {
 		if !strings.Contains(text, want) {

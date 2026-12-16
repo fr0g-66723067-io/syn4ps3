@@ -1,0 +1,19 @@
+{{- if .Values.sys.enabled -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "syn4ps3.sysName" . }}-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+    app.kubernetes.io/component: metrics
+spec:
+  clusterIP: None
+  selector:
+    {{- include "syn4ps3.sysSelectorLabels" . | nindent 4 }}
+  ports:
+    - name: metrics
+      port: {{ .Values.sys.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+{{- end -}}

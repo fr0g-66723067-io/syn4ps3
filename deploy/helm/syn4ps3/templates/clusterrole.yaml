@@ -1,0 +1,13 @@
+{{- if and .Values.rbac.create .Values.sys.enabled .Values.sys.k8sAuto -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "syn4ps3.sysName" . }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+rules:
+  # Read-only pod metadata for --k8s-auto workload enrichment.
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+{{- end -}}

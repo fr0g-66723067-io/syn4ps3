@@ -192,6 +192,7 @@ const (
 	sysv2ProgSysTpExit            = "sys_tp_exit"
 	sysv2ProgSysTpFork            = "sys_tp_fork"
 	sysv2ProgSysTpIoUring         = "sys_tp_io_uring"
+	sysv2ProgSysTpIoUringSubmit   = "sys_tp_io_uring_submit"
 	sysv2ProgSysTpMemfdCreate     = "sys_tp_memfd_create"
 	sysv2ProgSysTpMprotect        = "sys_tp_mprotect"
 	sysv2ProgSysTpProcessVmWritev = "sys_tp_process_vm_writev"
@@ -259,6 +260,7 @@ type sysv2ProgramSpecs struct {
 	SysTpExit            *ebpf.ProgramSpec `ebpf:"sys_tp_exit"`
 	SysTpFork            *ebpf.ProgramSpec `ebpf:"sys_tp_fork"`
 	SysTpIoUring         *ebpf.ProgramSpec `ebpf:"sys_tp_io_uring"`
+	SysTpIoUringSubmit   *ebpf.ProgramSpec `ebpf:"sys_tp_io_uring_submit"`
 	SysTpMemfdCreate     *ebpf.ProgramSpec `ebpf:"sys_tp_memfd_create"`
 	SysTpMprotect        *ebpf.ProgramSpec `ebpf:"sys_tp_mprotect"`
 	SysTpProcessVmWritev *ebpf.ProgramSpec `ebpf:"sys_tp_process_vm_writev"`
@@ -378,6 +380,7 @@ type sysv2Programs struct {
 	SysTpExit            *ebpf.Program `ebpf:"sys_tp_exit"`
 	SysTpFork            *ebpf.Program `ebpf:"sys_tp_fork"`
 	SysTpIoUring         *ebpf.Program `ebpf:"sys_tp_io_uring"`
+	SysTpIoUringSubmit   *ebpf.Program `ebpf:"sys_tp_io_uring_submit"`
 	SysTpMemfdCreate     *ebpf.Program `ebpf:"sys_tp_memfd_create"`
 	SysTpMprotect        *ebpf.Program `ebpf:"sys_tp_mprotect"`
 	SysTpProcessVmWritev *ebpf.Program `ebpf:"sys_tp_process_vm_writev"`
@@ -405,6 +408,7 @@ func (p *sysv2Programs) Close() error {
 		p.SysTpExit,
 		p.SysTpFork,
 		p.SysTpIoUring,
+		p.SysTpIoUringSubmit,
 		p.SysTpMemfdCreate,
 		p.SysTpMprotect,
 		p.SysTpProcessVmWritev,

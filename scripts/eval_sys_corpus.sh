@@ -582,12 +582,13 @@ int main(int argc, char **argv) {
 }
 EOF
 "${CC}" -O2 -o "${WORK}/probe_cred" "${WORK}/probe_cred.c"
-: > "${WORK}/shadow"
-: > "${WORK}/sudoers"
+mkdir -p "${WORK}/etc"
+: > "${WORK}/etc/shadow"
+: > "${WORK}/etc/sudoers"
 
 echo "[phase 7] cred_exfil_shell probe (label=7)..."
 start_recorder 7 "${WORK}/phase7.csv"
-in_cg "${WORK}/probe_cred" "${WORK}/shadow" "${WORK}/sudoers" || true
+in_cg "${WORK}/probe_cred" "${WORK}/etc/shadow" "${WORK}/etc/sudoers" || true
 stop_recorder 7 "${WORK}/phase7.csv"
 
 # ---------------------------------------------------------------------------

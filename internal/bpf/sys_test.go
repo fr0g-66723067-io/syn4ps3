@@ -81,8 +81,8 @@ func TestVerifySysAll(t *testing.T) {
 	if !rep.HasBTF || !rep.HasBTFExt {
 		t.Fatalf("missing BTF metadata: .BTF=%v .BTF.ext=%v", rep.HasBTF, rep.HasBTFExt)
 	}
-	if len(rep.Programs) != 23 {
-		t.Fatalf("program count = %d, want 23", len(rep.Programs))
+	if len(rep.Programs) != 24 {
+		t.Fatalf("program count = %d, want 24", len(rep.Programs))
 	}
 	for _, p := range rep.Programs {
 		if p.FloatOps != 0 {

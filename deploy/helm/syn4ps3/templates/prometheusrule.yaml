@@ -1,0 +1,82 @@
+{{- if and .Values.sys.enabled .Values.monitoring.prometheusRule.enabled -}}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "syn4ps3.sysName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+    {{- with .Values.monitoring.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: syn4ps3_sys
+      interval: 15s
+      rules:
+        - alert: Syn4ps3SysLSMDenies
+          expr: increase(syn4ps3_sys_lsm_deny_total[5m]) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Kernel events denied via BPF LSM on {{ "{{ $labels.node }}" }}"
+            description: "{{ "{{ $value | printf \"%.0f\" }}" }} host/kernel events were denied by the syn4ps3 sys LSM hook in the last 5m on {{ "{{ $labels.node }}" }} ({{ "{{ $labels.mode }}" }})."
+
+        - alert: Syn4ps3SysCredDriftDetected
+          expr: increase(syn4ps3_sys_cred_drift_total[5m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Credential drift detected on {{ "{{ $labels.node }}" }}"
+            description: "{{ "{{ $value | printf \"%.0f\" }}" }} credential drift anomalies were flagged by syn4ps3 sys on {{ "{{ $labels.node }}" }} in the last 5m."
+
+        - alert: Syn4ps3SysMemoryAnomalyBurst
+          expr: increase(syn4ps3_sys_mem_anom_total[5m]) >= 5
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Memory anomaly burst on {{ "{{ $labels.node }}" }}"
+            description: "{{ "{{ $value | printf \"%.0f\" }}" }} memory anomalies were flagged by syn4ps3 sys on {{ "{{ $labels.node }}" }} in the last 5m."
+
+        - alert: Syn4ps3SysRingbufDrops
+          expr: rate(syn4ps3_sys_ring_drop_total[5m]) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Sys ring buffer drops detected on {{ "{{ $labels.node }}" }}"
+            description: "Userspace sys consumer is falling behind ringbuf emission on {{ "{{ $labels.node }}" }}."
+
+        - alert: Syn4ps3SysLSMDetached
+          expr: syn4ps3_sys_lsm_attached == 0
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Sys BPF LSM program not attached on {{ "{{ $labels.node }}" }}"
+            description: "syn4ps3 sys reports syn4ps3_sys_lsm_attached == 0 on {{ "{{ $labels.node }}" }}; kernel-event enforcement is degraded (tracepoint-only or unattached)."
+
+        - alert: Syn4ps3SysCanaryRollback
+          expr: increase(syn4ps3_sys_canary_rollback_total[15m]) > 0
+          for: 0m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Sys model canary rollback on {{ "{{ $labels.node }}" }}"
+            description: "syn4ps3 sys rolled back a canary model on {{ "{{ $labels.node }}" }} {{ "{{ $value | printf \"%.0f\" }}" }} time(s) in the last 15m."
+
+        - alert: Syn4ps3SysXDPPeerTaintBurst
+          expr: increase(syn4ps3_sys_xdp_peer_taint_total[5m]) > 20
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: "XDP suspect-peer taint burst on {{ "{{ $labels.node }}" }}"
+            description: "{{ "{{ $value | printf \"%.0f\" }}" }} peers were tainted from XDP detections on {{ "{{ $labels.node }}" }} in the last 5m."
+    {{- with .Values.monitoring.prometheusRule.extraGroups }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end -}}

@@ -1,0 +1,248 @@
+{{- if .Values.sys.enabled -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "syn4ps3.sysName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+    app.kubernetes.io/component: host-kernel-guard
+spec:
+  selector:
+    matchLabels:
+      {{- include "syn4ps3.sysSelectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "syn4ps3.sysSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: host-kernel-guard
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "{{ .Values.sys.metricsPort }}"
+        prometheus.io/path: "/metrics"
+        {{- with .Values.sys.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "syn4ps3.serviceAccountName" . }}
+      hostNetwork: {{ .Values.sys.hostNetwork }}
+      hostPID: {{ .Values.sys.hostPID }}
+      {{- if .Values.sys.hostNetwork }}
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        # containerd's default AppArmor profile blocks /sys/fs/bpf writes and
+        # bpf() syscalls even with privileged: false; Unconfined is required
+        # on GKE 1.36 / Ubuntu 24.04 containerd nodes.
+        appArmorProfile:
+          type: Unconfined
+        seccompProfile:
+          type: Unconfined
+      {{- with .Values.sys.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.sys.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.sys.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: syn4ps3-sys
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - sys-serve
+            - --weights
+            - /etc/syn4ps3/{{ .Values.sys.sysModelKey }}
+            - --enforce
+            - {{ .Values.sys.enforce | quote }}
+            - --pin-dir
+            - {{ .Values.sys.pinDir | quote }}
+            - --metrics-listen
+            - "0.0.0.0:{{ .Values.sys.metricsPort }}"
+            - --fast-filter={{ .Values.sys.fastFilter }}
+            - --policy-mask
+            - {{ .Values.sys.policyMask | quote }}
+            - --conf-threshold
+            - {{ .Values.sys.confThreshold | quote }}
+            - --alert-format={{ .Values.sys.alertFormat }}
+            {{- if .Values.sys.lineage }}
+            - --lineage
+            {{- end }}
+            {{- if .Values.sys.noLsm }}
+            - --no-lsm
+            {{- end }}
+            {{- if .Values.sys.k8sAuto }}
+            - --k8s-auto
+            {{- end }}
+            {{- if .Values.sys.k8sPodMetaPath }}
+            - --k8s-pod-meta
+            - {{ .Values.sys.k8sPodMetaPath | quote }}
+            {{- end }}
+            {{- if .Values.sys.scopeCgroup }}
+            - --scope-cgroup
+            - {{ .Values.sys.scopeCgroup | quote }}
+            {{- end }}
+            {{- if .Values.sys.autopilot.enabled }}
+            - --autopilot
+            - --autopilot-soak
+            - {{ .Values.sys.autopilot.soak | quote }}
+            - --autopilot-max-deny-spike
+            - {{ .Values.sys.autopilot.maxDenySpike | quote }}
+            {{- end }}
+            {{- if .Values.sys.alertSink.url }}
+            - --alert-sink-url
+            - {{ .Values.sys.alertSink.url | quote }}
+            - --alert-sink-format
+            - {{ .Values.sys.alertSink.format | quote }}
+            - --alert-sink-index
+            - {{ .Values.sys.alertSink.indexName | quote }}
+            - --alert-spool-dir
+            - {{ .Values.sys.alertSink.spoolDir | quote }}
+            - --alert-spool-max-bytes
+            - {{ .Values.sys.alertSink.spoolMaxBytes | quote }}
+            {{- end }}
+            {{- if .Values.sys.signedModel.enabled }}
+            - --sys-model-pubkey
+            - /etc/syn4ps3-pubkey/sys-model.pub
+            - --min-epoch
+            - {{ .Values.sys.signedModel.minEpoch | quote }}
+            {{- end }}
+            {{- with .Values.sys.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            {{- if and .Values.sys.alertSink.url .Values.sys.alertSink.tokenSecretName }}
+            - name: SYN4PS3_ALERT_SINK_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.sys.alertSink.tokenSecretName }}
+                  key: {{ .Values.sys.alertSink.tokenSecretKey }}
+                  optional: true
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.sys.metricsPort }}
+              protocol: TCP
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsUser: 0
+            capabilities:
+              drop:
+                - ALL
+              add:
+                # BPF maps/programs, PERFMON for tracepoints, SYS_ADMIN
+                # for BPF LSM trampoline attachment (Linux requirement),
+                # DAC_OVERRIDE to open bpffs/tracing files as root, and
+                # SYS_RESOURCE to raise RLIMIT_MEMLOCK for BPF maps.
+                # For tracepoint-only mode set sys.noLsm=true; SYS_ADMIN
+                # and the securityfs mount are then omitted automatically.
+                - BPF
+                - PERFMON
+                {{- if not .Values.sys.noLsm }}
+                - SYS_ADMIN
+                {{- end }}
+                - DAC_OVERRIDE
+                - SYS_RESOURCE
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            {{- toYaml .Values.sys.resources | nindent 12 }}
+          volumeMounts:
+            - name: sys-model
+              mountPath: /etc/syn4ps3
+              readOnly: true
+            {{- if .Values.sys.signedModel.enabled }}
+            - name: sys-model-pubkey
+              mountPath: /etc/syn4ps3-pubkey
+              readOnly: true
+            {{- end }}
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+            {{- if not .Values.sys.noLsm }}
+            - name: securityfs
+              mountPath: /sys/kernel/security
+              readOnly: true
+            {{- end }}
+            - name: cgroupfs
+              mountPath: /sys/fs/cgroup
+              readOnly: {{ if .Values.sys.scopeCgroup }}false{{ else }}true{{ end }}
+            - name: tracefs
+              mountPath: /sys/kernel/tracing
+              readOnly: true
+            {{- if .Values.sys.alertSink.url }}
+            - name: spool
+              mountPath: {{ .Values.sys.alertSink.spoolDir | quote }}
+            {{- end }}
+      volumes:
+        - name: sys-model
+          configMap:
+            name: {{ .Values.sys.modelConfigMap }}
+        {{- if .Values.sys.signedModel.enabled }}
+        - name: sys-model-pubkey
+          secret:
+            secretName: {{ required "sys.signedModel.pubkeySecretName is required when signedModel.enabled=true" .Values.sys.signedModel.pubkeySecretName }}
+            items:
+              - key: {{ .Values.sys.signedModel.pubkeyKey }}
+                path: sys-model.pub
+        {{- end }}
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
+        {{- if not .Values.sys.noLsm }}
+        - name: securityfs
+          hostPath:
+            path: /sys/kernel/security
+            type: Directory
+        {{- end }}
+        - name: cgroupfs
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: tracefs
+          hostPath:
+            path: /sys/kernel/tracing
+            type: Directory
+        {{- if .Values.sys.alertSink.url }}
+        - name: spool
+          hostPath:
+            path: {{ .Values.sys.alertSink.spoolDir | quote }}
+            type: DirectoryOrCreate
+        {{- end }}
+{{- end -}}

@@ -204,3 +204,349 @@ func TestSysModelRealCorpusConfusionMatrixGate(t *testing.T) {
 		}
 	}
 }
+
+const (
+	sysCalibJITModelPath           = "../../testdata/v2_sys_model_jit.json"
+	sysCalibStrictModelPath        = "../../testdata/v2_sys_model_strict.json"
+	sysPFlagShellFromSvc    uint32 = 1 << 13
+)
+
+type sysVectorCase struct {
+	name       string
+	label      int
+	hook       uint8
+	ps         SysSampleState
+	requireF29 int // if nonzero, assert the feature encoding yields this out[29]
+}
+
+func sysTestWithHist(ps SysSampleState, types []uint8, iatBase int) SysSampleState {
+	for i, h := range types {
+		ps.RecentEvTypes[i] = int8(h)
+		ps.RecentEvIats[i] = int8(iatBase + i)
+	}
+	return ps
+}
+
+func sysTestSingleShot(ps SysSampleState, types []uint8) SysSampleState {
+	for i, h := range types {
+		ps.RecentEvTypes[i] = int8(h)
+	}
+	ps.RecentEvIats[0] = 127
+	return ps
+}
+
+func sysSingleShotVectors() []sysVectorCase {
+	return []sysVectorCase{
+		{
+			name: "memfd_exec_single_shot", label: 4, hook: SysHookMemfd,
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 1000, LastEuid: 1000, Flags: SysPFlagMemfdExec,
+				MemfdCount: 1, ExecCount: 1, EwmaIATUs: 90, EwmaSeverity: 35,
+				EventCount: 6, SyscallCatMask: 0x19,
+			}, []uint8{SysHookMemfd, SysHookMmap, SysHookExec}),
+		},
+		{
+			name: "unshare_single_shot", label: 5, hook: SysHookNs,
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 1000, LastEuid: 1000, Flags: SysPFlagNsChange,
+				NsCount: 1, EwmaIATUs: 90, EwmaSeverity: 35,
+				EventCount: 6, SyscallCatMask: 0x1B,
+			}, []uint8{SysHookNs}),
+		},
+		{
+			name: "ptrace_single_shot", label: 3, hook: SysHookPtrace,
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 1000, LastEuid: 1000, Flags: SysPFlagPtraceSeen,
+				PtraceCount: 1, ExecCount: 1, EwmaIATUs: 90, EwmaSeverity: 35,
+				EventCount: 6, SyscallCatMask: 0x27,
+			}, []uint8{SysHookPtrace}),
+		},
+		{
+			name: "shell_from_svc_cred_exfil", label: 7, hook: SysHookExec,
+			requireF29: 120,
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 1000, LastEuid: 1000,
+				Flags:              sysPFlagShellFromSvc | SysPFlagSensitiveOpen,
+				SensitiveOpenCount: 1, SockConnectCount: 1, ExecCount: 1,
+				EwmaIATUs: 90, EwmaSeverity: 30, EventCount: 6, SyscallCatMask: 0x15,
+			}, []uint8{SysHookExec, SysHookFileOpen, SysHookSockConnect}),
+		},
+		{
+			name: "shell_from_svc_minimal", label: 7, hook: SysHookExec,
+			requireF29: 120,
+			ps: SysSampleState{
+				StartEuid: 1000, LastEuid: 1000,
+				Flags:              sysPFlagShellFromSvc | SysPFlagSensitiveOpen,
+				SensitiveOpenCount: 1, SockConnectCount: 1,
+				EwmaSeverity: 20, EventCount: 6,
+			},
+		},
+	}
+}
+
+func sysCanonicalAttackVectors() []sysVectorCase {
+	return []sysVectorCase{
+		{
+			name: "canonical_priv_escalation", label: 1, hook: SysHookCommitCreds,
+			ps: sysTestWithHist(SysSampleState{
+				StartCaps: 0x1, LastCaps: 0x000001FFFFFFFFFF, EventCount: 50,
+				StartEuid: 1000, LastEuid: 0, EwmaIATUs: 14, EwmaSeverity: 110,
+				Flags: SysPFlagCredDrift | SysPFlagParentPrivJump, SyscallCatMask: 0xF,
+				ExecCount: 4, ForkCount: 3, SetuidCount: 3, CapableCount: 8,
+				SensitiveOpenCount: 2, PidNsLevel: 1,
+			}, []uint8{SysHookCommitCreds, SysHookSetuid, SysHookExec, SysHookCommitCreds, SysHookSetuid}, 6),
+		},
+		{
+			name: "canonical_mem_corruption", label: 2, hook: SysHookExploitPrim,
+			ps: sysTestWithHist(SysSampleState{
+				EventCount: 80, StartEuid: 1000, LastEuid: 1000,
+				EwmaIATUs: 8, EwmaSeverity: 125,
+				Flags:          SysPFlagMemfdExec | SysPFlagTmpExec | SysPFlagDeletedExec | SysPFlagRwxSeen,
+				SyscallCatMask: 0x33, ExecCount: 2, ForkCount: 1, NsCount: 1,
+				SigsegvCount: 5, SigabortCount: 2, MprotectExecCount: 5, MmapRWXCount: 4,
+				MemfdCount: 3, ExploitPrimCount: 2, SensitiveOpenCount: 2,
+				SockConnectCount: 1, CrashRespawnCount: 2, RwxSeqCount: 2, PidNsLevel: 1,
+			}, []uint8{SysHookMprotect, SysHookMmap, SysHookMemfd, SysHookExploitPrim, SysHookSignal}, 5),
+		},
+		{
+			name: "canonical_ptrace_code_injection", label: 3, hook: SysHookPtrace,
+			ps: sysTestWithHist(SysSampleState{
+				StartEuid: 1000, LastEuid: 1000, EventCount: 45,
+				EwmaIATUs: 18, EwmaSeverity: 86,
+				Flags: SysPFlagPtraceSeen | SysPFlagRwxSeen, SyscallCatMask: 0x27,
+				PtraceCount: 4, RwxSeqCount: 5, MprotectExecCount: 3, MmapRWXCount: 2,
+				ExecCount: 2, ForkCount: 1, CapableCount: 1, SensitiveOpenCount: 1,
+			}, []uint8{SysHookPtrace, SysHookMprotect, SysHookMmap, SysHookPtrace}, 12),
+		},
+		{
+			name: "canonical_fileless_memfd_exec", label: 4, hook: SysHookMemfd,
+			ps: sysTestWithHist(SysSampleState{
+				StartEuid: 1000, LastEuid: 1000, EventCount: 40,
+				EwmaIATUs: 20, EwmaSeverity: 72,
+				Flags:          SysPFlagMemfdExec | SysPFlagTmpExec | SysPFlagDeletedExec,
+				SyscallCatMask: 0x19, MemfdCount: 4, MmapRWXCount: 2, SockConnectCount: 3,
+				ExecCount: 2, ForkCount: 1, SensitiveOpenCount: 1,
+			}, []uint8{SysHookMemfd, SysHookMmap, SysHookExec, SysHookSockConnect}, 16),
+		},
+		{
+			name: "canonical_container_escape", label: 5, hook: SysHookNs,
+			ps: sysTestWithHist(SysSampleState{
+				StartCaps: 0x1, LastCaps: 0x7F8, StartEuid: 0, LastEuid: 0,
+				EventCount: 45, EwmaIATUs: 35, EwmaSeverity: 76,
+				Flags: SysPFlagInContainer | SysPFlagNsChange, SyscallCatMask: 0x1B,
+				PidNsLevel: 2, NsCount: 4, CapableCount: 7, SetuidCount: 1,
+				SensitiveOpenCount: 4, ExecCount: 2, ForkCount: 1,
+			}, []uint8{SysHookNs, SysHookSetuid, SysHookNs, SysHookSetuid, SysHookFileOpen}, 14),
+		},
+		{
+			name: "canonical_kernel_tamper", label: 6, hook: SysHookBpf,
+			ps: sysTestWithHist(SysSampleState{
+				StartCaps: 0x1, LastCaps: 0x1, StartEuid: 0, LastEuid: 0,
+				EventCount: 35, EwmaIATUs: 30, EwmaSeverity: 92,
+				Flags: SysPFlagBpfSeen | SysPFlagKmodSeen, SyscallCatMask: 0x2D,
+				BpfKmodCount: 5, SensitiveOpenCount: 4, CapableCount: 3,
+				ExecCount: 2, ForkCount: 1,
+			}, []uint8{SysHookFileOpen, SysHookBpf, SysHookKmod, SysHookFileOpen}, 20),
+		},
+		{
+			name: "canonical_cred_exfil_shell", label: 7, hook: SysHookSockConnect,
+			ps: sysTestWithHist(SysSampleState{
+				StartEuid: 1000, LastEuid: 1000, EventCount: 45,
+				EwmaIATUs: 35, EwmaSeverity: 72, Flags: SysPFlagSensitiveOpen,
+				SyscallCatMask: 0x15, SensitiveOpenCount: 6, SockConnectCount: 5,
+				ExecCount: 4, ForkCount: 2, CapableCount: 1,
+			}, []uint8{SysHookFileOpen, SysHookSockConnect, SysHookExec, SysHookSockConnect}, 22),
+		},
+	}
+}
+
+func sysAggressiveJITStates() []SysSampleState {
+	base := func(mprotect, mmapRWX, exec, fork, events int) SysSampleState {
+		return sysTestWithHist(SysSampleState{
+			StartEuid: 1000, LastEuid: 1000, Flags: SysPFlagRwxSeen,
+			MprotectExecCount: uint32(mprotect), MmapRWXCount: uint32(mmapRWX),
+			ExecCount: uint32(exec), ForkCount: uint32(fork), CapableCount: 1,
+			SensitiveOpenCount: 1, SockConnectCount: 1,
+			EwmaIATUs: 120, EwmaSeverity: 12, EventCount: uint64(events),
+			SyscallCatMask: 0x7,
+		}, []uint8{SysHookMmap, SysHookMprotect, SysHookExec, SysHookMmap}, 65)
+	}
+	return []SysSampleState{
+		base(8, 12, 4, 6, 60),
+		base(30, 50, 8, 20, 150),
+		base(2, 3, 2, 1, 24),
+	}
+}
+
+// TestSysModelConfidenceSharpnessGate pins the calibrated slot-0 sys model
+// against logit-crushing regressions and low-confidence single-shot attacks:
+// shift3 must stay <= 7, real baseline benign must keep zero high-confidence
+// false positives (conf >= 220), and representative single-shot / canonical
+// attack vectors must predict non-benign with conf >= 220.
+func TestSysModelConfidenceSharpnessGate(t *testing.T) {
+	m, err := LoadV2JSON(sysCalibModelPath)
+	if err != nil {
+		t.Fatalf("load sys model: %v", err)
+	}
+	if m.Shift3 > 7 {
+		t.Errorf("slot-0 sys model shift3=%d, want <= 7 to preserve crisp int8 Softmax", m.Shift3)
+	}
+	luts := DefaultV2LUTs()
+
+	baseline, _, err := LoadV2Dataset(sysCalibBaselinePath, DatasetOptions{Format: DatasetFormatCSV, Scale: ScaleNone})
+	if err != nil {
+		t.Fatalf("load real benign baseline: %v", err)
+	}
+	highFP := 0
+	for i := range baseline {
+		_, pred, conf := m.Forward(baseline[i].Features, luts)
+		if pred != 0 && conf >= 220 {
+			highFP++
+			if highFP <= 5 {
+				t.Errorf("baseline sample[%d] high-confidence FP: pred=%d (%s) conf=%d",
+					i, pred, SysClassNames[pred], conf)
+			}
+		}
+	}
+	if highFP != 0 {
+		t.Errorf("baseline high-confidence FP (conf>=220)=%d, want 0", highFP)
+	}
+
+	vectors := append(sysSingleShotVectors(), sysCanonicalAttackVectors()...)
+	for _, v := range vectors {
+		features := SysStateToFeatures(v.ps, v.hook)
+		if v.requireF29 != 0 && int(features[29]) != v.requireF29 {
+			t.Errorf("%s: encoded f29=%d, want %d", v.name, features[29], v.requireF29)
+		}
+		_, pred, conf := m.Forward(features, luts)
+		if int(pred) == 0 {
+			t.Errorf("%s: predicted benign_sys, want attack (%s)", v.name, SysClassNames[v.label])
+		}
+		if conf < 220 {
+			t.Errorf("%s: conf=%d (%.1f%%), want >= 220 (86.3%%)", v.name, conf, 100*float64(conf)/255.0)
+		}
+		if int(pred) != v.label {
+			t.Errorf("%s: pred=%d (%s), want %d (%s)", v.name, pred, SysClassNames[pred], v.label, SysClassNames[v.label])
+		}
+	}
+	t.Logf("slot-0 confidence sharpness: shift3=%d highConfFP=%d/%d vectors_ok=%d",
+		m.Shift3, highFP, len(baseline), len(vectors))
+}
+
+// TestSysSpecializedSlotModels verifies the two specialized workload models used
+// by sys_cg_policy_map slots 1 (JIT/compiler-tolerant) and 2 (strict ingress/DB):
+// both validate, stay at shift3 <= 7, keep zero high-confidence benign FP on the
+// 600-row real baseline, retain >= 90% recall across real attack classes, and
+// honour their specialized contracts.
+func TestSysSpecializedSlotModels(t *testing.T) {
+	luts := DefaultV2LUTs()
+	baseline, _, err := LoadV2Dataset(sysCalibBaselinePath, DatasetOptions{Format: DatasetFormatCSV, Scale: ScaleNone})
+	if err != nil {
+		t.Fatalf("load real benign baseline: %v", err)
+	}
+	realCorpus, sc, err := LoadV2Dataset(sysCalibRealCorpusPath, DatasetOptions{Format: DatasetFormatCSV, Scale: ScaleNone})
+	if err != nil {
+		t.Fatalf("load real corpus: %v", err)
+	}
+	if sc.Mode != ScaleNone {
+		t.Fatalf("real corpus scaler mode=%s, want %s", sc.Mode, ScaleNone)
+	}
+
+	type slotSuite struct {
+		name  string
+		path  string
+		check func(t *testing.T, m V2Model)
+	}
+	suites := []slotSuite{
+		{
+			name: "jit",
+			path: sysCalibJITModelPath,
+			check: func(t *testing.T, m V2Model) {
+				for i, ps := range sysAggressiveJITStates() {
+					_, pred, conf := m.Forward(SysStateToFeatures(ps, SysHookMprotect), luts)
+					if pred != 0 {
+						t.Errorf("aggressive benign JIT[%d]: pred=%d (%s) conf=%d, want benign_sys",
+							i, pred, SysClassNames[pred], conf)
+					}
+				}
+			},
+		},
+		{
+			name: "strict",
+			path: sysCalibStrictModelPath,
+			check: func(t *testing.T, m V2Model) {
+				for _, v := range sysSingleShotVectors() {
+					if v.label != 7 {
+						continue
+					}
+					features := SysStateToFeatures(v.ps, v.hook)
+					if features[29] != 120 {
+						t.Errorf("%s: encoded f29=%d, want 120", v.name, features[29])
+					}
+					_, pred, conf := m.Forward(features, luts)
+					if pred == 0 {
+						t.Errorf("%s: strict model predicted benign_sys, want anomaly", v.name)
+					}
+					if conf < 220 {
+						t.Errorf("%s: strict model conf=%d (%.1f%%), want >= 220 (86.3%%)",
+							v.name, conf, 100*float64(conf)/255.0)
+					}
+				}
+			},
+		},
+	}
+
+	for _, suite := range suites {
+		t.Run(suite.name, func(t *testing.T) {
+			m, err := LoadV2JSON(suite.path)
+			if err != nil {
+				t.Fatalf("load %s model: %v", suite.name, err)
+			}
+			if err := m.Validate(); err != nil {
+				t.Fatalf("%s model Validate: %v", suite.name, err)
+			}
+			if m.Shift3 > 7 {
+				t.Errorf("%s model shift3=%d, want <= 7", suite.name, m.Shift3)
+			}
+
+			highFP := 0
+			for i := range baseline {
+				_, pred, conf := m.Forward(baseline[i].Features, luts)
+				if pred != 0 && conf >= 220 {
+					highFP++
+					if highFP <= 5 {
+						t.Errorf("baseline sample[%d] high-confidence FP: pred=%d (%s) conf=%d",
+							i, pred, SysClassNames[pred], conf)
+					}
+				}
+			}
+			if highFP != 0 {
+				t.Errorf("%s baseline high-confidence FP (conf>=220)=%d, want 0", suite.name, highFP)
+			}
+
+			cm, recall, _ := evalSysConfusion(t, suite.name+" real corpus", m, realCorpus)
+			var total [V2OutDim]int
+			for i := range realCorpus {
+				total[realCorpus[i].Label]++
+			}
+			benignFP := 0
+			for p := 1; p < V2OutDim; p++ {
+				benignFP += cm[0][p]
+			}
+			benignRate := float64(benignFP) / float64(total[0])
+			if benignRate > 0.02 {
+				t.Errorf("%s real benign FP rate=%.3f%% (%d/%d), want <= 2.0%%",
+					suite.name, 100*benignRate, benignFP, total[0])
+			}
+			for cls := 1; cls < V2OutDim; cls++ {
+				if recall[cls] < 0.90 {
+					t.Errorf("%s class %d (%s) recall=%.2f%% (%d/%d), want >= 90%%",
+						suite.name, cls, SysClassNames[cls], 100*recall[cls], cm[cls][cls], total[cls])
+				}
+			}
+			suite.check(t, m)
+			t.Logf("%s specialized model: shift3=%d highConfFP=%d real benignFP=%d/%d",
+				suite.name, m.Shift3, highFP, benignFP, total[0])
+		})
+	}
+}

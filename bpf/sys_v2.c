@@ -592,26 +592,128 @@ static __always_inline __u32 sys_classify_path(const char *p) {
     return flags;
 }
 
-static __always_inline int sys_name_is_sensitive(const char *n) {
-    if (n[0] == 's' && n[1] == 'h' && n[2] == 'a' && n[3] == 'd' &&
-        n[4] == 'o' && n[5] == 'w' && n[6] == '\0')
+static __always_inline int sys_path_is_sensitive(const char *p,
+                                                 const char *n) {
+    int parent_etc = (p[0] == 'e' && p[1] == 't' && p[2] == 'c' &&
+                      p[3] == '\0');
+    int parent_proc = (p[0] == 'p' && p[1] == 'r' && p[2] == 'o' &&
+                       p[3] == 'c' && p[4] == '\0');
+    int parent_dev = (p[0] == 'd' && p[1] == 'e' && p[2] == 'v' &&
+                      p[3] == '\0');
+    int parent_pid = (p[0] >= '0' && p[0] <= '9');
+    int parent_self = (p[0] == 's' && p[1] == 'e' && p[2] == 'l' &&
+                       p[3] == 'f' && p[4] == '\0');
+
+    if (parent_etc &&
+        ((n[0] == 's' && n[1] == 'h' && n[2] == 'a' && n[3] == 'd' &&
+          n[4] == 'o' && n[5] == 'w' && n[6] == '\0') ||
+         (n[0] == 'g' && n[1] == 's' && n[2] == 'h' && n[3] == 'a' &&
+          n[4] == 'd' && n[5] == 'o' && n[6] == 'w' && n[7] == '\0') ||
+         (n[0] == 's' && n[1] == 'u' && n[2] == 'd' && n[3] == 'o' &&
+          n[4] == 'e' && n[5] == 'r' && n[6] == 's' && n[7] == '\0')))
         return 1;
-    if (n[0] == 'k' && n[1] == 'a' && n[2] == 'l' && n[3] == 'l' &&
-        n[4] == 's' && n[5] == 'y' && n[6] == 'm' && n[7] == 's' &&
-        n[8] == '\0')
+    if (parent_proc && n[0] == 'k' && n[1] == 'a' && n[2] == 'l' &&
+        n[3] == 'l' && n[4] == 's' && n[5] == 'y' && n[6] == 'm' &&
+        n[7] == 's' && n[8] == '\0')
         return 1;
-    if (n[0] == 'm' && n[1] == 'e' && n[2] == 'm' && n[3] == '\0')
+    if (parent_dev && n[0] == 'k' && n[1] == 'm' && n[2] == 'e' &&
+        n[3] == 'm' && n[4] == '\0')
         return 1;
-    if (n[0] == 'k' && n[1] == 'm' && n[2] == 'e' && n[3] == 'm' &&
-        n[4] == '\0')
-        return 1;
-    if (n[0] == 's' && n[1] == 'u' && n[2] == 'd' && n[3] == 'o' &&
-        n[4] == 'e' && n[5] == 'r' && n[6] == 's' && n[7] == '\0')
-        return 1;
-    if (n[0] == 'g' && n[1] == 's' && n[2] == 'h' && n[3] == 'a' &&
-        n[4] == 'd' && n[5] == 'o' && n[6] == 'w' && n[7] == '\0')
+    if ((parent_pid || parent_self) && n[0] == 'm' && n[1] == 'e' &&
+        n[2] == 'm' && n[3] == '\0')
         return 1;
     return 0;
+}
+
+static __always_inline int sys_comm_is_service(const char *c) {
+    if (c[0] == 'n' && c[1] == 'g' && c[2] == 'i' && c[3] == 'n' &&
+        c[4] == 'x' && c[5] == '\0')
+        return 1;
+    if (c[0] == 'a' && c[1] == 'p' && c[2] == 'a' && c[3] == 'c' &&
+        c[4] == 'h' && c[5] == 'e' && c[6] == '2' && c[7] == '\0')
+        return 1;
+    if (c[0] == 'h' && c[1] == 't' && c[2] == 't' && c[3] == 'p' &&
+        c[4] == 'd' && c[5] == '\0')
+        return 1;
+    if (c[0] == 'p' && c[1] == 'o' && c[2] == 's' && c[3] == 't' &&
+        c[4] == 'g' && c[5] == 'r' && c[6] == 'e' && c[7] == 's' &&
+        c[8] == '\0')
+        return 1;
+    if (c[0] == 'm' && c[1] == 'y' && c[2] == 's' && c[3] == 'q' &&
+        c[4] == 'l' && c[5] == 'd' && c[6] == '\0')
+        return 1;
+    if (c[0] == 'r' && c[1] == 'e' && c[2] == 'd' && c[3] == 'i' &&
+        c[4] == 's' && c[5] == '-' && c[6] == 's' && c[7] == 'e' &&
+        c[8] == 'r' && c[9] == 'v' && c[10] == 'e' && c[11] == 'r' &&
+        c[12] == '\0')
+        return 1;
+    if (c[0] == 'm' && c[1] == 'o' && c[2] == 'n' && c[3] == 'g' &&
+        c[4] == 'o' && c[5] == 'd' && c[6] == '\0')
+        return 1;
+    if (c[0] == 'j' && c[1] == 'a' && c[2] == 'v' && c[3] == 'a' &&
+        c[4] == '\0')
+        return 1;
+    if (c[0] == 'n' && c[1] == 'o' && c[2] == 'd' && c[3] == 'e' &&
+        c[4] == '\0')
+        return 1;
+    if (c[0] == 'e' && c[1] == 'n' && c[2] == 'v' && c[3] == 'o' &&
+        c[4] == 'y' && c[5] == '\0')
+        return 1;
+    if (c[0] == 'c' && c[1] == 'a' && c[2] == 'd' && c[3] == 'd' &&
+        c[4] == 'y' && c[5] == '\0')
+        return 1;
+    return 0;
+}
+
+static __always_inline int sys_comm_is_shell(const char *c) {
+    if (c[0] == 's' && c[1] == 'h' && c[2] == '\0')
+        return 1;
+    if (c[0] == 'd' && c[1] == 'a' && c[2] == 's' && c[3] == 'h' &&
+        c[4] == '\0')
+        return 1;
+    if (c[0] == 'b' && c[1] == 'a' && c[2] == 's' && c[3] == 'h' &&
+        c[4] == '\0')
+        return 1;
+    if (c[0] == 'z' && c[1] == 's' && c[2] == 'h' && c[3] == '\0')
+        return 1;
+    if (c[0] == 'p' && c[1] == 'y' && c[2] == 't' && c[3] == 'h' &&
+        c[4] == 'o' && c[5] == 'n' && c[6] == '\0')
+        return 1;
+    if (c[0] == 'p' && c[1] == 'y' && c[2] == 't' && c[3] == 'h' &&
+        c[4] == 'o' && c[5] == 'n' && c[6] == '3' && c[7] == '\0')
+        return 1;
+    if (c[0] == 'p' && c[1] == 'e' && c[2] == 'r' && c[3] == 'l' &&
+        c[4] == '\0')
+        return 1;
+    if (c[0] == 'n' && c[1] == 'c' && c[2] == '\0')
+        return 1;
+    if (c[0] == 'n' && c[1] == 'c' && c[2] == 'a' && c[3] == 't' &&
+        c[4] == '\0')
+        return 1;
+    if (c[0] == 's' && c[1] == 'o' && c[2] == 'c' && c[3] == 'a' &&
+        c[4] == 't' && c[5] == '\0')
+        return 1;
+    if (c[0] == 'c' && c[1] == 'u' && c[2] == 'r' && c[3] == 'l' &&
+        c[4] == '\0')
+        return 1;
+    if (c[0] == 'w' && c[1] == 'g' && c[2] == 'e' && c[3] == 't' &&
+        c[4] == '\0')
+        return 1;
+    return 0;
+}
+
+static __always_inline void sys_read_parent_comm(struct sys_scratch *sc) {
+    sc->parent_name[0] = 0;
+    struct task_struct *t = bpf_get_current_task_btf();
+    if (!t)
+        return;
+    struct task_struct *rp = 0;
+    SYS_CORE_READ_INTO(&rp, t, real_parent);
+    if (!rp)
+        return;
+    bpf_probe_read_kernel(sc->parent_name, SYS_COMM_LEN,
+        __builtin_preserve_access_index(&rp->comm));
+    sc->parent_name[SYS_COMM_LEN - 1] = 0;
 }
 
 /* -------------------------------------------------------------------------
@@ -1145,6 +1247,10 @@ int sys_tp_exec(struct trace_event_raw_sched_process_exec *ctx) {
             sc->path_hint[0] = 0;
         }
         ps->flags |= sys_classify_path(sc->path_hint);
+        sys_read_parent_comm(sc);
+        if (sys_comm_is_service(sc->parent_name) &&
+            sys_comm_is_shell(ps->comm))
+            ps->flags |= SYS_PFLAG_SHELL_FROM_SVC;
     }
     sys_eval_tp(ps, SYS_HOOK_EXEC);
     return 0;
@@ -1315,6 +1421,24 @@ int sys_tp_io_uring(struct trace_event_raw_sys_enter *ctx) {
     return 0;
 }
 
+SEC("tracepoint/io_uring/io_uring_submit_req")
+int sys_tp_io_uring_submit(void *ctx) {
+    /* opcode sits at offset 32 of trace_event_raw_io_uring_submit_req. */
+    const __u8 *raw = (const __u8 *)ctx;
+    __u8 op = raw[32];
+    if (op != 16 && op != 18 && op != 28 && op != 45 && op != 46)
+        return 0;
+    struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_EXPLOIT_PRIM);
+    if (!ps)
+        return 0;
+    ps->exploit_prim_count++;
+    if (op == 16 || op == 45)
+        ps->sock_connect_count++;
+    sys_clear_path_hint();
+    sys_eval_tp(ps, SYS_HOOK_EXPLOIT_PRIM);
+    return 0;
+}
+
 SEC("tracepoint/syscalls/sys_enter_process_vm_writev")
 int sys_tp_process_vm_writev(struct trace_event_raw_sys_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_PTRACE);
@@ -1351,6 +1475,10 @@ int SYS_BPF_PROG(sys_lsm_bprm, struct linux_binprm *bprm, int ret) {
         if (fn)
             bpf_probe_read_kernel_str(sc->path_hint, SYS_PATH_HINT_LEN, fn);
         ps->flags |= sys_classify_path(sc->path_hint);
+        sys_read_parent_comm(sc);
+        if (sys_comm_is_service(sc->parent_name) &&
+            sys_comm_is_shell(ps->comm))
+            ps->flags |= SYS_PFLAG_SHELL_FROM_SVC;
     }
     return sys_eval_lsm(ps, SYS_HOOK_EXEC, 0, 0) ? -EPERM : 0;
 }
@@ -1458,7 +1586,7 @@ int SYS_BPF_PROG(sys_lsm_file_open, struct file *file, int ret) {
     if (pname)
         bpf_probe_read_kernel_str(sc->parent_name, SYS_PATH_HINT_LEN, pname);
 
-    if (!sys_name_is_sensitive(sc->path_hint))
+    if (!sys_path_is_sensitive(sc->parent_name, sc->path_hint))
         return 0;
 
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_FILE_OPEN);

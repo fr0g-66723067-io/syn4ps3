@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"os"
@@ -8,8 +9,46 @@ import (
 	"strings"
 	"testing"
 
+	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 )
+
+func TestSysAlertSinkFormatAndEncodingHelpers(t *testing.T) {
+	for _, ok := range []string{"webhook", "elastic-bulk", "otlp"} {
+		if got, err := parseSysAlertSinkFormat(ok); err != nil || got != ok {
+			t.Fatalf("parseSysAlertSinkFormat(%q) = %q, %v", ok, got, err)
+		}
+	}
+	if _, err := parseSysAlertSinkFormat("bogus"); err == nil {
+		t.Fatalf("expected error for unsupported sink format")
+	}
+
+	ev := synbpf.SysEvent{
+		TimestampNS: 123456789,
+		PID:         4321,
+		TGID:        4321,
+		Comm:        "probe_cred",
+		HookName:    "file_open",
+		ActionName:  "audit_alert",
+		PredName:    "cred_exfil_shell",
+		PredClass:   7,
+		Confidence:  240,
+	}
+	for _, format := range []string{"json", "ocsf", "ecs"} {
+		var buf bytes.Buffer
+		if err := encodeSysAlertLine(&buf, format, ev, "node-1", nil, nil, false); err != nil {
+			t.Fatalf("encodeSysAlertLine(%s): %v", format, err)
+		}
+		line := bytes.TrimSpace(buf.Bytes())
+		var parsed map[string]any
+		if err := json.Unmarshal(line, &parsed); err != nil {
+			t.Fatalf("encodeSysAlertLine(%s) did not produce JSON: %v (%s)", format, err, line)
+		}
+		if len(parsed) == 0 {
+			t.Fatalf("encodeSysAlertLine(%s) produced empty JSON object", format)
+		}
+	}
+}
 
 func captureStdout(t *testing.T, fn func()) string {
 	t.Helper()
@@ -163,6 +202,9 @@ func TestSysFlagParsingAndValidation(t *testing.T) {
 		{"sys_watch_neg_count", []string{"sys-watch", "--count", "-1"}, 2},
 		{"sys_procs_neg_limit", []string{"sys-procs", "--limit", "-1"}, 2},
 		{"sys_serve_bad_quarantine_ttl", []string{"sys-serve", "--quarantine-ttl", "0s"}, 2},
+		{"sys_serve_bad_sink_format", []string{"sys-serve", "--alert-sink-format", "bogus"}, 2},
+		{"sys_serve_bad_autopilot_soak", []string{"sys-serve", "--autopilot", "--autopilot-soak", "0s"}, 2},
+		{"sys_serve_bad_spool_bytes", []string{"sys-serve", "--alert-spool-max-bytes", "0"}, 2},
 		{"sys_quarantine_no_action", []string{"sys-quarantine"}, 2},
 		{"sys_quarantine_add_remove", []string{"sys-quarantine", "--add", "203.0.113.5", "--remove", "203.0.113.5"}, 2},
 		{"sys_quarantine_bad_ip", []string{"sys-quarantine", "--add", "notanip"}, 2},
@@ -219,8 +261,8 @@ func TestSysVerifyJSONAndHelp(t *testing.T) {
 	if !out.Sys.HasBTF || !out.Sys.HasBTFExt {
 		t.Fatalf("sys bundle missing BTF metadata: %+v", out.Sys)
 	}
-	if len(out.Sys.Programs) != 23 {
-		t.Fatalf("sys program count = %d, want 23", len(out.Sys.Programs))
+	if len(out.Sys.Programs) != 24 {
+		t.Fatalf("sys program count = %d, want 24", len(out.Sys.Programs))
 	}
 	for _, p := range out.Sys.Programs {
 		if p.FloatOps != 0 {

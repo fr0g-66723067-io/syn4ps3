@@ -1,0 +1,153 @@
+{
+  "mcpServers": {
+    "syn4ps3": {
+      "command": "syn4ps3",
+      "args": [
+        "mcp-serve",
+        "--nodes", "node-1=10.0.0.11:9998,node-2=10.0.0.12:9998,node-3=10.0.0.13:9998",
+        "--key-file", "/run/secrets/syn4ps3/swarm.key",
+        "--sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys",
+        "--require-init",
+        "--audit-log=true"
+      ],
+      "env": {
+        "SYN4PS3_MCP_PROFILE": "read-only"
+      },
+      "description": "syn4ps3 MCP server (read-only default; mutating tools and mutating ops are blocked unless --allow-mutations or an explicit --tools allowlist is set)"
+    },
+    "syn4ps3-mutations": {
+      "command": "syn4ps3",
+      "args": [
+        "mcp-serve",
+        "--nodes", "node-1=10.0.0.11:9998,node-2=10.0.0.12:9998,node-3=10.0.0.13:9998",
+        "--key-file", "/run/secrets/syn4ps3/swarm.key",
+        "--sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys",
+        "--allow-mutations",
+        "--require-init",
+        "--audit-log=true"
+      ],
+      "env": {
+        "SYN4PS3_MCP_PROFILE": "read-write"
+      },
+      "description": "Mutating profile: enables sys_policy_set, sys_allowlist add/del, sys_quarantine add/remove, sys_cg_policy set/remove, swarm_blob_sync, swarm_plugin_load/unload, swarm_adapt, and swarm_dispatch_latent. Optionally narrow with --tools."
+    }
+  },
+  "profile": "read-only",
+  "profiles": {
+    "read-only": {
+      "args": [
+        "mcp-serve",
+        "--nodes", "<name=ip:port,...>",
+        "--key-file", "/run/secrets/syn4ps3/swarm.key",
+        "--sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys",
+        "--require-init"
+      ],
+      "mutations": false,
+      "blocked_tools": [
+        "swarm_dispatch_latent",
+        "swarm_plugin_load",
+        "swarm_plugin_unload",
+        "swarm_adapt",
+        "swarm_blob_sync",
+        "sys_policy_set"
+      ],
+      "note": "Default mcp-serve mode. Read-only tools and list/get/status ops work; all always-mutating tools are hidden and mutating ops fail closed."
+    },
+    "read-write": {
+      "args": [
+        "mcp-serve",
+        "--nodes", "<name=ip:port,...>",
+        "--key-file", "/run/secrets/syn4ps3/swarm.key",
+        "--sys-pin-dir", "/sys/fs/bpf/syn4ps3_sys",
+        "--allow-mutations",
+        "--require-init",
+        "--tools", "<optional comma-separated allowlist>"
+      ],
+      "mutations": true,
+      "note": "Adds --allow-mutations; optionally restrict with --tools for least privilege."
+    }
+  },
+  "tools": {
+    "swarm_ping": {
+      "mutating": false,
+      "description": "Wire-speed XDP liveness ping across swarm nodes."
+    },
+    "swarm_dispatch_latent": {
+      "mutating": true,
+      "description": "Dispatch a 64-D int8 latent intent vector or named action across swarm nodes."
+    },
+    "swarm_fs_op": {
+      "mutating": "conditional",
+      "description": "Sandboxed filesystem ops: read/stat/list are read-only; write requires --allow-mutations."
+    },
+    "swarm_sys_metrics": {
+      "mutating": false,
+      "description": "Harvest quantized kernel telemetry latent vectors from swarm nodes."
+    },
+    "swarm_kv": {
+      "mutating": "conditional",
+      "description": "Replicated KV: get/digest are read-only; put/del require --allow-mutations."
+    },
+    "swarm_latent_relay": {
+      "mutating": false,
+      "description": "Model-to-model latent relay from source_node to target_node XDP MLP."
+    },
+    "swarm_plugin_load": {
+      "mutating": true,
+      "description": "Hot-plug an eBPF XDP kernel module into v2_plugins[slot]."
+    },
+    "swarm_plugin_unload": {
+      "mutating": true,
+      "description": "Unload an eBPF XDP kernel module from v2_plugins[slot]."
+    },
+    "swarm_plugin_exec": {
+      "mutating": "conditional",
+      "description": "Execute a hot-plugged eBPF XDP kernel module in slot 0..7."
+    },
+    "swarm_lock": {
+      "mutating": "conditional",
+      "description": "Distributed quorum lease lock: status is read-only; acquire/release mutate."
+    },
+    "swarm_plugin_telemetry": {
+      "mutating": false,
+      "description": "Read live in-kernel plugin telemetry and active model state."
+    },
+    "swarm_adapt": {
+      "mutating": true,
+      "description": "Configure plugin-to-model adaptation thresholds or apply atomic online micro-updates."
+    },
+    "swarm_kernel_forward": {
+      "mutating": false,
+      "description": "Zero-copy XDP-to-XDP 2-node neural inference forwarding."
+    },
+    "swarm_blob_sync": {
+      "mutating": true,
+      "description": "Stream a blob, v2_model, or sys_model between swarm nodes with atomic hot-swap."
+    },
+    "sys_stats": {
+      "mutating": false,
+      "description": "Read live host/kernel-event behavioral tracer counters and enforcement state."
+    },
+    "sys_procs": {
+      "mutating": false,
+      "description": "List live tracked processes from the pinned sys tracer process map."
+    },
+    "sys_policy_set": {
+      "mutating": true,
+      "description": "Update pinned sys tracer control policy (enforce mode, policy mask, threshold, stride)."
+    },
+    "sys_allowlist": {
+      "mutating": "conditional",
+      "description": "List or modify sys allowlist (PID, cgroup, comm, binary, dev+ino): list read-only; add/del mutate."
+    },
+    "sys_quarantine": {
+      "mutating": "conditional",
+      "description": "List or modify bidirectional sys<->XDP peer quarantine entries with TTL: list read-only; add/remove mutate."
+    },
+    "sys_cg_policy": {
+      "mutating": "conditional",
+      "description": "List or modify per-cgroup multi-model sys policies: list read-only; set/remove mutate."
+    }
+  },
+  "tool_count": 20
+}

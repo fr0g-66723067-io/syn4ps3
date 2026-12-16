@@ -26,6 +26,7 @@ type WorkloadMeta struct {
 	PodUID      string `json:"pod_uid,omitempty"`
 	PodName     string `json:"pod_name,omitempty"`
 	ContainerID string `json:"container_id,omitempty"`
+	Image       string `json:"image,omitempty"`
 	Unit        string `json:"unit,omitempty"`
 }
 
@@ -34,6 +35,7 @@ type PodMetaEntry struct {
 	PodUID    string `json:"pod_uid"`
 	Namespace string `json:"namespace"`
 	PodName   string `json:"pod_name"`
+	Image     string `json:"image,omitempty"`
 }
 
 // normalizePodUID converts systemd-escaped pod UIDs (underscores) to canonical
@@ -334,8 +336,54 @@ func (r *Resolver) enrich(meta WorkloadMeta) WorkloadMeta {
 		if meta.PodName == "" {
 			meta.PodName = entry.PodName
 		}
+		if entry.Image != "" {
+			meta.Image = entry.Image
+		}
 	}
 	return meta
+}
+
+// UpdatePodMeta atomically replaces the in-memory pod metadata map and
+// enriches any already-cached WorkloadMeta entries matching a normalized
+// PodUID (Namespace, PodName, Image).
+func (r *Resolver) UpdatePodMeta(entries map[string]PodMetaEntry) {
+	normalized := make(map[string]PodMetaEntry, len(entries))
+	for k, e := range entries {
+		key := normalizePodUID(k)
+		if key == "" {
+			key = normalizePodUID(e.PodUID)
+		}
+		if key == "" {
+			continue
+		}
+		e.PodUID = key
+		normalized[key] = e
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.podMeta = normalized
+	for id, meta := range r.cache {
+		if meta.PodUID == "" {
+			continue
+		}
+		key := normalizePodUID(meta.PodUID)
+		meta.PodUID = key
+		entry, ok := normalized[key]
+		if !ok {
+			continue
+		}
+		if entry.Namespace != "" {
+			meta.Namespace = entry.Namespace
+		}
+		if entry.PodName != "" {
+			meta.PodName = entry.PodName
+		}
+		if entry.Image != "" {
+			meta.Image = entry.Image
+		}
+		r.cache[id] = meta
+	}
 }
 
 // LookupByNamespace returns all known cgroup IDs belonging to the namespace.
