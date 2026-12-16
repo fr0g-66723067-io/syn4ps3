@@ -2,8 +2,17 @@ package sysmeta
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -322,6 +331,156 @@ func TestAlertSinkMemoryOnlyRetry(t *testing.T) {
 	}
 	if st := sink.Stats(); st.Dropped != 0 {
 		t.Fatalf("stats = %+v, want Dropped=0", st)
+	}
+}
+
+func TestAlertSinkMTLSDelivery(t *testing.T) {
+	dir := t.TempDir()
+
+	newKey := func() *ecdsa.PrivateKey {
+		t.Helper()
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		return k
+	}
+	writePEM := func(name, blockType string, der []byte) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		data := pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der})
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+	writeKey := func(name string, k *ecdsa.PrivateKey) string {
+		t.Helper()
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal key: %v", err)
+		}
+		return writePEM(name, "EC PRIVATE KEY", der)
+	}
+
+	caKey := newKey()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca-6b"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA cert: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA cert: %v", err)
+	}
+	caFile := writePEM("ca.pem", "CERTIFICATE", caDER)
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	serverKey := newKey()
+	serverTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create server cert: %v", err)
+	}
+	serverCert := tls.Certificate{Certificate: [][]byte{serverDER}, PrivateKey: serverKey}
+
+	clientKey := newKey()
+	clientTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(3),
+		Subject:      pkix.Name{CommonName: "test-client-6b"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	clientDER, err := x509.CreateCertificate(rand.Reader, clientTmpl, caCert, &clientKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create client cert: %v", err)
+	}
+	clientCertFile := writePEM("client.pem", "CERTIFICATE", clientDER)
+	clientKeyFile := writeKey("client-key.pem", clientKey)
+
+	var received atomic.Int64
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		received.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	// 1. Half-configured client cert must fail fast.
+	if _, err := NewAlertSink(AlertSinkConfig{
+		URL:            srv.URL,
+		Format:         "webhook",
+		CACertFile:     caFile,
+		ClientCertFile: clientCertFile,
+	}); err == nil {
+		t.Fatal("NewAlertSink succeeded with ClientCertFile but no ClientKeyFile")
+	}
+
+	// 2. CA-only client fails the mTLS handshake.
+	noCertSink, err := NewAlertSink(AlertSinkConfig{
+		URL:           srv.URL,
+		Format:        "webhook",
+		CACertFile:    caFile,
+		FlushInterval: 10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertSink (CA only): %v", err)
+	}
+	noCertSink.Start(context.Background())
+	noCertSink.Enqueue([]byte(`{"event":"no-client-cert"}`))
+	waitFor(t, 3*time.Second, func() bool { return noCertSink.Stats().Errors > 0 }, "mTLS handshake failure")
+	if st := noCertSink.Stats(); st.Delivered != 0 {
+		t.Fatalf("CA-only stats = %+v, want Delivered=0", st)
+	}
+	_ = noCertSink.Close()
+	if received.Load() != 0 {
+		t.Fatalf("server received %d requests without client cert, want 0", received.Load())
+	}
+
+	// 3. Full mTLS succeeds.
+	sink, err := NewAlertSink(AlertSinkConfig{
+		URL:            srv.URL,
+		Format:         "webhook",
+		CACertFile:     caFile,
+		ClientCertFile: clientCertFile,
+		ClientKeyFile:  clientKeyFile,
+		FlushInterval:  10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertSink (mTLS): %v", err)
+	}
+	sink.Start(context.Background())
+	defer sink.Close()
+	sink.Enqueue([]byte(`{"event":"mtls-1"}`))
+	sink.Enqueue([]byte(`{"event":"mtls-2"}`))
+	waitFor(t, 3*time.Second, func() bool { return sink.Stats().Delivered == 2 }, "mTLS delivery")
+	if st := sink.Stats(); st.Delivered != 2 || st.Errors != 0 {
+		t.Fatalf("mTLS stats = %+v, want Delivered=2 Errors=0", st)
 	}
 }
 

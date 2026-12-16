@@ -19,13 +19,25 @@ const (
 	defaultMaxAllowedBinaries = 32
 )
 
+// AutopilotInodeRef identifies an observed benign executable by kernel
+// (dev, ino) pair (resolved directly via /proc/<pid>/exe stat so container
+// mount namespaces work without host path lookup) plus its display path.
+type AutopilotInodeRef struct {
+	Dev  uint64
+	Ino  uint64
+	Path string
+}
+
 // AutopilotConfig configures staged audit-to-LSM promotion.
 type AutopilotConfig struct {
 	SoakWindow                  time.Duration
 	MaxDenySpike                uint64
 	MaxAllowedBinariesPerCgroup int
 	OnPromote                   func(cgroupID uint64, binaries []string) error
-	OnRevert                    func(cgroupID uint64, denyDelta uint64) error
+	// OnPromoteInodes, when set, is invoked instead of OnPromote with the
+	// observed (dev, ino) references sorted by (Dev, Ino).
+	OnPromoteInodes func(cgroupID uint64, binaries []string, inodes []AutopilotInodeRef) error
+	OnRevert        func(cgroupID uint64, denyDelta uint64) error
 }
 
 // AutopilotCgroupStatus is a snapshot of one cgroup's promotion state.
@@ -42,6 +54,7 @@ type AutopilotCgroupStatus struct {
 type autopilotCgroup struct {
 	status   AutopilotCgroupStatus
 	binaries map[string]struct{}
+	inodes   map[[2]uint64]string
 }
 
 // Autopilot is a mutex-safe staged audit-to-LSM promotion controller.
@@ -75,6 +88,12 @@ func NewAutopilot(cfg AutopilotConfig) *Autopilot {
 
 // Observe records one audit/classification observation for a cgroup.
 func (a *Autopilot) Observe(cgroupID uint64, predClass uint8, conf uint8, confThreshold uint8, exePath string, now time.Time) {
+	a.ObserveWithInode(cgroupID, predClass, conf, confThreshold, exePath, 0, 0, now)
+}
+
+// ObserveWithInode records one observation along with the executable's kernel
+// (dev, ino) identity. A zero ino falls back to path-only tracking.
+func (a *Autopilot) ObserveWithInode(cgroupID uint64, predClass uint8, conf uint8, confThreshold uint8, exePath string, dev uint64, ino uint64, now time.Time) {
 	if cgroupID == 0 {
 		return
 	}
@@ -90,6 +109,7 @@ func (a *Autopilot) Observe(cgroupID uint64, predClass uint8, conf uint8, confTh
 				FirstSeen: now,
 			},
 			binaries: make(map[string]struct{}),
+			inodes:   make(map[[2]uint64]string),
 		}
 		a.cgroups[cgroupID] = cg
 	}
@@ -98,6 +118,14 @@ func (a *Autopilot) Observe(cgroupID uint64, predClass uint8, conf uint8, confTh
 		if _, exists := cg.binaries[exePath]; !exists {
 			if len(cg.binaries) < a.cfg.MaxAllowedBinariesPerCgroup {
 				cg.binaries[exePath] = struct{}{}
+			}
+		}
+	}
+	if predClass == 0 && ino != 0 {
+		key := [2]uint64{dev, ino}
+		if _, exists := cg.inodes[key]; !exists {
+			if len(cg.inodes) < a.cfg.MaxAllowedBinariesPerCgroup {
+				cg.inodes[key] = exePath
 			}
 		}
 	}
@@ -120,6 +148,7 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 	type promoteCandidate struct {
 		id       uint64
 		binaries []string
+		inodes   []AutopilotInodeRef
 	}
 	type revertCandidate struct {
 		id    uint64
@@ -151,8 +180,21 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 				binaries = append(binaries, b)
 			}
 			sort.Strings(binaries)
+			inodes := make([]AutopilotInodeRef, 0, len(cg.inodes))
+			for key, path := range cg.inodes {
+				inodes = append(inodes, AutopilotInodeRef{Dev: key[0], Ino: key[1], Path: path})
+			}
+			sort.Slice(inodes, func(i, j int) bool {
+				if inodes[i].Dev != inodes[j].Dev {
+					return inodes[i].Dev < inodes[j].Dev
+				}
+				return inodes[i].Ino < inodes[j].Ino
+			})
 			cg.status.ObservedBinaries = len(binaries)
-			toPromote = append(toPromote, promoteCandidate{id: id, binaries: binaries})
+			if len(inodes) > cg.status.ObservedBinaries {
+				cg.status.ObservedBinaries = len(inodes)
+			}
+			toPromote = append(toPromote, promoteCandidate{id: id, binaries: binaries, inodes: inodes})
 
 		case AutopilotStatePromoted:
 			if currentLSMDeny < cg.status.DenyBaseline {
@@ -175,7 +217,11 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 	var promotedOK []promoteCandidate
 	var revertedOK []revertCandidate
 	for _, c := range toPromote {
-		if a.cfg.OnPromote != nil {
+		if a.cfg.OnPromoteInodes != nil {
+			if err := a.cfg.OnPromoteInodes(c.id, c.binaries, c.inodes); err != nil {
+				continue
+			}
+		} else if a.cfg.OnPromote != nil {
 			if err := a.cfg.OnPromote(c.id, c.binaries); err != nil {
 				continue
 			}
@@ -231,8 +277,12 @@ func (a *Autopilot) Status() []AutopilotCgroupStatus {
 
 	out := make([]AutopilotCgroupStatus, 0, len(ids))
 	for _, id := range ids {
-		s := a.cgroups[id].status
-		s.ObservedBinaries = len(a.cgroups[id].binaries)
+		cg := a.cgroups[id]
+		s := cg.status
+		s.ObservedBinaries = len(cg.binaries)
+		if len(cg.inodes) > s.ObservedBinaries {
+			s.ObservedBinaries = len(cg.inodes)
+		}
 		out = append(out, s)
 	}
 	return out

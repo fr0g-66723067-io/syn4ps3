@@ -1,0 +1,13 @@
+{{- if and .Values.sys.enabled .Values.sys.model.createConfigMap (not .Values.sys.model.existingConfigMap) (not .Values.sys.modelConfigMap) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "syn4ps3.modelConfigMapName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+    app.kubernetes.io/component: model
+data:
+  {{ .Values.sys.model.key }}: |-
+{{ .Files.Get "files/v2_sys_model.json" | nindent 4 }}
+{{- end -}}

@@ -2,6 +2,7 @@ package sysmeta
 
 import (
 	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -180,6 +181,67 @@ func TestAutopilotCallbackDoesNotDeadlock(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Tick deadlocked while callback called Stats/Observe")
+	}
+}
+
+func TestAutopilotObserveWithInodePromotion(t *testing.T) {
+	const cg = uint64(77)
+	var promotedCalled atomic.Bool
+	var gotInodes []AutopilotInodeRef
+	var gotBinaries []string
+	var a *Autopilot
+	a = NewAutopilot(AutopilotConfig{
+		SoakWindow:                  10 * time.Minute,
+		MaxAllowedBinariesPerCgroup: 3,
+		OnPromote: func(uint64, []string) error {
+			t.Error("OnPromote must not be called when OnPromoteInodes is set")
+			return nil
+		},
+		OnPromoteInodes: func(cgroupID uint64, binaries []string, inodes []AutopilotInodeRef) error {
+			// Must not deadlock while Tick holds no a.mu (also exercises -race).
+			_ = a.Status()
+			_ = a.Promotions()
+			a.Observe(cgroupID+1, 0, 255, 200, "/bin/other", time.Now())
+			gotBinaries = append([]string(nil), binaries...)
+			gotInodes = append([]AutopilotInodeRef(nil), inodes...)
+			promotedCalled.Store(true)
+			return nil
+		},
+	})
+
+	t0 := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+	// Observe out of order with a duplicate (dev, ino) and a zero ino, then
+	// exceed the cap of 3.
+	a.ObserveWithInode(cg, 0, 255, 200, "/usr/bin/b", 2, 10, t0)
+	a.ObserveWithInode(cg, 0, 255, 200, "/usr/bin/a", 1, 20, t0)
+	a.ObserveWithInode(cg, 0, 255, 200, "/usr/bin/b", 2, 10, t0) // duplicate inode
+	a.ObserveWithInode(cg, 0, 255, 200, "/usr/bin/zero", 0, 0, t0)
+	a.ObserveWithInode(cg, 0, 255, 200, "/usr/bin/c", 2, 5, t0)
+	a.ObserveWithInode(cg, 0, 255, 200, "/usr/bin/overflow", 9, 9, t0)
+
+	st := a.Status()
+	if len(st) != 1 || st[0].ObservedBinaries != 3 {
+		t.Fatalf("Status after observes = %+v, want 1 cgroup with 3 observed binaries", st)
+	}
+
+	p, rv := a.Tick(t0.Add(10*time.Minute), 0)
+	if len(p) != 1 || p[0] != cg || len(rv) != 0 {
+		t.Fatalf("promote tick p=%v rv=%v, want [%d]", p, rv, cg)
+	}
+	if !promotedCalled.Load() {
+		t.Fatal("OnPromoteInodes was not invoked")
+	}
+	wantInodes := []AutopilotInodeRef{
+		{Dev: 1, Ino: 20, Path: "/usr/bin/a"},
+		{Dev: 2, Ino: 5, Path: "/usr/bin/c"},
+		{Dev: 2, Ino: 10, Path: "/usr/bin/b"},
+	}
+	if !reflect.DeepEqual(gotInodes, wantInodes) {
+		t.Fatalf("OnPromoteInodes inodes = %+v, want %+v", gotInodes, wantInodes)
+	}
+	wantBinaries := []string{"/usr/bin/a", "/usr/bin/b", "/usr/bin/zero"}
+	if !reflect.DeepEqual(gotBinaries, wantBinaries) {
+		t.Fatalf("OnPromoteInodes binaries = %v, want %v", gotBinaries, wantBinaries)
 	}
 }
 

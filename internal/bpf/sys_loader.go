@@ -78,6 +78,29 @@ func ResolveBinaryInode(path string) (SysInodeKey, error) {
 	return SysInodeKey{Dev: uint64(st.Dev), Ino: st.Ino}, nil
 }
 
+// ResolvePIDExeInode returns the (device, inode) key of the executable backing
+// pid by stat'ing /proc/<pid>/exe directly. The kernel resolves the procfs
+// magic link inside the target process's mount namespace, so containerized
+// binaries work even when their paths do not exist in the host rootfs.
+func ResolvePIDExeInode(pid uint32) (SysInodeKey, error) {
+	if pid == 0 {
+		return SysInodeKey{}, errors.New("pid must be non-zero")
+	}
+	exe := fmt.Sprintf("/proc/%d/exe", pid)
+	fi, err := os.Stat(exe)
+	if err != nil {
+		return SysInodeKey{}, fmt.Errorf("stat %q: %w", exe, err)
+	}
+	if !fi.Mode().IsRegular() {
+		return SysInodeKey{}, fmt.Errorf("%q is not a regular file", exe)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return SysInodeKey{}, fmt.Errorf("%q: no inode metadata", exe)
+	}
+	return SysInodeKey{Dev: uint64(st.Dev), Ino: st.Ino}, nil
+}
+
 // SysRunner manages the sys behavioral tracer's BPF programs, maps and links.
 type SysRunner struct {
 	objs        sysv2Objects
@@ -1324,7 +1347,9 @@ func cgroupPolicyToBPF(pol SysCgroupPolicy) sysv2SysCgroupPolicy {
 		EnforceMode:   pol.EnforceMode,
 		ModelId:       pol.ModelID,
 		ConfThreshold: pol.ConfThreshold,
-		Flags:         pol.Flags,
+		// Every policy written to sys_cg_policy_map must be marked active; the
+		// kernel only applies entries with SYS_CG_POLICY_FLAG_ACTIVE set.
+		Flags: pol.Flags | SysCGPolicyFlagActive,
 	}
 }
 

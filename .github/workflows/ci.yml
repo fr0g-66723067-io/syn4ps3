@@ -47,6 +47,80 @@ jobs:
           go run ./examples/02-adaptive-controller
           go run ./examples/03-mcp-edge-swarm
 
+      - name: Helm chart lint, template, and CLI flag parity
+        run: |
+          mkdir -p "${RUNNER_TEMP}/helm-verify"
+          curl -fsSL https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz \
+            -o "${RUNNER_TEMP}/helm-verify/helm-v3.17.3-linux-amd64.tar.gz"
+          curl -fsSL https://get.helm.sh/helm-v3.17.3-linux-amd64.tar.gz.sha256sum \
+            -o "${RUNNER_TEMP}/helm-verify/helm-v3.17.3-linux-amd64.tar.gz.sha256sum"
+          (cd "${RUNNER_TEMP}/helm-verify" && sha256sum -c helm-v3.17.3-linux-amd64.tar.gz.sha256sum)
+          tar -xzf "${RUNNER_TEMP}/helm-verify/helm-v3.17.3-linux-amd64.tar.gz" \
+            -C "${RUNNER_TEMP}/helm-verify"
+          echo "${RUNNER_TEMP}/helm-verify/linux-amd64" >> "${GITHUB_PATH}"
+          HELM="${RUNNER_TEMP}/helm-verify/linux-amd64/helm"
+
+          "$HELM" lint deploy/helm/syn4ps3
+          "$HELM" lint deploy/helm/syn4ps3 \
+            --set monitoring.serviceMonitor.enabled=true \
+            --set monitoring.prometheusRule.enabled=true \
+            --set sys.autopilot.enabled=true \
+            --set sys.signedModel.enabled=true \
+            --set sys.signedModel.pubkeySecretName=sys-model-pub \
+            --set sys.alertSink.url=https://es:9200 \
+            --set sys.alertSink.tlsSecretName=sys-sink-tls \
+            --set sys.alertSink.tokenSecretName=sys-sink-token
+
+          "$HELM" template syn4ps3 deploy/helm/syn4ps3 > "${RUNNER_TEMP}/helm-default.yaml"
+          "$HELM" template syn4ps3 deploy/helm/syn4ps3 \
+            --set monitoring.serviceMonitor.enabled=true \
+            --set monitoring.prometheusRule.enabled=true \
+            --set sys.autopilot.enabled=true \
+            --set sys.signedModel.enabled=true \
+            --set sys.signedModel.pubkeySecretName=sys-model-pub \
+            --set sys.alertSink.url=https://es:9200 \
+            --set sys.alertSink.tlsSecretName=sys-sink-tls \
+            --set sys.alertSink.tokenSecretName=sys-sink-token \
+            > "${RUNNER_TEMP}/helm-toggles.yaml"
+
+          ./bin/syn4ps3 sys-serve --help > "${RUNNER_TEMP}/sys-serve-help.txt" 2>&1
+
+          python3 - "${RUNNER_TEMP}/helm-default.yaml" "${RUNNER_TEMP}/helm-toggles.yaml" "${RUNNER_TEMP}/sys-serve-help.txt" <<'PY'
+          import re, sys, yaml
+
+          for path in sys.argv[1:3]:
+              with open(path) as fh:
+                  docs = list(yaml.safe_load_all(fh))
+              assert docs, f"no YAML documents rendered in {path}"
+
+          help_text = open(sys.argv[3]).read()
+          known = {m.group(1) for m in re.finditer(r"^\s*-([A-Za-z0-9][A-Za-z0-9-]*)", help_text, re.M)}
+
+          rendered = set()
+          for path in sys.argv[1:3]:
+              with open(path) as fh:
+                  for doc in yaml.safe_load_all(fh):
+                      if not isinstance(doc, dict):
+                          continue
+                      if doc.get("kind") != "DaemonSet":
+                          continue
+                      for c in doc["spec"]["template"]["spec"]["containers"]:
+                          if c.get("name") != "syn4ps3-sys":
+                              continue
+                          for arg in c.get("args", []):
+                              if isinstance(arg, str) and arg.startswith("--"):
+                                  rendered.add(arg.split("=", 1)[0].lstrip("-"))
+
+          pending_wave2 = {"alert-sink-ca", "alert-sink-cert", "alert-sink-key"}
+          unknown = sorted(f for f in rendered if f not in known and f not in pending_wave2)
+          if unknown:
+              sys.exit(f"rendered Helm flags missing from sys-serve --help: {unknown}")
+          missing_pending = sorted(pending_wave2 - rendered)
+          if missing_pending:
+              sys.exit(f"expected Wave 2 mTLS flags not rendered by Helm chart: {missing_pending}")
+          print(f"helm flag parity ok ({len(rendered)} rendered flags, {len(known)} sys-serve flags)")
+          PY
+
       - name: C static analyzer and UBSan/ASan verification
         run: |
           sudo apt-get update -qq
@@ -68,7 +142,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: build native linux/arm64 CLI and verify all 14 CO-RE eBPF programs in kernel
+      - name: build native linux/arm64 CLI and verify all 38 CO-RE eBPF programs in kernel
         run: |
           make build
           ./bin/syn4ps3 version

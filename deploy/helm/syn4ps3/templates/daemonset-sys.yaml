@@ -62,7 +62,7 @@ spec:
           args:
             - sys-serve
             - --weights
-            - /etc/syn4ps3/{{ .Values.sys.sysModelKey }}
+            - /etc/syn4ps3/{{ .Values.sys.model.key | default .Values.sys.sysModelKey | default "v2_sys_model.json" }}
             - --enforce
             - {{ .Values.sys.enforce | quote }}
             - --pin-dir
@@ -113,6 +113,18 @@ spec:
             {{- if .Values.sys.alertSink.tokenSecretName }}
             - --alert-sink-auth-env
             - SYN4PS3_ALERT_SINK_TOKEN
+            {{- end }}
+            {{- if .Values.sys.alertSink.tlsSecretName }}
+            {{- if .Values.sys.alertSink.caKey }}
+            - --alert-sink-ca
+            - /etc/syn4ps3-sink-tls/{{ .Values.sys.alertSink.caKey }}
+            {{- end }}
+            {{- if and .Values.sys.alertSink.certKey .Values.sys.alertSink.keyKey }}
+            - --alert-sink-cert
+            - /etc/syn4ps3-sink-tls/{{ .Values.sys.alertSink.certKey }}
+            - --alert-sink-key
+            - /etc/syn4ps3-sink-tls/{{ .Values.sys.alertSink.keyKey }}
+            {{- end }}
             {{- end }}
             {{- end }}
             {{- if .Values.sys.signedModel.enabled }}
@@ -212,11 +224,16 @@ spec:
             {{- if .Values.sys.alertSink.url }}
             - name: spool
               mountPath: {{ .Values.sys.alertSink.spoolDir | quote }}
+            {{- if .Values.sys.alertSink.tlsSecretName }}
+            - name: sink-tls
+              mountPath: /etc/syn4ps3-sink-tls
+              readOnly: true
+            {{- end }}
             {{- end }}
       volumes:
         - name: sys-model
           configMap:
-            name: {{ .Values.sys.modelConfigMap }}
+            name: {{ include "syn4ps3.modelConfigMapName" . }}
         {{- if .Values.sys.signedModel.enabled }}
         - name: sys-model-pubkey
           secret:
@@ -248,5 +265,11 @@ spec:
           hostPath:
             path: {{ .Values.sys.alertSink.spoolDir | quote }}
             type: DirectoryOrCreate
+        {{- if .Values.sys.alertSink.tlsSecretName }}
+        - name: sink-tls
+          secret:
+            secretName: {{ .Values.sys.alertSink.tlsSecretName }}
+            defaultMode: 0400
+        {{- end }}
         {{- end }}
 {{- end -}}

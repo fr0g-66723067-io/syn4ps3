@@ -1,6 +1,8 @@
 package nn
 
 import (
+	"bytes"
+	"os"
 	"testing"
 )
 
@@ -212,11 +214,12 @@ const (
 )
 
 type sysVectorCase struct {
-	name       string
-	label      int
-	hook       uint8
-	ps         SysSampleState
-	requireF29 int // if nonzero, assert the feature encoding yields this out[29]
+	name            string
+	label           int
+	hook            uint8
+	ps              SysSampleState
+	requireF29      int         // if nonzero, assert the feature encoding yields this out[29]
+	requireFeatures map[int]int // exact feature index -> value assertions
 }
 
 func sysTestWithHist(ps SysSampleState, types []uint8, iatBase int) SysSampleState {
@@ -235,6 +238,17 @@ func sysTestSingleShot(ps SysSampleState, types []uint8) SysSampleState {
 	return ps
 }
 
+// sysTestSetIAT overrides the EWMA and every recent-event inter-arrival byte.
+// Slow-paced (ewmaIATUs=16000, iat=100) encodes f10=-128 and f48..f63=100;
+// fast-burst (ewmaIATUs=0, iat=4) encodes f10=100 with tiny history IATs.
+func sysTestSetIAT(ps SysSampleState, ewmaIATUs uint32, iat int8) SysSampleState {
+	ps.EwmaIATUs = ewmaIATUs
+	for i := range ps.RecentEvIats {
+		ps.RecentEvIats[i] = iat
+	}
+	return ps
+}
+
 func sysSingleShotVectors() []sysVectorCase {
 	return []sysVectorCase{
 		{
@@ -246,12 +260,70 @@ func sysSingleShotVectors() []sysVectorCase {
 			}, []uint8{SysHookMemfd, SysHookMmap, SysHookExec}),
 		},
 		{
+			name: "runtime_background_memfd_exec", label: 4, hook: SysHookExec,
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 1000, LastEuid: 1000, Flags: SysPFlagMemfdExec,
+				MemfdCount: 1, MprotectExecCount: 8, ExecCount: 2, ForkCount: 1,
+				EwmaIATUs: 90, EwmaSeverity: 25, EventCount: 12, SyscallCatMask: 0x19,
+			}, []uint8{SysHookMprotect, SysHookMmap, SysHookMemfd, SysHookExec}),
+		},
+		{
 			name: "unshare_single_shot", label: 5, hook: SysHookNs,
 			ps: sysTestSingleShot(SysSampleState{
 				StartEuid: 1000, LastEuid: 1000, Flags: SysPFlagNsChange,
 				NsCount: 1, EwmaIATUs: 90, EwmaSeverity: 35,
 				EventCount: 6, SyscallCatMask: 0x1B,
 			}, []uint8{SysHookNs}),
+		},
+		{
+			name: "single_shot_memfd_create_pre_exec", label: 4, hook: SysHookMemfd,
+			requireFeatures: map[int]int{20: -8, 13: 20, 12: 0, 11: 124},
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 0, LastEuid: 0,
+				StartCaps: 0x1, LastCaps: 0x1FFFFFFFFFF,
+				Flags:      SysPFlagMemfdExec,
+				MemfdCount: 1, ExecCount: 1, EwmaIATUs: 90, EwmaSeverity: 35,
+				EventCount: 6, SyscallCatMask: 0x19,
+			}, []uint8{SysHookMemfd, SysHookMmap, SysHookExec}),
+		},
+		{
+			name: "single_shot_memfd_create_pre_exec_first_hit_elf", label: 4, hook: SysHookMemfd,
+			requireFeatures: map[int]int{
+				17: -40, 20: -8, 13: 20, 12: 0, 11: 124, 31: -34,
+				32: 2, 33: 5, 34: 2, 35: 6, 36: 6, 37: 6, 38: 6, 39: 6, 40: 6,
+			},
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 0, LastEuid: 0,
+				StartCaps: 0x1, LastCaps: 0x1FFFFFFFFFF,
+				Flags:      SysPFlagMemfdExec,
+				MemfdCount: 1, ExecCount: 1, EwmaIATUs: 90, EwmaSeverity: 6,
+				EventCount: 6, SyscallCatMask: 0x19,
+			}, []uint8{2, 5, 2, 6, 6, 6, 6, 6, 6}),
+		},
+		{
+			name: "single_shot_host_unshare", label: 5, hook: SysHookNs,
+			requireFeatures: map[int]int{5: -24, 14: 0, 6: -40, 12: 24, 11: 124},
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 0, LastEuid: 0,
+				StartCaps: 0x1, LastCaps: 0x1FFFFFFFFFF,
+				Flags:   SysPFlagNsChange,
+				NsCount: 1, ExecCount: 1, EwmaIATUs: 90, EwmaSeverity: 35,
+				EventCount: 6, SyscallCatMask: 0x1B,
+			}, []uint8{SysHookNs, SysHookExec}),
+		},
+		{
+			name: "single_shot_host_unshare_first_hit_elf", label: 5, hook: SysHookNs,
+			requireFeatures: map[int]int{
+				5: -24, 14: 0, 6: -40, 12: 24, 11: 124, 17: -40, 31: -34,
+				32: 2, 33: 5, 34: 2, 35: 6, 36: 6, 37: 6, 38: 6, 39: 6, 40: 6,
+			},
+			ps: sysTestSingleShot(SysSampleState{
+				StartEuid: 0, LastEuid: 0,
+				StartCaps: 0x1, LastCaps: 0x1FFFFFFFFFF,
+				Flags:   SysPFlagNsChange,
+				NsCount: 1, ExecCount: 1, EwmaIATUs: 90, EwmaSeverity: 6,
+				EventCount: 6, SyscallCatMask: 0x1B,
+			}, []uint8{2, 5, 2, 6, 6, 6, 6, 6, 6}),
 		},
 		{
 			name: "ptrace_single_shot", label: 3, hook: SysHookPtrace,
@@ -412,11 +484,68 @@ func TestSysModelConfidenceSharpnessGate(t *testing.T) {
 		t.Errorf("baseline high-confidence FP (conf>=220)=%d, want 0", highFP)
 	}
 
-	vectors := append(sysSingleShotVectors(), sysCanonicalAttackVectors()...)
+	pacedBase := SysSampleState{
+		StartEuid: 1000, LastEuid: 1000,
+		Flags:              sysPFlagShellFromSvc | SysPFlagSensitiveOpen,
+		SensitiveOpenCount: 1, SockConnectCount: 6, ExecCount: 1, ForkCount: 0,
+		MprotectExecCount: 8, EwmaSeverity: 40,
+		EventCount: 14, SyscallCatMask: 0x15,
+	}
+	pacedSlow := sysVectorCase{
+		name: "paced_svc_shell_cred_exfil_slow", label: 7, hook: SysHookSockConnect,
+		requireF29: 120,
+		ps: sysTestSetIAT(sysTestSingleShot(pacedBase,
+			[]uint8{SysHookExec, SysHookFileOpen, SysHookSockConnect, SysHookSockConnect}), 16000, 100),
+	}
+	pacedFast := sysVectorCase{
+		name: "paced_svc_shell_cred_exfil_fast", label: 7, hook: SysHookSockConnect,
+		requireF29: 120,
+		ps: sysTestSetIAT(sysTestSingleShot(pacedBase,
+			[]uint8{SysHookExec, SysHookFileOpen, SysHookSockConnect, SysHookSockConnect}), 0, 4),
+	}
+	slowFeatures := SysStateToFeatures(pacedSlow.ps, pacedSlow.hook)
+	if slowFeatures[10] != -128 {
+		t.Errorf("slow-paced vector: encoded f10=%d, want -128", slowFeatures[10])
+	}
+	for i := 48; i < 64; i++ {
+		if slowFeatures[i] != 100 {
+			t.Errorf("slow-paced vector: encoded f%d=%d, want 100", i, slowFeatures[i])
+		}
+	}
+	ioUring := sysVectorCase{
+		name: "io_uring_openat_connect", label: 7, hook: SysHookSockConnect,
+		requireF29: 120,
+		ps: sysTestSetIAT(sysTestSingleShot(SysSampleState{
+			StartEuid: 1000, LastEuid: 1000,
+			Flags:              SysPFlagSensitiveOpen,
+			SensitiveOpenCount: 1, SockConnectCount: 1, ExecCount: 1,
+			EwmaSeverity: 60, EventCount: 8, SyscallCatMask: 0x15,
+		}, []uint8{SysHookFileOpen, SysHookSockConnect, SysHookFileOpen, SysHookSockConnect}), 16000, 100),
+	}
+	baseVectors := append(sysSingleShotVectors(), pacedSlow, pacedFast, ioUring)
+	baseVectors = append(baseVectors, sysCanonicalAttackVectors()...)
+	// Exercise every sharpness vector under fast-burst and slow-paced IATs so
+	// the model cannot take an event-rate shortcut on any anomaly class.
+	vectors := make([]sysVectorCase, 0, len(baseVectors)*3)
+	for _, v := range baseVectors {
+		vectors = append(vectors, v)
+		slow := v
+		slow.name = v.name + "_slow_iat"
+		slow.ps = sysTestSetIAT(v.ps, 16000, 100)
+		fast := v
+		fast.name = v.name + "_fast_iat"
+		fast.ps = sysTestSetIAT(v.ps, 0, 4)
+		vectors = append(vectors, slow, fast)
+	}
 	for _, v := range vectors {
 		features := SysStateToFeatures(v.ps, v.hook)
 		if v.requireF29 != 0 && int(features[29]) != v.requireF29 {
 			t.Errorf("%s: encoded f29=%d, want %d", v.name, features[29], v.requireF29)
+		}
+		for idx, want := range v.requireFeatures {
+			if int(features[idx]) != want {
+				t.Errorf("%s: encoded f%d=%d, want %d", v.name, idx, features[idx], want)
+			}
 		}
 		_, pred, conf := m.Forward(features, luts)
 		if int(pred) == 0 {
@@ -467,6 +596,20 @@ func TestSysSpecializedSlotModels(t *testing.T) {
 					if pred != 0 {
 						t.Errorf("aggressive benign JIT[%d]: pred=%d (%s) conf=%d, want benign_sys",
 							i, pred, SysClassNames[pred], conf)
+					}
+				}
+				for _, v := range sysSingleShotVectors() {
+					if v.name != "runtime_background_memfd_exec" {
+						continue
+					}
+					_, pred, conf := m.Forward(SysStateToFeatures(v.ps, v.hook), luts)
+					if int(pred) != v.label {
+						t.Errorf("%s: jit pred=%d (%s), want %d (%s)",
+							v.name, pred, SysClassNames[pred], v.label, SysClassNames[v.label])
+					}
+					if conf < 220 {
+						t.Errorf("%s: jit conf=%d (%.1f%%), want >= 220 (86.3%%)",
+							v.name, conf, 100*float64(conf)/255.0)
 					}
 				}
 			},
@@ -548,5 +691,21 @@ func TestSysSpecializedSlotModels(t *testing.T) {
 			t.Logf("%s specialized model: shift3=%d highConfFP=%d real benignFP=%d/%d",
 				suite.name, m.Shift3, highFP, benignFP, total[0])
 		})
+	}
+}
+
+// TestSysModelHelmDefaultCopyInSync pins the Helm chart default ConfigMap model
+// byte-for-byte to the calibrated slot-0 testdata model so the two never drift.
+func TestSysModelHelmDefaultCopyInSync(t *testing.T) {
+	want, err := os.ReadFile(sysCalibModelPath)
+	if err != nil {
+		t.Fatalf("read testdata sys model: %v", err)
+	}
+	got, err := os.ReadFile("../../deploy/helm/syn4ps3/files/v2_sys_model.json")
+	if err != nil {
+		t.Fatalf("read helm sys model: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Errorf("deploy/helm/syn4ps3/files/v2_sys_model.json differs from testdata/v2_sys_model.json; copy the calibrated default model byte-for-byte")
 	}
 }

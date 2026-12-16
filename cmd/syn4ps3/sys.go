@@ -743,7 +743,7 @@ func buildSysAlertInput(ev synbpf.SysEvent, node string, meta *sysmeta.WorkloadM
 		lineage = sysmeta.ResolveProcessLineage(ev.PID, 6)
 	}
 	return sysmeta.AlertInput{
-		Timestamp:      time.Unix(0, int64(ev.TimestampNS)),
+		Timestamp:      sysmeta.KtimeToWallTime(ev.TimestampNS),
 		Node:           node,
 		TGID:           ev.TGID,
 		PID:            ev.PID,
@@ -926,6 +926,32 @@ func formatSysEventLine(ev synbpf.SysEvent) string {
 		ev.PredName, ev.Confidence, ev.PathHint, ev.PeerIP, ev.PeerPort)
 }
 
+// mergePodPolicyAnnotation overlays a parsed Kubernetes pod policy annotation
+// onto the base cgroup policy defaults.
+func mergePodPolicyAnnotation(base synbpf.SysCgroupPolicy, ann sysmeta.PodPolicyAnnotation) (synbpf.SysCgroupPolicy, error) {
+	pol := base
+	if ann.HasModelSlot {
+		if ann.ModelSlot >= synbpf.SysMaxModels {
+			return base, fmt.Errorf("model slot %d out of range [0..%d]", ann.ModelSlot, synbpf.SysMaxModels-1)
+		}
+		pol.ModelID = ann.ModelSlot
+	}
+	if ann.Enforce != "" {
+		m, _, err := parseSysEnforceCLI(ann.Enforce)
+		if err != nil {
+			return base, err
+		}
+		pol.EnforceMode = m
+	}
+	if ann.HasConfThreshold {
+		pol.ConfThreshold = ann.ConfThreshold
+	}
+	if ann.HasPolicyMask {
+		pol.PolicyMask = ann.PolicyMask
+	}
+	return pol, nil
+}
+
 func cmdSysServe(args []string) error {
 	fs := flag.NewFlagSet("sys-serve", flag.ContinueOnError)
 	weights := fs.String("weights", "testdata/v2_sys_model.json", "path to sys model JSON/raw/SYNS (required)")
@@ -963,11 +989,18 @@ func cmdSysServe(args []string) error {
 	alertSinkAuthEnv := fs.String("alert-sink-auth-env", "", "environment variable name holding the sink Authorization header value")
 	alertSpoolDir := fs.String("alert-spool-dir", "", "optional directory for durable bounded NDJSON disk spool (spool.ndjson)")
 	alertSpoolMaxBytes := fs.Int64("alert-spool-max-bytes", 16<<20, "maximum disk spool size in bytes")
+	alertSinkCA := fs.String("alert-sink-ca", "", "optional PEM CA certificate path for HTTPS alert sink")
+	alertSinkCert := fs.String("alert-sink-cert", "", "optional PEM client certificate path for mTLS alert sink")
+	alertSinkKey := fs.String("alert-sink-key", "", "optional PEM client private key path for mTLS alert sink")
+	alertSinkInsecure := fs.Bool("alert-sink-insecure-skip-verify", false, "skip TLS server certificate verification for alert sink (testing only)")
 	minEpoch := fs.Uint64("min-epoch", 0, "minimum accepted SYNS v2 anti-rollback epoch for the sys model")
 	var modelSlotSpecs sysModelSlotFlags
 	fs.Var(&modelSlotSpecs, "model-slot", "additional model slot <id>=<path> (id 1..3; repeatable)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	if (strings.TrimSpace(*alertSinkCert) == "") != (strings.TrimSpace(*alertSinkKey) == "") {
+		return errUsage("--alert-sink-cert and --alert-sink-key must be set together")
 	}
 	format, err := parseSysAlertFormat(*alertFormat)
 	if err != nil {
@@ -1051,12 +1084,16 @@ func cmdSysServe(args []string) error {
 		}
 		var serr error
 		sink, serr = sysmeta.NewAlertSink(sysmeta.AlertSinkConfig{
-			URL:           *alertSinkURL,
-			Format:        sinkFormat,
-			IndexName:     *alertSinkIndex,
-			AuthHeader:    authHeader,
-			SpoolDir:      *alertSpoolDir,
-			SpoolMaxBytes: *alertSpoolMaxBytes,
+			URL:                   *alertSinkURL,
+			Format:                sinkFormat,
+			IndexName:             *alertSinkIndex,
+			AuthHeader:            authHeader,
+			SpoolDir:              *alertSpoolDir,
+			SpoolMaxBytes:         *alertSpoolMaxBytes,
+			CACertFile:            *alertSinkCA,
+			ClientCertFile:        *alertSinkCert,
+			ClientKeyFile:         *alertSinkKey,
+			TLSInsecureSkipVerify: *alertSinkInsecure,
 		})
 		if serr != nil {
 			return errUsage("--alert-sink: %v", serr)
@@ -1128,15 +1165,26 @@ func cmdSysServe(args []string) error {
 		ap = sysmeta.NewAutopilot(sysmeta.AutopilotConfig{
 			SoakWindow:   *autopilotSoak,
 			MaxDenySpike: *autopilotMaxDeny,
-			OnPromote: func(cgroupID uint64, binaries []string) error {
-				for _, bin := range binaries {
-					key, kerr := synbpf.ResolveBinaryInode(bin)
-					if kerr != nil {
-						fmt.Fprintf(os.Stderr, "autopilot allow-inode warning for %s: %v\n", bin, kerr)
+			OnPromoteInodes: func(cgroupID uint64, binaries []string, inodes []sysmeta.AutopilotInodeRef) error {
+				for _, ref := range inodes {
+					if ref.Ino == 0 {
 						continue
 					}
+					key := synbpf.SysInodeKey{Dev: ref.Dev, Ino: ref.Ino}
 					if aerr := synbpf.AddSysAllowInodePinned(*pinDir, key); aerr != nil {
-						fmt.Fprintf(os.Stderr, "autopilot allow-inode warning for %s: %v\n", bin, aerr)
+						fmt.Fprintf(os.Stderr, "autopilot allow-inode warning for %s: %v\n", ref.Path, aerr)
+					}
+				}
+				if len(inodes) == 0 {
+					for _, bin := range binaries {
+						key, kerr := synbpf.ResolveBinaryInode(bin)
+						if kerr != nil {
+							fmt.Fprintf(os.Stderr, "autopilot allow-inode warning for %s: %v\n", bin, kerr)
+							continue
+						}
+						if aerr := synbpf.AddSysAllowInodePinned(*pinDir, key); aerr != nil {
+							fmt.Fprintf(os.Stderr, "autopilot allow-inode warning for %s: %v\n", bin, aerr)
+						}
 					}
 				}
 				if err := synbpf.SetCgroupPolicyPinned(*pinDir, cgroupID, synbpf.SysCgroupPolicy{
@@ -1147,7 +1195,7 @@ func cmdSysServe(args []string) error {
 				}); err != nil {
 					return err
 				}
-				fmt.Fprintf(os.Stderr, "autopilot promoted cgroup=%d to LSM (binaries=%d)\n", cgroupID, len(binaries))
+				fmt.Fprintf(os.Stderr, "autopilot promoted cgroup=%d to LSM (inodes=%d binaries=%d)\n", cgroupID, len(inodes), len(binaries))
 				return nil
 			},
 			OnRevert: func(cgroupID uint64, denyDelta uint64) error {
@@ -1222,6 +1270,46 @@ func cmdSysServe(args []string) error {
 		if werr != nil {
 			fmt.Fprintf(os.Stderr, "k8s-auto warning: in-cluster pod watcher disabled: %v\n", werr)
 		} else {
+			var policyMu sync.Mutex
+			managedPolicies := make(map[uint64]synbpf.SysCgroupPolicy)
+			basePolicy := synbpf.SysCgroupPolicy{
+				ModelID:       0,
+				EnforceMode:   mode,
+				ConfThreshold: uint8(*confThreshold),
+				PolicyMask:    mask,
+			}
+			watcher.SetOnPolicySync(func(active map[uint64]sysmeta.PodCgroupPolicyUpdate) {
+				policyMu.Lock()
+				defer policyMu.Unlock()
+				for cgID, upd := range active {
+					pol, merr := mergePodPolicyAnnotation(basePolicy, upd.Policy)
+					if merr != nil {
+						fmt.Fprintf(os.Stderr, "k8s gitops policy warning cgroup=%d pod=%s/%s: %v\n", cgID, upd.Namespace, upd.PodName, merr)
+						continue
+					}
+					if prev, ok := managedPolicies[cgID]; ok && prev == pol {
+						continue
+					}
+					if serr := synbpf.SetCgroupPolicyPinned(*pinDir, cgID, pol); serr != nil {
+						fmt.Fprintf(os.Stderr, "k8s gitops policy warning cgroup=%d pod=%s/%s: %v\n", cgID, upd.Namespace, upd.PodName, serr)
+						continue
+					}
+					managedPolicies[cgID] = pol
+					fmt.Fprintf(os.Stderr, "k8s gitops policy applied cgroup=%d pod=%s/%s model_id=%d enforce=%s\n",
+						cgID, upd.Namespace, upd.PodName, pol.ModelID, synbpf.SysEnforceModeName(pol.EnforceMode))
+				}
+				for cgID := range managedPolicies {
+					if _, still := active[cgID]; still {
+						continue
+					}
+					if rerr := synbpf.RemoveCgroupPolicyPinned(*pinDir, cgID); rerr != nil {
+						fmt.Fprintf(os.Stderr, "k8s gitops policy remove warning cgroup=%d: %v\n", cgID, rerr)
+						continue
+					}
+					delete(managedPolicies, cgID)
+					fmt.Fprintf(os.Stderr, "k8s gitops policy removed cgroup=%d\n", cgID)
+				}
+			})
 			go watcher.Start(ctx)
 		}
 	}
@@ -1339,10 +1427,14 @@ func cmdSysServe(args []string) error {
 	return runner.WatchEvents(ctx, func(ev synbpf.SysEvent) bool {
 		if ap != nil && ev.CgroupID != 0 {
 			exePath := ""
+			var key synbpf.SysInodeKey
 			if ev.PredClass == 0 {
+				if k, kerr := synbpf.ResolvePIDExeInode(ev.PID); kerr == nil {
+					key = k
+				}
 				exePath, _ = os.Readlink(fmt.Sprintf("/proc/%d/exe", ev.PID))
 			}
-			ap.Observe(ev.CgroupID, ev.PredClass, ev.Confidence, uint8(*confThreshold), exePath, time.Now())
+			ap.ObserveWithInode(ev.CgroupID, ev.PredClass, ev.Confidence, uint8(*confThreshold), exePath, key.Dev, key.Ino, time.Now())
 		}
 		if *xdpPinDir != "" && isHighConfSysAlert(ev, uint8(*confThreshold)) && time.Since(lastTighten) >= 10*time.Second {
 			lastTighten = time.Now()

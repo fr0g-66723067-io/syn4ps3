@@ -11,6 +11,7 @@ import (
 
 	synbpf "github.com/fr0g-66723067-io/syn4ps3/internal/bpf"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
+	"github.com/fr0g-66723067-io/syn4ps3/internal/sysmeta"
 )
 
 func TestSysAlertSinkFormatAndEncodingHelpers(t *testing.T) {
@@ -420,5 +421,125 @@ func TestSysSignVerifyEpochAndCgPolicyValidation(t *testing.T) {
 				t.Fatalf("run(%v) = %d, want %d", tc.args, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSysAlertTimestampWallClockAndWorkloadImage(t *testing.T) {
+	ev := synbpf.SysEvent{
+		TimestampNS: 600_000_000_000, // 10 minutes of monotonic kernel uptime
+		PID:         4321,
+		TGID:        4321,
+		Comm:        "probe_container",
+		HookName:    "file_open",
+		ActionName:  "audit_alert",
+		PredName:    "code_injection",
+		PredClass:   3,
+		Confidence:  240,
+	}
+	meta := &sysmeta.WorkloadMeta{
+		Namespace: "prod",
+		PodName:   "web-0",
+		Image:     "registry.example/web:v1.2.3",
+	}
+	in := buildSysAlertInput(ev, "node-1", meta, false)
+	if in.Timestamp.Year() < 2020 {
+		t.Fatalf("alert timestamp = %s (year %d), want UTC wall-clock year >= 2020", in.Timestamp, in.Timestamp.Year())
+	}
+	if !in.Timestamp.Equal(sysmeta.KtimeToWallTime(ev.TimestampNS)) {
+		t.Fatalf("alert timestamp = %s, want %s", in.Timestamp, sysmeta.KtimeToWallTime(ev.TimestampNS))
+	}
+	if in.Workload == nil || in.Workload.Image != meta.Image {
+		t.Fatalf("alert input dropped workload image: %+v", in.Workload)
+	}
+	for _, format := range []string{"ecs", "ocsf"} {
+		var buf bytes.Buffer
+		if err := encodeSysAlertEvent(json.NewEncoder(&buf), format, ev, "node-1", meta, false); err != nil {
+			t.Fatalf("encodeSysAlertEvent(%s): %v", format, err)
+		}
+		out := buf.String()
+		if !strings.Contains(out, meta.Image) {
+			t.Fatalf("%s alert JSON dropped workload image: %s", format, out)
+		}
+		if strings.Contains(out, "1970-01-01") {
+			t.Fatalf("%s alert JSON has 1970 epoch timestamp: %s", format, out)
+		}
+	}
+}
+
+func TestSysServeAlertSinkTLSFlagValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"cert_without_key", []string{"sys-serve", "--alert-sink-cert", "/tmp/client.crt"}},
+		{"key_without_cert", []string{"sys-serve", "--alert-sink-key", "/tmp/client.key"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := run(tc.args); got != 2 {
+				t.Fatalf("run(%v) = %d, want 2", tc.args, got)
+			}
+		})
+	}
+}
+
+func TestMergePodPolicyAnnotation(t *testing.T) {
+	base := synbpf.SysCgroupPolicy{
+		ModelID:       0,
+		EnforceMode:   synbpf.SysEnforceAudit,
+		ConfThreshold: 220,
+		PolicyMask:    0xFE,
+	}
+	got, err := mergePodPolicyAnnotation(base, sysmeta.PodPolicyAnnotation{
+		HasModelSlot:     true,
+		ModelSlot:        2,
+		Enforce:          "signal-stop",
+		HasConfThreshold: true,
+		ConfThreshold:    180,
+		HasPolicyMask:    true,
+		PolicyMask:       0x0F,
+	})
+	if err != nil {
+		t.Fatalf("mergePodPolicyAnnotation full: %v", err)
+	}
+	want := synbpf.SysCgroupPolicy{
+		ModelID:       2,
+		EnforceMode:   synbpf.SysEnforceSigStop,
+		ConfThreshold: 180,
+		PolicyMask:    0x0F,
+	}
+	if got != want {
+		t.Fatalf("merged policy = %+v, want %+v", got, want)
+	}
+	unchanged, err := mergePodPolicyAnnotation(base, sysmeta.PodPolicyAnnotation{})
+	if err != nil {
+		t.Fatalf("mergePodPolicyAnnotation empty: %v", err)
+	}
+	if unchanged != base {
+		t.Fatalf("empty annotation changed policy: %+v, want %+v", unchanged, base)
+	}
+	if _, err := mergePodPolicyAnnotation(base, sysmeta.PodPolicyAnnotation{Enforce: "bogus"}); err == nil {
+		t.Fatalf("expected error for invalid enforce annotation")
+	}
+	parsed, ok := sysmeta.ParsePodPolicyAnnotations(map[string]string{
+		sysmeta.AnnotationModelSlot:     "1",
+		sysmeta.AnnotationEnforce:       "lsm",
+		sysmeta.AnnotationConfThreshold: "200",
+		sysmeta.AnnotationPolicyMask:    "254",
+	})
+	if !ok {
+		t.Fatalf("ParsePodPolicyAnnotations returned ok=false")
+	}
+	merged, err := mergePodPolicyAnnotation(base, parsed)
+	if err != nil {
+		t.Fatalf("mergePodPolicyAnnotation parsed: %v", err)
+	}
+	wantParsed := synbpf.SysCgroupPolicy{
+		ModelID:       1,
+		EnforceMode:   synbpf.SysEnforceLSM,
+		ConfThreshold: 200,
+		PolicyMask:    254,
+	}
+	if merged != wantParsed {
+		t.Fatalf("merged parsed policy = %+v, want %+v", merged, wantParsed)
 	}
 }

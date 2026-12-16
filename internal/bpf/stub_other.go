@@ -145,6 +145,8 @@ func ResolveCgroupID(cgroupPath string) (uint64, error) { return 0, ErrLinuxOnly
 
 func ResolveBinaryInode(path string) (SysInodeKey, error) { return SysInodeKey{}, ErrLinuxOnly }
 
+func ResolvePIDExeInode(pid uint32) (SysInodeKey, error) { return SysInodeKey{}, ErrLinuxOnly }
+
 func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) { return nil, ErrLinuxOnly }
 
 func (r *SysRunner) LSMAttached() bool { return false }

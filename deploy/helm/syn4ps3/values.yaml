@@ -3,7 +3,7 @@
 
 image:
   repository: ghcr.io/fr0g-66723067-io/syn4ps3
-  tag: v0.8.0
+  tag: v0.9.0
   pullPolicy: IfNotPresent
 
 sys:
@@ -27,8 +27,16 @@ sys:
   noLsm: false
   # BPF pin directory on bpffs
   pinDir: /sys/fs/bpf/syn4ps3_sys
-  # Model ConfigMap mounted at /etc/syn4ps3 (must contain sysModelKey)
-  modelConfigMap: syn4ps3-sys-model
+  # Model config mounted at /etc/syn4ps3.
+  model:
+    # When true and existingConfigMap is empty, the chart creates a default
+    # ConfigMap from the bundled calibrated model (zero-touch helm install).
+    createConfigMap: true
+    # Optional existing ConfigMap name for custom or signed SYNS models.
+    existingConfigMap: ""
+    key: v2_sys_model.json
+  # Deprecated: use sys.model.existingConfigMap. Kept as a fallback if set.
+  modelConfigMap: ""
   sysModelKey: v2_sys_model.json
   # Autopilot: automated canary/rollout guardrails
   autopilot:
@@ -51,6 +59,11 @@ sys:
     # Optional bearer/API key secret for the sink (secretName/key)
     tokenSecretName: ""
     tokenSecretKey: token
+    # Optional mTLS Secret mounted read-only at /etc/syn4ps3-sink-tls
+    tlsSecretName: ""
+    caKey: ca.crt
+    certKey: tls.crt
+    keyKey: tls.key
   metricsPort: 9110
   hostNetwork: true
   hostPID: true

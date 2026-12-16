@@ -62,3 +62,17 @@ sys component selector labels.
 app.kubernetes.io/name: {{ include "syn4ps3.sysName" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
+
+{{/*
+Model ConfigMap name: explicit existing ConfigMap > deprecated
+sys.modelConfigMap fallback > chart-managed default "<sysName>-model".
+*/}}
+{{- define "syn4ps3.modelConfigMapName" -}}
+{{- if .Values.sys.model.existingConfigMap -}}
+{{- .Values.sys.model.existingConfigMap -}}
+{{- else if .Values.sys.modelConfigMap -}}
+{{- .Values.sys.modelConfigMap -}}
+{{- else -}}
+{{- printf "%s-model" (include "syn4ps3.sysName" .) -}}
+{{- end -}}
+{{- end -}}

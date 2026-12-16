@@ -42,6 +42,33 @@ func TestNormalizePeerKey(t *testing.T) {
 	}
 }
 
+func TestResolvePIDExeInode(t *testing.T) {
+	if _, err := ResolvePIDExeInode(0); err == nil {
+		t.Fatalf("ResolvePIDExeInode(0) returned nil error")
+	}
+	key, err := ResolvePIDExeInode(uint32(os.Getpid()))
+	if err != nil {
+		t.Fatalf("ResolvePIDExeInode(self): %v", err)
+	}
+	if key.Ino == 0 {
+		t.Fatalf("ResolvePIDExeInode(self) returned zero inode: %+v", key)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable: %v", err)
+	}
+	want, err := ResolveBinaryInode(exe)
+	if err != nil {
+		t.Fatalf("ResolveBinaryInode(%s): %v", exe, err)
+	}
+	if key != want {
+		t.Fatalf("ResolvePIDExeInode(self)=%+v, ResolveBinaryInode(exe)=%+v", key, want)
+	}
+	if selfKey, serr := ResolveBinaryInode("/proc/self/exe"); serr != nil || selfKey != key {
+		t.Fatalf("ResolveBinaryInode(/proc/self/exe)=%+v err=%v, want %+v", selfKey, serr, key)
+	}
+}
+
 func TestSysStructSizes(t *testing.T) {
 	if SysProcStateSize != 208 {
 		t.Fatalf("SysProcStateSize = %d, want 208", SysProcStateSize)
@@ -70,6 +97,23 @@ func TestSysStructSizes(t *testing.T) {
 	if SysStatMax != 22 || SysStatFastFilterSkip != 20 || SysStatXDPPeerTaint != 21 {
 		t.Fatalf("unexpected sys stat constants: max=%d skip=%d taint=%d",
 			SysStatMax, SysStatFastFilterSkip, SysStatXDPPeerTaint)
+	}
+}
+
+func TestCgroupPolicyToBPFSetsActiveFlag(t *testing.T) {
+	raw := cgroupPolicyToBPF(SysCgroupPolicy{PolicyMask: 1, EnforceMode: SysEnforceLSM})
+	if raw.Flags&SysCGPolicyFlagActive == 0 {
+		t.Fatalf("Flags = %#x, want active bit %#x set", raw.Flags, SysCGPolicyFlagActive)
+	}
+	if raw.Flags != SysCGPolicyFlagActive {
+		t.Fatalf("Flags = %#x, want %#x", raw.Flags, SysCGPolicyFlagActive)
+	}
+	if raw.PolicyMask != 1 || raw.EnforceMode != SysEnforceLSM {
+		t.Fatalf("policy fields lost: %+v", raw)
+	}
+	withOther := cgroupPolicyToBPF(SysCgroupPolicy{Flags: 1 << 5})
+	if withOther.Flags != SysCGPolicyFlagActive|(1<<5) {
+		t.Fatalf("Flags = %#x, want %#x", withOther.Flags, SysCGPolicyFlagActive|(1<<5))
 	}
 }
 

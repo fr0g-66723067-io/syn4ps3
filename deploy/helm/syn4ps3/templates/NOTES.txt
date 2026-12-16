@@ -1,13 +1,17 @@
-syn4ps3 {{ .Chart.AppVersion }} has been installed in namespace {{ .Release.Namespace }}.
+syn4ps3 {{ .Chart.AppVersion }} has been installed in namespace {{ .Release.Namespace }} (zero-touch).
 
 Components:
   - DaemonSet: {{ include "syn4ps3.sysName" . }} (enforce={{ .Values.sys.enforce }}, alert-format={{ .Values.sys.alertFormat }})
   - Metrics:   headless Service {{ include "syn4ps3.sysName" . }}-metrics on port {{ .Values.sys.metricsPort }}
+  - Model:     ConfigMap {{ include "syn4ps3.modelConfigMapName" . }} (key {{ .Values.sys.model.key | default .Values.sys.sysModelKey | default "v2_sys_model.json" }})
 {{- if .Values.sys.k8sAuto }}
   - RBAC:      ClusterRole/ClusterRoleBinding with read-only pods access for --k8s-auto
 {{- end }}
 {{- if .Values.sys.autopilot.enabled }}
   - Autopilot: enabled (soak={{ .Values.sys.autopilot.soak }}, maxDenySpike={{ .Values.sys.autopilot.maxDenySpike }})
+{{- end }}
+{{- if .Values.sys.alertSink.tlsSecretName }}
+  - Alert sink mTLS: secret {{ .Values.sys.alertSink.tlsSecretName }} mounted at /etc/syn4ps3-sink-tls
 {{- end }}
 {{- if .Values.sys.signedModel.enabled }}
   - Signed model: enabled (pubkey secret {{ .Values.sys.signedModel.pubkeySecretName }}, minEpoch={{ .Values.sys.signedModel.minEpoch }})
@@ -16,8 +20,10 @@ Components:
 Check rollout:
   kubectl -n {{ .Release.Namespace }} rollout status ds/{{ include "syn4ps3.sysName" . }}
 
+Run the chart smoke test (healthz + metrics):
+  helm test {{ .Release.Name }} --namespace {{ .Release.Namespace }}
+
 Before enabling enforcement:
-  1. Ensure ConfigMap "{{ .Values.sys.modelConfigMap }}" exists with key "{{ .Values.sys.sysModelKey }}".
-  2. Validate telemetry, alerts, and dashboards in audit mode.
-  3. Set sys.enforce=lsm (with sys.scopeCgroup=/sys/fs/cgroup/kubepods.slice for container-only enforcement)
+  1. Validate telemetry, alerts, and dashboards in audit mode.
+  2. Set sys.enforce=lsm (with sys.scopeCgroup=/sys/fs/cgroup/kubepods.slice for container-only enforcement)
      and re-run helm upgrade.

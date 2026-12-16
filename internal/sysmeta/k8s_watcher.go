@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -22,6 +23,78 @@ const (
 	saCAPath               = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 )
 
+// Kubernetes pod annotation keys for per-cgroup policy reconciliation.
+const (
+	AnnotationModelSlot     = "syn4ps3.66723067.io/model-slot"
+	AnnotationEnforce       = "syn4ps3.66723067.io/enforce"
+	AnnotationConfThreshold = "syn4ps3.66723067.io/conf-threshold"
+	AnnotationPolicyMask    = "syn4ps3.66723067.io/policy-mask"
+)
+
+// PodPolicyAnnotation holds the parsed per-pod policy annotations applied to
+// every cgroup belonging to the pod.
+type PodPolicyAnnotation struct {
+	HasModelSlot     bool   `json:"has_model_slot,omitempty"`
+	ModelSlot        uint8  `json:"model_slot,omitempty"`
+	Enforce          string `json:"enforce,omitempty"`
+	HasConfThreshold bool   `json:"has_conf_threshold,omitempty"`
+	ConfThreshold    uint8  `json:"conf_threshold,omitempty"`
+	HasPolicyMask    bool   `json:"has_policy_mask,omitempty"`
+	PolicyMask       uint32 `json:"policy_mask,omitempty"`
+}
+
+// IsZero reports whether no policy annotation was populated.
+func (p PodPolicyAnnotation) IsZero() bool {
+	return !p.HasModelSlot && p.Enforce == "" && !p.HasConfThreshold && !p.HasPolicyMask
+}
+
+// ParsePodPolicyAnnotations parses the syn4ps3 policy annotations from a pod's
+// annotation map. Invalid or out-of-range values are ignored, and ok reports
+// whether at least one valid annotation was present.
+func ParsePodPolicyAnnotations(annotations map[string]string) (PodPolicyAnnotation, bool) {
+	var p PodPolicyAnnotation
+	valid := false
+	if raw, ok := annotations[AnnotationModelSlot]; ok {
+		if v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 8); err == nil && v <= 3 {
+			p.HasModelSlot = true
+			p.ModelSlot = uint8(v)
+			valid = true
+		}
+	}
+	if raw, ok := annotations[AnnotationEnforce]; ok {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
+		case "audit", "lsm", "signal-stop", "signal-kill":
+			p.Enforce = strings.ToLower(strings.TrimSpace(raw))
+			valid = true
+		}
+	}
+	if raw, ok := annotations[AnnotationConfThreshold]; ok {
+		if v, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 8); err == nil {
+			p.HasConfThreshold = true
+			p.ConfThreshold = uint8(v)
+			valid = true
+		}
+	}
+	if raw, ok := annotations[AnnotationPolicyMask]; ok {
+		if v, err := strconv.ParseUint(strings.TrimSpace(raw), 0, 32); err == nil {
+			p.HasPolicyMask = true
+			p.PolicyMask = uint32(v)
+			valid = true
+		}
+	}
+	return p, valid
+}
+
+// PodCgroupPolicyUpdate is the desired policy for one cgroup derived from its
+// owning pod's annotations.
+type PodCgroupPolicyUpdate struct {
+	CgroupID  uint64
+	Namespace string
+	PodName   string
+	PodUID    string
+	Policy    PodPolicyAnnotation
+}
+
 // K8sPodWatcherConfig configures a live in-cluster Kubernetes pod watcher.
 type K8sPodWatcherConfig struct {
 	APIServer    string
@@ -31,6 +104,7 @@ type K8sPodWatcherConfig struct {
 	PollInterval time.Duration
 	HTTPClient   *http.Client
 	Resolver     *Resolver
+	OnPolicySync func(active map[uint64]PodCgroupPolicyUpdate)
 }
 
 // K8sPodWatcher polls the Kubernetes API server for node-local pods and feeds
@@ -42,6 +116,7 @@ type K8sPodWatcher struct {
 	pollInterval time.Duration
 	client       *http.Client
 	resolver     *Resolver
+	onPolicySync func(active map[uint64]PodCgroupPolicyUpdate)
 }
 
 // NewK8sPodWatcher creates a watcher from explicit configuration.
@@ -80,6 +155,7 @@ func NewK8sPodWatcher(cfg K8sPodWatcherConfig) (*K8sPodWatcher, error) {
 		pollInterval: poll,
 		client:       client,
 		resolver:     cfg.Resolver,
+		onPolicySync: cfg.OnPolicySync,
 	}, nil
 }
 
@@ -112,12 +188,19 @@ func NewInClusterK8sPodWatcher(resolver *Resolver, nodeName string, pollInterval
 	})
 }
 
+// SetOnPolicySync registers a callback invoked after each SyncOnce with the
+// active per-cgroup policy annotations. It must be called before Start.
+func (w *K8sPodWatcher) SetOnPolicySync(fn func(active map[uint64]PodCgroupPolicyUpdate)) {
+	w.onPolicySync = fn
+}
+
 type k8sPodList struct {
 	Items []struct {
 		Metadata struct {
-			UID       string `json:"uid"`
-			Namespace string `json:"namespace"`
-			Name      string `json:"name"`
+			UID         string            `json:"uid"`
+			Namespace   string            `json:"namespace"`
+			Name        string            `json:"name"`
+			Annotations map[string]string `json:"annotations"`
 		} `json:"metadata"`
 		Spec struct {
 			Containers []struct {
@@ -174,14 +257,36 @@ func (w *K8sPodWatcher) SyncOnce(ctx context.Context) (int, error) {
 		if image == "" && len(item.Spec.Containers) > 0 {
 			image = item.Spec.Containers[0].Image
 		}
-		entries[uid] = PodMetaEntry{
+		entry := PodMetaEntry{
 			PodUID:    uid,
 			Namespace: item.Metadata.Namespace,
 			PodName:   item.Metadata.Name,
 			Image:     image,
 		}
+		if policy, ok := ParsePodPolicyAnnotations(item.Metadata.Annotations); ok {
+			entry.Policy = &policy
+		}
+		entries[uid] = entry
 	}
 	w.resolver.UpdatePodMeta(entries)
+	if w.onPolicySync != nil {
+		active := make(map[uint64]PodCgroupPolicyUpdate)
+		for uid, entry := range entries {
+			if entry.Policy == nil || entry.Policy.IsZero() {
+				continue
+			}
+			for _, id := range w.resolver.CgroupIDsForPodUID(uid) {
+				active[id] = PodCgroupPolicyUpdate{
+					CgroupID:  id,
+					Namespace: entry.Namespace,
+					PodName:   entry.PodName,
+					PodUID:    uid,
+					Policy:    *entry.Policy,
+				}
+			}
+		}
+		w.onPolicySync(active)
+	}
 	return len(entries), nil
 }
 
