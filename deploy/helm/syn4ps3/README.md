@@ -7,8 +7,7 @@ v2 model verification.
 
 ## Install (zero-touch, audit-first)
 
-The chart bundles the calibrated `v2_sys_model.json` and creates the model
-ConfigMap automatically, so no prerequisite steps are required:
+The chart bundles the calibrated Slot 0 (`v2_sys_model.json`), Slot 1 (`v2_sys_model_jit.json`), and Slot 2 (`v2_sys_model_strict.json`) models and creates the model ConfigMap automatically, so zero-touch `helm install` and GitOps `syn4ps3.66723067.io/model-slot` routing work out of the box:
 
 ```bash
 helm install syn4ps3 deploy/helm/syn4ps3 \
@@ -73,7 +72,14 @@ Notes:
   `sys.signedModel.pubkeySecretName=<secret>` (secret key `sys-model.pub`),
   and `sys.signedModel.minEpoch=<N>` (fail-closed Ed25519 `"SYNS"` v2 envelope).
 - Autopilot: `--set sys.autopilot.enabled=true --set sys.autopilot.soak=24h
-  --set sys.autopilot.maxDenySpike=5`.
+  --set sys.autopilot.maxDenySpike=5` (per-cgroup deny isolation; persists
+  state to `sys.autopilot.stateFile`, default `/var/lib/syn4ps3/autopilot/state.json`,
+  so soak timers and promoted cgroups survive DaemonSet restarts; skips pods
+  carrying explicit GitOps `syn4ps3.66723067.io/*` annotations).
+- Multi-model slots: `sys.model.bundleExtraSlots=true` (default) mounts Slot 1
+  (`v2_sys_model_jit.json`) and Slot 2 (`v2_sys_model_strict.json`); supply
+  custom slots from your own ConfigMap via `sys.model.extraSlots`
+  (`[{id: 1, key: slot1.syns}, ...]`).
 - Alert sink (Elastic bulk): `--set sys.alertSink.url=https://es:9200
   --set sys.alertSink.format=elastic-bulk
   --set sys.alertSink.indexName=syn4ps3-sys-alerts` (spools under

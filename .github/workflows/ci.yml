@@ -46,6 +46,7 @@ jobs:
           python3 -W error -m unittest -v tools/test_syn4ps3_client.py
           go run ./examples/02-adaptive-controller
           go run ./examples/03-mcp-edge-swarm
+          go run ./examples/05-kernel-event-guard --weights testdata/v2_sys_model.json
 
       - name: Helm chart lint, template, and CLI flag parity
         run: |
@@ -67,6 +68,7 @@ jobs:
             --set sys.autopilot.enabled=true \
             --set sys.signedModel.enabled=true \
             --set sys.signedModel.pubkeySecretName=sys-model-pub \
+            --set sys.signedModel.pubkeyKey=custom-sys.pub \
             --set sys.alertSink.url=https://es:9200 \
             --set sys.alertSink.tlsSecretName=sys-sink-tls \
             --set sys.alertSink.tokenSecretName=sys-sink-token
@@ -78,6 +80,7 @@ jobs:
             --set sys.autopilot.enabled=true \
             --set sys.signedModel.enabled=true \
             --set sys.signedModel.pubkeySecretName=sys-model-pub \
+            --set sys.signedModel.pubkeyKey=custom-sys.pub \
             --set sys.alertSink.url=https://es:9200 \
             --set sys.alertSink.tlsSecretName=sys-sink-tls \
             --set sys.alertSink.tokenSecretName=sys-sink-token \
@@ -104,20 +107,31 @@ jobs:
                           continue
                       if doc.get("kind") != "DaemonSet":
                           continue
-                      for c in doc["spec"]["template"]["spec"]["containers"]:
+                      pod_spec = doc["spec"]["template"]["spec"]
+                      for c in pod_spec["containers"]:
                           if c.get("name") != "syn4ps3-sys":
                               continue
-                          for arg in c.get("args", []):
+                          args = c.get("args", [])
+                          for arg in args:
                               if isinstance(arg, str) and arg.startswith("--"):
                                   rendered.add(arg.split("=", 1)[0].lstrip("-"))
+                          if "--sys-model-pubkey" in args:
+                              idx = args.index("--sys-model-pubkey")
+                              arg_path = args[idx + 1]
+                              want_item = arg_path.rsplit("/", 1)[-1]
+                              vols = {v["name"]: v for v in pod_spec.get("volumes", [])}
+                              items = vols["sys-model-pubkey"]["secret"]["items"]
+                              assert items[0]["path"] == want_item, (
+                                  f"pubkey secret path {items[0]['path']!r} != arg basename {want_item!r}"
+                              )
 
-          pending_wave2 = {"alert-sink-ca", "alert-sink-cert", "alert-sink-key"}
-          unknown = sorted(f for f in rendered if f not in known and f not in pending_wave2)
+          unknown = sorted(f for f in rendered if f not in known)
           if unknown:
               sys.exit(f"rendered Helm flags missing from sys-serve --help: {unknown}")
-          missing_pending = sorted(pending_wave2 - rendered)
-          if missing_pending:
-              sys.exit(f"expected Wave 2 mTLS flags not rendered by Helm chart: {missing_pending}")
+          required_toggles = {"alert-sink-ca", "alert-sink-cert", "alert-sink-key", "autopilot-state-file", "model-slot"}
+          missing_toggles = sorted(required_toggles - rendered)
+          if missing_toggles:
+              sys.exit(f"expected rendered Helm flags missing: {missing_toggles}")
           print(f"helm flag parity ok ({len(rendered)} rendered flags, {len(known)} sys-serve flags)")
           PY
 

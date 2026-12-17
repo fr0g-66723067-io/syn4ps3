@@ -10,4 +10,10 @@ metadata:
 data:
   {{ .Values.sys.model.key }}: |-
 {{ .Files.Get "files/v2_sys_model.json" | nindent 4 }}
+  {{- if and .Values.sys.model.bundleExtraSlots (not .Values.sys.model.extraSlots) }}
+  v2_sys_model_jit.json: |-
+{{ .Files.Get "files/v2_sys_model_jit.json" | nindent 4 }}
+  v2_sys_model_strict.json: |-
+{{ .Files.Get "files/v2_sys_model_strict.json" | nindent 4 }}
+  {{- end }}
 {{- end -}}
