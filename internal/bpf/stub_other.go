@@ -149,7 +149,8 @@ func ResolvePIDExeInode(pid uint32) (SysInodeKey, error) { return SysInodeKey{},
 
 func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) { return nil, ErrLinuxOnly }
 
-func (r *SysRunner) LSMAttached() bool { return false }
+func (r *SysRunner) LSMAttached() bool    { return false }
+func (r *SysRunner) FentryAttached() bool { return false }
 func (r *SysRunner) Stats() (SysStats, error) {
 	return SysStats{}, ErrLinuxOnly
 }

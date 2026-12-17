@@ -5,6 +5,7 @@ package bpf
 import (
 	"net/netip"
 	"os"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -136,6 +137,9 @@ func TestVerifySysAll(t *testing.T) {
 			continue
 		}
 		if !p.VerifiedInKernel {
+			if !HasBPFLSM() && strings.HasPrefix(p.Name, "sys_lsm_") {
+				continue
+			}
 			t.Fatalf("program %s not verified in kernel", p.Name)
 		}
 		if p.StackDepthBytes > 512 {

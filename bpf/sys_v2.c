@@ -1324,7 +1324,7 @@ int SYS_BPF_PROG(sys_fentry_commit_creds, struct cred *new) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_mprotect")
-int sys_tp_mprotect(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_mprotect(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_MPROTECT);
     if (!ps)
         return 0;
@@ -1340,7 +1340,7 @@ int sys_tp_mprotect(struct trace_event_raw_sys_enter *ctx) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_memfd_create")
-int sys_tp_memfd_create(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_memfd_create(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_MEMFD);
     if (!ps)
         return 0;
@@ -1352,7 +1352,7 @@ int sys_tp_memfd_create(struct trace_event_raw_sys_enter *ctx) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_ptrace")
-int sys_tp_ptrace(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_ptrace(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_PTRACE);
     if (!ps)
         return 0;
@@ -1364,7 +1364,7 @@ int sys_tp_ptrace(struct trace_event_raw_sys_enter *ctx) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_unshare")
-int sys_tp_unshare(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_unshare(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_NS);
     if (!ps)
         return 0;
@@ -1376,7 +1376,7 @@ int sys_tp_unshare(struct trace_event_raw_sys_enter *ctx) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_bpf")
-int sys_tp_bpf(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_bpf(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_BPF);
     if (!ps)
         return 0;
@@ -1388,7 +1388,7 @@ int sys_tp_bpf(struct trace_event_raw_sys_enter *ctx) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_userfaultfd")
-int sys_tp_userfaultfd(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_userfaultfd(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_EXPLOIT_PRIM);
     if (!ps)
         return 0;
@@ -1399,7 +1399,7 @@ int sys_tp_userfaultfd(struct trace_event_raw_sys_enter *ctx) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_setns")
-int sys_tp_setns(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_setns(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_NS);
     if (!ps)
         return 0;
@@ -1411,7 +1411,7 @@ int sys_tp_setns(struct trace_event_raw_sys_enter *ctx) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_io_uring_setup")
-int sys_tp_io_uring(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_io_uring(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_EXPLOIT_PRIM);
     if (!ps)
         return 0;
@@ -1422,10 +1422,12 @@ int sys_tp_io_uring(struct trace_event_raw_sys_enter *ctx) {
 }
 
 SEC("tracepoint/io_uring/io_uring_submit_req")
-int sys_tp_io_uring_submit(void *ctx) {
-    /* opcode sits at offset 32 of trace_event_raw_io_uring_submit_req. */
-    const __u8 *raw = (const __u8 *)ctx;
-    __u8 op = raw[32];
+int sys_tp_io_uring_submit(struct trace_event_raw_io_uring_submit_req *ctx) {
+    __u8 op = 0;
+    /* BPF_FIELD_EXISTS = 2: CO-RE relocates opcode across mainline and PREEMPT_LAZY kernels. */
+    if (!__builtin_preserve_field_info(ctx->opcode, 2))
+        return 0;
+    op = ctx->opcode;
     if (op != 16 && op != 18 && op != 28 && op != 45 && op != 46)
         return 0;
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_EXPLOIT_PRIM);
@@ -1440,7 +1442,7 @@ int sys_tp_io_uring_submit(void *ctx) {
 }
 
 SEC("tracepoint/syscalls/sys_enter_process_vm_writev")
-int sys_tp_process_vm_writev(struct trace_event_raw_sys_enter *ctx) {
+int sys_tp_process_vm_writev(struct syscall_trace_enter *ctx) {
     struct sys_proc_state *ps = sys_begin_tp(SYS_HOOK_PTRACE);
     if (!ps)
         return 0;
