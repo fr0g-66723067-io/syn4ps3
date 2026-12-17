@@ -34,6 +34,8 @@ type Snapshot struct {
 	SysAutopilotPromotions uint64
 	// SysAutopilotReversions is the cumulative count of autopilot LSM->audit reversions.
 	SysAutopilotReversions uint64
+	// SysK8sSyncErrors is the cumulative count of failed --k8s-auto pod sync attempts.
+	SysK8sSyncErrors uint64
 }
 
 // Server serves Prometheus text exposition format (0.0.4) at /metrics and health at /healthz.
@@ -251,6 +253,7 @@ func WritePrometheus(w io.Writer, snap Snapshot) {
 		writeCounter("syn4ps3_sys_sink_errors_total", "Sys alert sink delivery errors", snap.SysSinkErrors)
 		writeCounter("syn4ps3_sys_autopilot_promotions_total", "Cgroups automatically promoted from audit to LSM by autopilot", snap.SysAutopilotPromotions)
 		writeCounter("syn4ps3_sys_autopilot_reversions_total", "Cgroups automatically reverted from LSM to audit by autopilot", snap.SysAutopilotReversions)
+		writeCounter("syn4ps3_sys_k8s_sync_errors_total", "Failed Kubernetes API pod sync attempts under --k8s-auto", snap.SysK8sSyncErrors)
 
 		lsm := 0
 		if s.LSMAttached {

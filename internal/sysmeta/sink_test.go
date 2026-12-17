@@ -539,3 +539,148 @@ func TestAlertSinkSpoolMaxBytesCap(t *testing.T) {
 		t.Fatalf("expected at least one delivery attempt")
 	}
 }
+
+func TestAlertSinkMTLSClientCertHotReload(t *testing.T) {
+	dir := t.TempDir()
+
+	newKey := func() *ecdsa.PrivateKey {
+		t.Helper()
+		k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		return k
+	}
+	writePEM := func(path, blockType string, der []byte) {
+		t.Helper()
+		data := pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der})
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	writeKey := func(path string, k *ecdsa.PrivateKey) {
+		t.Helper()
+		der, err := x509.MarshalECPrivateKey(k)
+		if err != nil {
+			t.Fatalf("marshal key: %v", err)
+		}
+		writePEM(path, "EC PRIVATE KEY", der)
+	}
+
+	caKey := newKey()
+	caTmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca-reload"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create CA: %v", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatalf("parse CA: %v", err)
+	}
+	caFile := filepath.Join(dir, "ca.pem")
+	writePEM(caFile, "CERTIFICATE", caDER)
+	caPool := x509.NewCertPool()
+	caPool.AddCert(caCert)
+
+	serverKey := newKey()
+	serverTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	serverDER, err := x509.CreateCertificate(rand.Reader, serverTmpl, caCert, &serverKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatalf("create server cert: %v", err)
+	}
+	serverCert := tls.Certificate{Certificate: [][]byte{serverDER}, PrivateKey: serverKey}
+
+	issueClient := func(serial int64, cn, certPath, keyPath string) {
+		t.Helper()
+		k := newKey()
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(serial),
+			Subject:      pkix.Name{CommonName: cn},
+			NotBefore:    time.Now().Add(-time.Hour),
+			NotAfter:     time.Now().Add(time.Hour),
+			KeyUsage:     x509.KeyUsageDigitalSignature,
+			ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &k.PublicKey, caKey)
+		if err != nil {
+			t.Fatalf("create client %s: %v", cn, err)
+		}
+		writePEM(certPath, "CERTIFICATE", der)
+		writeKey(keyPath, k)
+	}
+
+	clientCertFile := filepath.Join(dir, "client.pem")
+	clientKeyFile := filepath.Join(dir, "client-key.pem")
+	issueClient(3, "client-v1", clientCertFile, clientKeyFile)
+
+	var mu sync.Mutex
+	var seenCNs []string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.TLS != nil && len(r.TLS.PeerCertificates) > 0 {
+			mu.Lock()
+			seenCNs = append(seenCNs, r.TLS.PeerCertificates[0].Subject.CommonName)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{
+		Certificates: []tls.Certificate{serverCert},
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+		ClientCAs:    caPool,
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	sink, err := NewAlertSink(AlertSinkConfig{
+		URL:            srv.URL,
+		Format:         "webhook",
+		CACertFile:     caFile,
+		ClientCertFile: clientCertFile,
+		ClientKeyFile:  clientKeyFile,
+		FlushInterval:  10 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewAlertSink: %v", err)
+	}
+	sink.Start(context.Background())
+	defer sink.Close()
+
+	sink.Enqueue([]byte(`{"event":"before-rotation"}`))
+	waitFor(t, 3*time.Second, func() bool { return sink.Stats().Delivered == 1 }, "first mTLS delivery")
+
+	// Rotate client cert on disk with bumped mtime and trigger ReloadTLS.
+	issueClient(4, "client-v2", clientCertFile, clientKeyFile)
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(clientCertFile, future, future)
+	_ = os.Chtimes(clientKeyFile, future, future)
+	if err := sink.ReloadTLS(); err != nil {
+		t.Fatalf("ReloadTLS: %v", err)
+	}
+
+	sink.Enqueue([]byte(`{"event":"after-rotation"}`))
+	waitFor(t, 3*time.Second, func() bool { return sink.Stats().Delivered == 2 }, "post-rotation mTLS delivery")
+
+	mu.Lock()
+	got := append([]string(nil), seenCNs...)
+	mu.Unlock()
+	if len(got) < 2 || got[0] != "client-v1" || got[len(got)-1] != "client-v2" {
+		t.Fatalf("observed mTLS client CNs = %v, want client-v1 -> client-v2", got)
+	}
+}

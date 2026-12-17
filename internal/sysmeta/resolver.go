@@ -34,11 +34,30 @@ type WorkloadMeta struct {
 
 // PodMetaEntry maps a pod UID to its Kubernetes namespace and name.
 type PodMetaEntry struct {
-	PodUID    string               `json:"pod_uid"`
-	Namespace string               `json:"namespace"`
-	PodName   string               `json:"pod_name"`
-	Image     string               `json:"image,omitempty"`
-	Policy    *PodPolicyAnnotation `json:"policy,omitempty"`
+	PodUID          string               `json:"pod_uid"`
+	Namespace       string               `json:"namespace"`
+	PodName         string               `json:"pod_name"`
+	Image           string               `json:"image,omitempty"`
+	ContainerImages map[string]string    `json:"container_images,omitempty"`
+	Policy          *PodPolicyAnnotation `json:"policy,omitempty"`
+}
+
+func resolveContainerImage(entry PodMetaEntry, containerID string) string {
+	if containerID != "" && len(entry.ContainerImages) > 0 {
+		if img, ok := entry.ContainerImages[containerID]; ok && img != "" {
+			return img
+		}
+		// Some runtimes/cgroup paths use a shortened or prefixed container ID.
+		for cid, img := range entry.ContainerImages {
+			if img == "" || cid == "" {
+				continue
+			}
+			if strings.HasPrefix(cid, containerID) || strings.HasPrefix(containerID, cid) {
+				return img
+			}
+		}
+	}
+	return entry.Image
 }
 
 // normalizePodUID converts systemd-escaped pod UIDs (underscores) to canonical
@@ -339,8 +358,8 @@ func (r *Resolver) enrich(meta WorkloadMeta) WorkloadMeta {
 		if meta.PodName == "" {
 			meta.PodName = entry.PodName
 		}
-		if entry.Image != "" {
-			meta.Image = entry.Image
+		if img := resolveContainerImage(entry, meta.ContainerID); img != "" {
+			meta.Image = img
 		}
 		meta.Policy = entry.Policy
 	}
@@ -383,8 +402,8 @@ func (r *Resolver) UpdatePodMeta(entries map[string]PodMetaEntry) {
 		if entry.PodName != "" {
 			meta.PodName = entry.PodName
 		}
-		if entry.Image != "" {
-			meta.Image = entry.Image
+		if img := resolveContainerImage(entry, meta.ContainerID); img != "" {
+			meta.Image = img
 		}
 		meta.Policy = entry.Policy
 		r.cache[id] = meta

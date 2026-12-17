@@ -443,3 +443,169 @@ func TestResolverCgroupIDsForPodUID(t *testing.T) {
 		t.Fatalf("CgroupIDsForPodUID(unknown) = %v, want empty", ids)
 	}
 }
+
+func TestK8sPodWatcherTokenRotationOn401AndMtime(t *testing.T) {
+	dir := t.TempDir()
+	tokFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokFile, []byte("tok-v1\n"), 0o600); err != nil {
+		t.Fatalf("write tok-v1: %v", err)
+	}
+
+	var requiredTok atomic.Value
+	requiredTok.Store("tok-v1")
+	var lastAuth atomic.Value
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		lastAuth.Store(auth)
+		want := "Bearer " + requiredTok.Load().(string)
+		if auth != want {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte("token expired"))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+
+	r := NewResolver(t.TempDir(), "", time.Minute)
+	var errCount atomic.Int32
+	w, err := NewK8sPodWatcher(K8sPodWatcherConfig{
+		APIServer: srv.URL,
+		TokenPath: tokFile,
+		CACertPEM: caPEM,
+		NodeName:  "node-a",
+		Resolver:  r,
+		OnSyncError: func(error) {
+			errCount.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewK8sPodWatcher: %v", err)
+	}
+
+	// Initial sync succeeds with tok-v1.
+	if _, err := w.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce v1: %v", err)
+	}
+	if w.SyncErrors() != 0 {
+		t.Fatalf("SyncErrors = %d, want 0", w.SyncErrors())
+	}
+
+	// Rotate token on disk AND expire tok-v1 on API server; keep mtime identical
+	// to verify the 401 retry path even within the same filesystem timestamp tick.
+	oldInfo, err := os.Stat(tokFile)
+	if err != nil {
+		t.Fatalf("stat tok: %v", err)
+	}
+	if err := os.WriteFile(tokFile, []byte("tok-v2\n"), 0o600); err != nil {
+		t.Fatalf("write tok-v2: %v", err)
+	}
+	_ = os.Chtimes(tokFile, oldInfo.ModTime(), oldInfo.ModTime())
+	requiredTok.Store("tok-v2")
+
+	if _, err := w.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce after 401 token rotation: %v", err)
+	}
+	if got := lastAuth.Load().(string); got != "Bearer tok-v2" {
+		t.Fatalf("last Authorization = %q, want Bearer tok-v2", got)
+	}
+	if w.SyncErrors() != 0 {
+		t.Fatalf("SyncErrors after transparent 401 retry = %d, want 0", w.SyncErrors())
+	}
+
+	// Rotate again with bumped mtime: watcher picks up tok-v3 proactively.
+	if err := os.WriteFile(tokFile, []byte("tok-v3\n"), 0o600); err != nil {
+		t.Fatalf("write tok-v3: %v", err)
+	}
+	future := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(tokFile, future, future)
+	requiredTok.Store("tok-v3")
+	if _, err := w.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce after mtime rotation: %v", err)
+	}
+	if got := lastAuth.Load().(string); got != "Bearer tok-v3" {
+		t.Fatalf("last Authorization = %q, want Bearer tok-v3", got)
+	}
+
+	// If token is invalid even after reload, SyncOnce returns error and bumps SyncErrors.
+	requiredTok.Store("tok-unrotated")
+	if _, err := w.SyncOnce(context.Background()); err == nil {
+		t.Fatal("expected error when rotated token still unauthorized")
+	}
+	if w.SyncErrors() != 1 {
+		t.Fatalf("SyncErrors = %d, want 1", w.SyncErrors())
+	}
+}
+
+func TestK8sPodWatcherMultiContainerImages(t *testing.T) {
+	const uid = "33333333-4444-5555-6666-777777777777"
+	const appCID = "aaaa1111bbbb2222cccc3333dddd4444"
+	const sidecarCID = "eeee5555ffff66660000777788889999"
+	const initCID = "11112222333344445555666677778888"
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"items": []map[string]any{
+				{
+					"metadata": map[string]any{"uid": uid, "namespace": "prod", "name": "mesh-pod"},
+					"spec": map[string]any{"containers": []map[string]any{
+						{"image": "app:v1"},
+						{"image": "envoy:v1"},
+					}},
+					"status": map[string]any{
+						"containerStatuses": []map[string]any{
+							{"containerID": "containerd://" + appCID, "image": "ghcr.io/org/app:v1"},
+							{"containerID": "containerd://" + sidecarCID, "image": "docker.io/envoyproxy/envoy:v1.31"},
+						},
+						"initContainerStatuses": []map[string]any{
+							{"containerID": "cri-o://" + initCID, "image": "busybox:1.36"},
+						},
+					},
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+
+	r := NewResolver(t.TempDir(), "", time.Minute)
+	r.cache[101] = WorkloadMeta{CgroupID: 101, PodUID: uid, ContainerID: appCID}
+	r.cache[102] = WorkloadMeta{CgroupID: 102, PodUID: uid, ContainerID: sidecarCID}
+	r.cache[103] = WorkloadMeta{CgroupID: 103, PodUID: uid, ContainerID: initCID}
+	r.cache[104] = WorkloadMeta{CgroupID: 104, PodUID: uid} // pod-level cgroup falls back to primary image
+
+	w, err := NewK8sPodWatcher(K8sPodWatcherConfig{
+		APIServer: srv.URL,
+		Token:     "tok",
+		CACertPEM: caPEM,
+		Resolver:  r,
+	})
+	if err != nil {
+		t.Fatalf("NewK8sPodWatcher: %v", err)
+	}
+	if _, err := w.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("SyncOnce: %v", err)
+	}
+
+	checks := []struct {
+		cgID      uint64
+		wantImage string
+	}{
+		{101, "ghcr.io/org/app:v1"},
+		{102, "docker.io/envoyproxy/envoy:v1.31"},
+		{103, "busybox:1.36"},
+		{104, "ghcr.io/org/app:v1"},
+	}
+	for _, tc := range checks {
+		m, ok := r.Resolve(tc.cgID)
+		if !ok {
+			t.Fatalf("Resolve(%d) missed", tc.cgID)
+		}
+		if m.Image != tc.wantImage {
+			t.Errorf("cgroup %d image = %q, want %q", tc.cgID, m.Image, tc.wantImage)
+		}
+	}
+}

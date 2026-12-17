@@ -982,7 +982,8 @@ func cmdSysServe(args []string) error {
 	k8sAuto := fs.Bool("k8s-auto", false, "automatically poll in-cluster Kubernetes pod metadata into the resolver")
 	autopilotFlag := fs.Bool("autopilot", false, "enable staged per-cgroup audit->LSM promotion autopilot")
 	autopilotSoak := fs.Duration("autopilot-soak", 24*time.Hour, "clean soak duration before promoting a cgroup to LSM")
-	autopilotMaxDeny := fs.Uint64("autopilot-max-deny", 5, "LSM deny delta that triggers automatic revert to audit")
+	autopilotMaxDeny := fs.Uint64("autopilot-max-deny", 5, "per-cgroup LSM deny delta that triggers automatic revert to audit")
+	autopilotStateFile := fs.String("autopilot-state-file", "", "optional JSON file persisting autopilot soak/promoted/reverted state across restarts")
 	alertSinkURL := fs.String("alert-sink-url", "", "optional HTTP/HTTPS endpoint for durable non-blocking alert delivery")
 	alertSinkFormat := fs.String("alert-sink-format", "webhook", "alert sink wire format: webhook, elastic-bulk, or otlp")
 	alertSinkIndex := fs.String("alert-sink-index", "syn4ps3-sys-alerts", "Elastic index name for --alert-sink-format elastic-bulk")
@@ -1160,11 +1161,25 @@ func cmdSysServe(args []string) error {
 			node = "localhost"
 		}
 	}
+	var (
+		policyMu        sync.Mutex
+		managedPolicies = make(map[uint64]synbpf.SysCgroupPolicy)
+	)
+	isGitOpsManaged := func(cgID uint64) bool {
+		policyMu.Lock()
+		_, ok := managedPolicies[cgID]
+		policyMu.Unlock()
+		return ok
+	}
+
 	var ap *sysmeta.Autopilot
 	if *autopilotFlag {
 		ap = sysmeta.NewAutopilot(sysmeta.AutopilotConfig{
-			SoakWindow:   *autopilotSoak,
-			MaxDenySpike: *autopilotMaxDeny,
+			SoakWindow:      *autopilotSoak,
+			MaxDenySpike:    *autopilotMaxDeny,
+			PerCgroupDenies: true,
+			StatePath:       strings.TrimSpace(*autopilotStateFile),
+			IsManagedCgroup: isGitOpsManaged,
 			OnPromoteInodes: func(cgroupID uint64, binaries []string, inodes []sysmeta.AutopilotInodeRef) error {
 				for _, ref := range inodes {
 					if ref.Ino == 0 {
@@ -1211,6 +1226,22 @@ func cmdSysServe(args []string) error {
 				return nil
 			},
 		})
+		if err := ap.LoadState(); err != nil {
+			fmt.Fprintf(os.Stderr, "autopilot load state warning: %v\n", err)
+		} else {
+			reapplied, rerrs := ap.ReapplyPromoted()
+			if len(reapplied) > 0 {
+				fmt.Fprintf(os.Stderr, "autopilot restored %d promoted cgroup(s) from %s\n", len(reapplied), strings.TrimSpace(*autopilotStateFile))
+			}
+			for _, rerr := range rerrs {
+				fmt.Fprintf(os.Stderr, "autopilot restore warning: %v\n", rerr)
+			}
+		}
+		defer func() {
+			if serr := ap.SaveState(); serr != nil {
+				fmt.Fprintf(os.Stderr, "autopilot save state warning: %v\n", serr)
+			}
+		}()
 		tickInterval := *autopilotSoak / 4
 		if tickInterval > time.Second {
 			tickInterval = time.Second
@@ -1226,52 +1257,28 @@ func cmdSysServe(args []string) error {
 				case <-ctx.Done():
 					return
 				case now := <-ticker.C:
-					st, serr := runner.Stats()
-					if serr != nil {
-						continue
-					}
-					ap.Tick(now, st.LSMDeny)
+					ap.Tick(now, 0)
 				}
 			}
 		}()
 	}
-	exporter := (*metrics.Server)(nil)
-	if *metricsListen != "" {
-		msrv, err := metrics.Start(ctx, *metricsListen, func() (metrics.Snapshot, error) {
-			st, err := runner.Stats()
-			if err != nil {
-				return metrics.Snapshot{}, err
-			}
-			snap := metrics.Snapshot{Node: node, Mode: "sys-" + enforceStr, Sys: &st}
-			if sink != nil {
-				ss := sink.Stats()
-				snap.SysSinkDelivered = ss.Delivered
-				snap.SysSinkSpooled = ss.Spooled
-				snap.SysSinkErrors = ss.Errors
-			}
-			if ap != nil {
-				snap.SysAutopilotPromotions = ap.Promotions()
-				snap.SysAutopilotReversions = ap.Reversions()
-			}
-			return snap, nil
-		})
-		if err != nil {
-			return err
-		}
-		defer msrv.Close()
-		exporter = msrv
-		exporter.SetSysModelSHA256(modelSHA)
-		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
-	}
 
 	resolver := sysmeta.NewResolver(*cgroupRoot, *k8sPodMeta, 5*time.Second)
+	var k8sWatcher *sysmeta.K8sPodWatcher
 	if *k8sAuto {
 		watcher, werr := sysmeta.NewInClusterK8sPodWatcher(resolver, node, 15*time.Second)
 		if werr != nil {
 			fmt.Fprintf(os.Stderr, "k8s-auto warning: in-cluster pod watcher disabled: %v\n", werr)
 		} else {
-			var policyMu sync.Mutex
-			managedPolicies := make(map[uint64]synbpf.SysCgroupPolicy)
+			k8sWatcher = watcher
+			var lastSyncErr string
+			watcher.SetOnSyncError(func(err error) {
+				msg := err.Error()
+				if msg != lastSyncErr {
+					lastSyncErr = msg
+					fmt.Fprintf(os.Stderr, "k8s-auto sync error: %v\n", err)
+				}
+			})
 			basePolicy := synbpf.SysCgroupPolicy{
 				ModelID:       0,
 				EnforceMode:   mode,
@@ -1312,6 +1319,38 @@ func cmdSysServe(args []string) error {
 			})
 			go watcher.Start(ctx)
 		}
+	}
+
+	exporter := (*metrics.Server)(nil)
+	if *metricsListen != "" {
+		msrv, err := metrics.Start(ctx, *metricsListen, func() (metrics.Snapshot, error) {
+			st, err := runner.Stats()
+			if err != nil {
+				return metrics.Snapshot{}, err
+			}
+			snap := metrics.Snapshot{Node: node, Mode: "sys-" + enforceStr, Sys: &st}
+			if sink != nil {
+				ss := sink.Stats()
+				snap.SysSinkDelivered = ss.Delivered
+				snap.SysSinkSpooled = ss.Spooled
+				snap.SysSinkErrors = ss.Errors
+			}
+			if ap != nil {
+				snap.SysAutopilotPromotions = ap.Promotions()
+				snap.SysAutopilotReversions = ap.Reversions()
+			}
+			if k8sWatcher != nil {
+				snap.SysK8sSyncErrors = k8sWatcher.SyncErrors()
+			}
+			return snap, nil
+		})
+		if err != nil {
+			return err
+		}
+		defer msrv.Close()
+		exporter = msrv
+		exporter.SetSysModelSHA256(modelSHA)
+		fmt.Printf("syn4ps3 Prometheus metrics listening on http://%s/metrics\n", msrv.Addr())
 	}
 
 	fmt.Printf("syn4ps3 sys tracer attached enforce=%s lsm=%v policy_mask=0x%x conf_th=%d stride=%d scope_cgroup=%d allow_pids=%d allow_cgroups=%d allow_comms=%d allow_inodes=%d pin_dir=%s fast_filter=%v model_sha256=%s model_signed=%v model_epoch=%d model_slots=%d alert_format=%s lineage=%v k8s_auto=%v autopilot=%v alert_sink=%v\n",
@@ -1410,22 +1449,42 @@ func cmdSysServe(args []string) error {
 	watchReloadSignal(ctx, func() {
 		m, sha, _, _, merr := loadSysModelFile(*weights, *sysModelPubkey, *minEpoch)
 		if merr != nil {
-			fmt.Fprintf(os.Stderr, "SIGHUP sys model reload failed: %v\n", merr)
-			return
-		}
-		if slot, serr := runner.HotSwapModel(0, m); serr != nil {
-			fmt.Fprintf(os.Stderr, "SIGHUP sys model hot-swap failed: %v\n", serr)
+			fmt.Fprintf(os.Stderr, "SIGHUP sys model_id=0 reload failed: %v\n", merr)
+		} else if slot, serr := runner.HotSwapModel(0, m); serr != nil {
+			fmt.Fprintf(os.Stderr, "SIGHUP sys model_id=0 hot-swap failed: %v\n", serr)
 		} else {
 			if exporter != nil {
 				exporter.SetSysModelSHA256(sha)
 			}
 			fmt.Fprintf(os.Stderr, "SIGHUP: hot-swapped sys model_id=0 from %s (active_slot=%d model_sha256=%s)\n", *weights, slot, sha)
 		}
+		for _, spec := range slots {
+			sm, ssha, _, _, serr := loadSysModelFile(spec.path, *sysModelPubkey, *minEpoch)
+			if serr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP sys model_id=%d reload failed: %v\n", spec.id, serr)
+				continue
+			}
+			if slot, herr := runner.HotSwapModel(spec.id, sm); herr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP sys model_id=%d hot-swap failed: %v\n", spec.id, herr)
+			} else {
+				fmt.Fprintf(os.Stderr, "SIGHUP: hot-swapped sys model_id=%d from %s (active_slot=%d model_sha256=%s)\n", spec.id, spec.path, slot, ssha)
+			}
+		}
+		if sink != nil {
+			if terr := sink.ReloadTLS(); terr != nil {
+				fmt.Fprintf(os.Stderr, "SIGHUP alert sink TLS reload failed: %v\n", terr)
+			} else {
+				fmt.Fprintf(os.Stderr, "SIGHUP: reloaded alert sink TLS configuration\n")
+			}
+		}
 	})
 
 	var lastTighten time.Time
 	return runner.WatchEvents(ctx, func(ev synbpf.SysEvent) bool {
 		if ap != nil && ev.CgroupID != 0 {
+			if ev.Action == synbpf.SysActLSMDeny {
+				ap.RecordLSMDeny(ev.CgroupID)
+			}
 			exePath := ""
 			var key synbpf.SysInodeKey
 			if ev.PredClass == 0 {

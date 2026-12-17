@@ -1,6 +1,11 @@
 package sysmeta
 
 import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -33,7 +38,21 @@ type AutopilotConfig struct {
 	SoakWindow                  time.Duration
 	MaxDenySpike                uint64
 	MaxAllowedBinariesPerCgroup int
-	OnPromote                   func(cgroupID uint64, binaries []string) error
+	// PerCgroupDenies switches revert accounting from the node-global
+	// currentLSMDeny argument to per-cgroup counters updated via RecordLSMDeny.
+	// This isolates revert blast radius so a deny spike in one pod does not
+	// revert other promoted cgroups on the node.
+	PerCgroupDenies bool
+	// StatePath is an optional JSON file path where autopilot state (soak
+	// timers, observed binaries/inodes, promoted/reverted states) is persisted
+	// across daemon restarts.
+	StatePath string
+	// IsManagedCgroup, when non-nil, reports whether a cgroup is currently
+	// owned by an external controller (such as Kubernetes GitOps pod
+	// annotations). Managed cgroups are skipped by autopilot promotions and
+	// reversions so explicit GitOps policy takes precedence.
+	IsManagedCgroup func(cgroupID uint64) bool
+	OnPromote       func(cgroupID uint64, binaries []string) error
 	// OnPromoteInodes, when set, is invoked instead of OnPromote with the
 	// observed (dev, ino) references sorted by (Dev, Ino).
 	OnPromoteInodes func(cgroupID uint64, binaries []string, inodes []AutopilotInodeRef) error
@@ -48,6 +67,7 @@ type AutopilotCgroupStatus struct {
 	PromotedAt       time.Time
 	AlertsDuringSoak uint64
 	DenyBaseline     uint64
+	LSMDenies        uint64
 	ObservedBinaries int
 }
 
@@ -55,6 +75,20 @@ type autopilotCgroup struct {
 	status   AutopilotCgroupStatus
 	binaries map[string]struct{}
 	inodes   map[[2]uint64]string
+}
+
+type autopilotPersistedCgroup struct {
+	Status   AutopilotCgroupStatus `json:"status"`
+	Binaries []string              `json:"binaries,omitempty"`
+	Inodes   []AutopilotInodeRef   `json:"inodes,omitempty"`
+}
+
+type autopilotPersistedState struct {
+	Version    int                        `json:"version"`
+	SavedAt    time.Time                  `json:"saved_at"`
+	Promotions uint64                     `json:"promotions"`
+	Reversions uint64                     `json:"reversions"`
+	Cgroups    []autopilotPersistedCgroup `json:"cgroups"`
 }
 
 // Autopilot is a mutex-safe staged audit-to-LSM promotion controller.
@@ -136,6 +170,207 @@ func (a *Autopilot) ObserveWithInode(cgroupID uint64, predClass uint8, conf uint
 	}
 }
 
+// RecordLSMDeny increments the per-cgroup LSM deny counter for cgroupID.
+// Used when AutopilotConfig.PerCgroupDenies is true so revert thresholds are
+// isolated per cgroup.
+func (a *Autopilot) RecordLSMDeny(cgroupID uint64) {
+	if cgroupID == 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if cg, ok := a.cgroups[cgroupID]; ok {
+		cg.status.LSMDenies++
+	}
+}
+
+func (a *Autopilot) isManaged(cgroupID uint64) bool {
+	if a.cfg.IsManagedCgroup == nil {
+		return false
+	}
+	return a.cfg.IsManagedCgroup(cgroupID)
+}
+
+func sortedCgroupArtifacts(cg *autopilotCgroup) ([]string, []AutopilotInodeRef) {
+	binaries := make([]string, 0, len(cg.binaries))
+	for b := range cg.binaries {
+		binaries = append(binaries, b)
+	}
+	sort.Strings(binaries)
+	inodes := make([]AutopilotInodeRef, 0, len(cg.inodes))
+	for key, path := range cg.inodes {
+		inodes = append(inodes, AutopilotInodeRef{Dev: key[0], Ino: key[1], Path: path})
+	}
+	sort.Slice(inodes, func(i, j int) bool {
+		if inodes[i].Dev != inodes[j].Dev {
+			return inodes[i].Dev < inodes[j].Dev
+		}
+		return inodes[i].Ino < inodes[j].Ino
+	})
+	return binaries, inodes
+}
+
+// LoadState restores persisted autopilot cgroup state from cfg.StatePath.
+// Missing state files are not an error (returns nil).
+func (a *Autopilot) LoadState() error {
+	if a.cfg.StatePath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(a.cfg.StatePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read autopilot state %s: %w", a.cfg.StatePath, err)
+	}
+	var st autopilotPersistedState
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return fmt.Errorf("decode autopilot state %s: %w", a.cfg.StatePath, err)
+	}
+	if st.Version != 1 {
+		return fmt.Errorf("unsupported autopilot state version %d", st.Version)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.promotions = st.Promotions
+	a.reversions = st.Reversions
+	a.cgroups = make(map[uint64]*autopilotCgroup, len(st.Cgroups))
+	for _, entry := range st.Cgroups {
+		id := entry.Status.CgroupID
+		if id == 0 {
+			continue
+		}
+		switch entry.Status.State {
+		case AutopilotStateSoaking, AutopilotStatePromoted, AutopilotStateReverted:
+		default:
+			continue
+		}
+		bins := make(map[string]struct{}, len(entry.Binaries))
+		for _, b := range entry.Binaries {
+			if b != "" && len(bins) < a.cfg.MaxAllowedBinariesPerCgroup {
+				bins[b] = struct{}{}
+			}
+		}
+		inodes := make(map[[2]uint64]string, len(entry.Inodes))
+		for _, ref := range entry.Inodes {
+			if ref.Ino != 0 && len(inodes) < a.cfg.MaxAllowedBinariesPerCgroup {
+				inodes[[2]uint64{ref.Dev, ref.Ino}] = ref.Path
+			}
+		}
+		a.cgroups[id] = &autopilotCgroup{
+			status:   entry.Status,
+			binaries: bins,
+			inodes:   inodes,
+		}
+	}
+	return nil
+}
+
+// SaveState atomically persists the current autopilot state to cfg.StatePath.
+// If cfg.StatePath is empty it is a no-op.
+func (a *Autopilot) SaveState() error {
+	if a.cfg.StatePath == "" {
+		return nil
+	}
+	a.mu.Lock()
+	ids := make([]uint64, 0, len(a.cgroups))
+	for id := range a.cgroups {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	st := autopilotPersistedState{
+		Version:    1,
+		SavedAt:    time.Now().UTC(),
+		Promotions: a.promotions,
+		Reversions: a.reversions,
+		Cgroups:    make([]autopilotPersistedCgroup, 0, len(ids)),
+	}
+	for _, id := range ids {
+		cg := a.cgroups[id]
+		bins, inodes := sortedCgroupArtifacts(cg)
+		s := cg.status
+		s.ObservedBinaries = len(bins)
+		if len(inodes) > s.ObservedBinaries {
+			s.ObservedBinaries = len(inodes)
+		}
+		st.Cgroups = append(st.Cgroups, autopilotPersistedCgroup{
+			Status:   s,
+			Binaries: bins,
+			Inodes:   inodes,
+		})
+	}
+	a.mu.Unlock()
+
+	data, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode autopilot state: %w", err)
+	}
+	if dir := filepath.Dir(a.cfg.StatePath); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("mkdir autopilot state dir: %w", err)
+		}
+	}
+	tmp := a.cfg.StatePath + ".tmp"
+	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+		return fmt.Errorf("write autopilot state tmp: %w", err)
+	}
+	if err := os.Rename(tmp, a.cfg.StatePath); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("rename autopilot state: %w", err)
+	}
+	return nil
+}
+
+// ReapplyPromoted re-invokes the promotion callback for every cgroup already
+// in AutopilotStatePromoted (typically right after LoadState on daemon startup)
+// without incrementing the Promotions counter. Managed cgroups are skipped.
+func (a *Autopilot) ReapplyPromoted() (reapplied []uint64, errs []error) {
+	a.tickMu.Lock()
+	defer a.tickMu.Unlock()
+
+	type item struct {
+		id       uint64
+		binaries []string
+		inodes   []AutopilotInodeRef
+	}
+	var items []item
+
+	a.mu.Lock()
+	ids := make([]uint64, 0, len(a.cgroups))
+	for id := range a.cgroups {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		cg := a.cgroups[id]
+		if cg.status.State != AutopilotStatePromoted {
+			continue
+		}
+		bins, inodes := sortedCgroupArtifacts(cg)
+		items = append(items, item{id: id, binaries: bins, inodes: inodes})
+	}
+	a.mu.Unlock()
+
+	for _, it := range items {
+		if a.isManaged(it.id) {
+			continue
+		}
+		var err error
+		if a.cfg.OnPromoteInodes != nil {
+			err = a.cfg.OnPromoteInodes(it.id, it.binaries, it.inodes)
+		} else if a.cfg.OnPromote != nil {
+			err = a.cfg.OnPromote(it.id, it.binaries)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("reapply promoted cgroup %d: %w", it.id, err))
+			continue
+		}
+		reapplied = append(reapplied, it.id)
+	}
+	return reapplied, errs
+}
+
 // Tick evaluates promotion and revert transitions at time now given the
 // current LSM deny counter.
 func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint64, reverted []uint64) {
@@ -175,21 +410,7 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 			if now.Sub(cg.status.FirstSeen) < a.cfg.SoakWindow {
 				continue
 			}
-			binaries := make([]string, 0, len(cg.binaries))
-			for b := range cg.binaries {
-				binaries = append(binaries, b)
-			}
-			sort.Strings(binaries)
-			inodes := make([]AutopilotInodeRef, 0, len(cg.inodes))
-			for key, path := range cg.inodes {
-				inodes = append(inodes, AutopilotInodeRef{Dev: key[0], Ino: key[1], Path: path})
-			}
-			sort.Slice(inodes, func(i, j int) bool {
-				if inodes[i].Dev != inodes[j].Dev {
-					return inodes[i].Dev < inodes[j].Dev
-				}
-				return inodes[i].Ino < inodes[j].Ino
-			})
+			binaries, inodes := sortedCgroupArtifacts(cg)
 			cg.status.ObservedBinaries = len(binaries)
 			if len(inodes) > cg.status.ObservedBinaries {
 				cg.status.ObservedBinaries = len(inodes)
@@ -197,10 +418,14 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 			toPromote = append(toPromote, promoteCandidate{id: id, binaries: binaries, inodes: inodes})
 
 		case AutopilotStatePromoted:
-			if currentLSMDeny < cg.status.DenyBaseline {
+			denyNow := currentLSMDeny
+			if a.cfg.PerCgroupDenies {
+				denyNow = cg.status.LSMDenies
+			}
+			if denyNow < cg.status.DenyBaseline {
 				continue
 			}
-			delta := currentLSMDeny - cg.status.DenyBaseline
+			delta := denyNow - cg.status.DenyBaseline
 			if delta <= a.cfg.MaxDenySpike {
 				continue
 			}
@@ -217,6 +442,9 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 	var promotedOK []promoteCandidate
 	var revertedOK []revertCandidate
 	for _, c := range toPromote {
+		if a.isManaged(c.id) {
+			continue
+		}
 		if a.cfg.OnPromoteInodes != nil {
 			if err := a.cfg.OnPromoteInodes(c.id, c.binaries, c.inodes); err != nil {
 				continue
@@ -229,6 +457,9 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 		promotedOK = append(promotedOK, c)
 	}
 	for _, c := range toRevert {
+		if a.isManaged(c.id) {
+			continue
+		}
 		if a.cfg.OnRevert != nil {
 			if err := a.cfg.OnRevert(c.id, c.delta); err != nil {
 				continue
@@ -246,7 +477,11 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 		}
 		cg.status.State = AutopilotStatePromoted
 		cg.status.PromotedAt = now
-		cg.status.DenyBaseline = currentLSMDeny
+		if a.cfg.PerCgroupDenies {
+			cg.status.DenyBaseline = cg.status.LSMDenies
+		} else {
+			cg.status.DenyBaseline = currentLSMDeny
+		}
 		a.promotions++
 		promoted = append(promoted, c.id)
 	}
@@ -260,6 +495,10 @@ func (a *Autopilot) Tick(now time.Time, currentLSMDeny uint64) (promoted []uint6
 		reverted = append(reverted, c.id)
 	}
 	a.mu.Unlock()
+
+	if a.cfg.StatePath != "" && (len(promoted) > 0 || len(reverted) > 0) {
+		_ = a.SaveState()
+	}
 
 	return promoted, reverted
 }
