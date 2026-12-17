@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"encoding/binary"
 	"encoding/csv"
 	"encoding/json"
 	"flag"
@@ -26,7 +25,6 @@ import (
 	"github.com/fr0g-66723067-io/syn4ps3/internal/metrics"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/nn"
 	"github.com/fr0g-66723067-io/syn4ps3/internal/sysmeta"
-	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
 // parseSysEnforceCLI accepts both the canonical BPF names (sigstop/sigkill) and
@@ -783,97 +781,12 @@ func encodeSysAlertEvent(enc *json.Encoder, format string, ev synbpf.SysEvent, n
 
 // decodeV2ModelRawCmd decodes the exact 2,928-byte little-endian v2_model layout.
 func decodeV2ModelRawCmd(raw []byte) (nn.V2Model, error) {
-	if len(raw) != synbpf.V2ModelRawSize {
-		return nn.V2Model{}, fmt.Errorf("raw v2_model must be %d bytes, got %d", synbpf.V2ModelRawSize, len(raw))
-	}
-	var m nn.V2Model
-	off := 0
-	for h := range nn.V2H1Dim {
-		for i := range wire.V2InDim {
-			m.W1[h][i] = int8(raw[off])
-			off++
-		}
-	}
-	for h := range nn.V2H1Dim {
-		m.B1[h] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
-		off += 4
-	}
-	for j := range nn.V2H2Dim {
-		for h := range nn.V2H1Dim {
-			m.W2[j][h] = int8(raw[off])
-			off++
-		}
-	}
-	for j := range nn.V2H2Dim {
-		m.B2[j] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
-		off += 4
-	}
-	for o := range wire.V2OutDim {
-		for j := range nn.V2H2Dim {
-			m.W3[o][j] = int8(raw[off])
-			off++
-		}
-	}
-	for o := range wire.V2OutDim {
-		m.B3[o] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
-		off += 4
-	}
-	m.Shift1 = binary.LittleEndian.Uint32(raw[off : off+4])
-	off += 4
-	m.Shift2 = binary.LittleEndian.Uint32(raw[off : off+4])
-	off += 4
-	m.Shift3 = binary.LittleEndian.Uint32(raw[off : off+4])
-	off += 4
-	m.Flags = binary.LittleEndian.Uint32(raw[off : off+4])
-	if err := m.Validate(); err != nil {
-		return nn.V2Model{}, err
-	}
-	return m, nil
+	return nn.DecodeV2ModelRaw(raw)
 }
 
 // encodeV2ModelRawCmd serializes m into the exact 2,928-byte little-endian v2_model layout.
 func encodeV2ModelRawCmd(m nn.V2Model) ([]byte, error) {
-	if err := m.Validate(); err != nil {
-		return nil, err
-	}
-	out := make([]byte, 0, synbpf.V2ModelRawSize)
-	for h := range nn.V2H1Dim {
-		for i := range wire.V2InDim {
-			out = append(out, byte(m.W1[h][i]))
-		}
-	}
-	var tmp [4]byte
-	putU32 := func(v uint32) {
-		binary.LittleEndian.PutUint32(tmp[:], v)
-		out = append(out, tmp[:]...)
-	}
-	for h := range nn.V2H1Dim {
-		putU32(uint32(m.B1[h]))
-	}
-	for j := range nn.V2H2Dim {
-		for h := range nn.V2H1Dim {
-			out = append(out, byte(m.W2[j][h]))
-		}
-	}
-	for j := range nn.V2H2Dim {
-		putU32(uint32(m.B2[j]))
-	}
-	for o := range wire.V2OutDim {
-		for j := range nn.V2H2Dim {
-			out = append(out, byte(m.W3[o][j]))
-		}
-	}
-	for o := range wire.V2OutDim {
-		putU32(uint32(m.B3[o]))
-	}
-	putU32(m.Shift1)
-	putU32(m.Shift2)
-	putU32(m.Shift3)
-	putU32(m.Flags)
-	if len(out) != synbpf.V2ModelRawSize {
-		return nil, fmt.Errorf("encoded v2_model size %d != %d", len(out), synbpf.V2ModelRawSize)
-	}
-	return out, nil
+	return nn.EncodeV2ModelRaw(m)
 }
 
 // loadSysModelFile loads a sys model from a JSON, raw 2,928-byte, or SYNS

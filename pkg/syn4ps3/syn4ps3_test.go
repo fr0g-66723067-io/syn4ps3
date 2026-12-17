@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/rand"
 	"net"
@@ -303,5 +305,141 @@ func TestPublicSDKV2UserspaceServerAndControlHelpers(t *testing.T) {
 	// FlowResetV2 verifies reply MAC
 	if _, err := syn4ps3.FlowResetV2(ctx, cl, 0, k0, k1, 3, net.IPv4(10, 0, 0, 1)); err != nil {
 		t.Fatalf("FlowResetV2: %v", err)
+	}
+}
+
+func TestPublicSDKSysModelSigningAndVerification(t *testing.T) {
+	if syn4ps3.BlobKindSysModel != 2 {
+		t.Fatalf("BlobKindSysModel = %d, want 2", syn4ps3.BlobKindSysModel)
+	}
+	if syn4ps3.V2ModelRawSize != 2928 {
+		t.Fatalf("V2ModelRawSize = %d, want 2928", syn4ps3.V2ModelRawSize)
+	}
+
+	// Build a deterministic valid V2Model.
+	var fw syn4ps3.FloatV2Weights
+	for c := range syn4ps3.V2OutDim {
+		fw.W1[c*4][c*8] = 1.0
+		fw.W2[c*2][c*4] = 1.0
+		fw.W3[c][c*2] = 1.5
+	}
+	qRep, err := syn4ps3.QuantizeV2(fw, nil)
+	if err != nil {
+		t.Fatalf("QuantizeV2: %v", err)
+	}
+	model := qRep.Model
+
+	// Binary 2,928-byte raw round-trip.
+	raw, err := syn4ps3.EncodeV2ModelRaw(model)
+	if err != nil {
+		t.Fatalf("EncodeV2ModelRaw: %v", err)
+	}
+	if len(raw) != syn4ps3.V2ModelRawSize {
+		t.Fatalf("raw len = %d, want %d", len(raw), syn4ps3.V2ModelRawSize)
+	}
+	decoded, err := syn4ps3.DecodeV2ModelRaw(raw)
+	if err != nil {
+		t.Fatalf("DecodeV2ModelRaw: %v", err)
+	}
+	if decoded != model {
+		t.Fatal("DecodeV2ModelRaw round-trip mismatch")
+	}
+
+	// Keypair file generation and hex/file loading.
+	dir := t.TempDir()
+	privPath := filepath.Join(dir, "model.key")
+	pubPath := filepath.Join(dir, "model.pub")
+	pub, err := syn4ps3.WriteEd25519KeypairFiles(privPath, pubPath)
+	if err != nil {
+		t.Fatalf("WriteEd25519KeypairFiles: %v", err)
+	}
+	priv, err := syn4ps3.LoadEd25519PrivateKey(privPath)
+	if err != nil {
+		t.Fatalf("LoadEd25519PrivateKey(file): %v", err)
+	}
+	pubLoaded, err := syn4ps3.LoadEd25519PublicKey(pubPath)
+	if err != nil || !bytes.Equal(pubLoaded, pub) {
+		t.Fatalf("LoadEd25519PublicKey(file): err=%v", err)
+	}
+	pubFromHex, err := syn4ps3.ParseEd25519PublicKeyHex(hex.EncodeToString(pub))
+	if err != nil || !bytes.Equal(pubFromHex, pub) {
+		t.Fatalf("ParseEd25519PublicKeyHex: err=%v", err)
+	}
+	privFromHex, err := syn4ps3.ParseEd25519PrivateKeyHex(hex.EncodeToString(priv))
+	if err != nil || !bytes.Equal(privFromHex, priv) {
+		t.Fatalf("ParseEd25519PrivateKeyHex: err=%v", err)
+	}
+
+	// Sign & verify v2 SYNS envelope with monotonic epoch.
+	envV2, err := syn4ps3.SignSysModelWithEpoch(model, priv, 7)
+	if err != nil {
+		t.Fatalf("SignSysModelWithEpoch: %v", err)
+	}
+	if !syn4ps3.IsSignedSysModelEnvelope(envV2) {
+		t.Fatal("IsSignedSysModelEnvelope(envV2) = false")
+	}
+	if len(envV2) != syn4ps3.SysModelSignedV2HeaderBytes+syn4ps3.V2ModelRawSize {
+		t.Fatalf("envV2 len = %d", len(envV2))
+	}
+	gotModel, gotEpoch, gotSHA, err := syn4ps3.VerifySysModelWithEpoch(envV2, pub, 7)
+	if err != nil {
+		t.Fatalf("VerifySysModelWithEpoch(minEpoch=7): %v", err)
+	}
+	if gotModel != model || gotEpoch != 7 || gotSHA != syn4ps3.SHA256Hex(raw) {
+		t.Fatalf("VerifySysModelWithEpoch mismatch: epoch=%d sha=%s", gotEpoch, gotSHA)
+	}
+
+	// Anti-rollback floor rejects lower epoch with sentinel error.
+	if _, _, _, err := syn4ps3.VerifySysModelWithEpoch(envV2, pub, 8); !errors.Is(err, syn4ps3.ErrSysModelEpochRollback) {
+		t.Fatalf("expected ErrSysModelEpochRollback, got %v", err)
+	}
+
+	// Tampered epoch or payload fails Ed25519 verification.
+	tampered := append([]byte(nil), envV2...)
+	tampered[8] ^= 0x01
+	if _, _, _, err := syn4ps3.VerifySysModelWithEpoch(tampered, pub, 0); err == nil {
+		t.Fatal("expected error for tampered epoch byte")
+	}
+	tamperedPayload := append([]byte(nil), envV2...)
+	tamperedPayload[len(tamperedPayload)-1] ^= 0x01
+	if _, _, _, err := syn4ps3.VerifySysModelWithEpoch(tamperedPayload, pub, 0); err == nil {
+		t.Fatal("expected error for tampered payload byte")
+	}
+
+	// Wrong public key fails verification.
+	otherPub, _, err := syn4ps3.GenerateSysModelKeypair()
+	if err != nil {
+		t.Fatalf("GenerateSysModelKeypair: %v", err)
+	}
+	if _, err := syn4ps3.VerifySysModel(envV2, otherPub); err == nil {
+		t.Fatal("expected error with wrong public key")
+	}
+
+	// Unsigned raw bytes fail closed with ErrSysModelNotEnvelope.
+	if _, err := syn4ps3.VerifySysModel(raw, pub); !errors.Is(err, syn4ps3.ErrSysModelNotEnvelope) {
+		t.Fatalf("expected ErrSysModelNotEnvelope for unsigned raw bytes, got %v", err)
+	}
+
+	// v1 envelope verifies at minEpoch=0 and fails rollback at minEpoch=1.
+	envV1, err := syn4ps3.SignSysModel(model, priv)
+	if err != nil {
+		t.Fatalf("SignSysModel: %v", err)
+	}
+	m1, err := syn4ps3.VerifySysModel(envV1, pub)
+	if err != nil || m1 != model {
+		t.Fatalf("VerifySysModel(v1): err=%v", err)
+	}
+	if _, _, _, err := syn4ps3.VerifySysModelWithEpoch(envV1, pub, 1); !errors.Is(err, syn4ps3.ErrSysModelEpochRollback) {
+		t.Fatalf("expected ErrSysModelEpochRollback for v1 under minEpoch=1, got %v", err)
+	}
+
+	// UnwrapSysModelPayloadWithEpoch fail-closed vs unsigned dev mode.
+	unwrapped, signed, ep, sha, err := syn4ps3.UnwrapSysModelPayloadWithEpoch(envV2, pub, 7)
+	if err != nil || !signed || ep != 7 || sha != gotSHA || !bytes.Equal(unwrapped, raw) {
+		t.Fatalf("UnwrapSysModelPayloadWithEpoch(signed): signed=%v ep=%d err=%v", signed, ep, err)
+	}
+	devUnwrapped, devSigned, devEpoch, _, err := syn4ps3.UnwrapSysModelPayloadWithEpoch(raw, nil, 0)
+	if err != nil || devSigned || devEpoch != 0 || !bytes.Equal(devUnwrapped, raw) {
+		t.Fatalf("UnwrapSysModelPayloadWithEpoch(dev): signed=%v ep=%d err=%v", devSigned, devEpoch, err)
 	}
 }

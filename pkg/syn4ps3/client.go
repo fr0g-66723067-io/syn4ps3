@@ -63,7 +63,7 @@ func DialV1LocalPort(addr string, localPort int, timeout time.Duration, maxRetri
 	return client.DialLocalPort(addr, localPort, timeout, maxRetries, startSeq)
 }
 
-// DialV2 opens an IPv4 UDP client targeting a v2 4-stage tail-call XDP server.
+// DialV2 opens a dual-stack IPv4/IPv6 UDP client targeting a v2 4-stage tail-call XDP or userspace server.
 func DialV2(addr string, timeout time.Duration, maxRetries int, startSeq uint32) (*V2Client, error) {
 	return client.DialV2(addr, timeout, maxRetries, startSeq)
 }

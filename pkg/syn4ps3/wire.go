@@ -54,8 +54,9 @@ const (
 	SwarmStatusInvalid  = wire.SwarmStatusInvalid
 	SwarmStatusBusy     = wire.SwarmStatusBusy
 
-	BlobKindFile  = wire.BlobKindFile
-	BlobKindModel = wire.BlobKindModel
+	BlobKindFile     = wire.BlobKindFile
+	BlobKindModel    = wire.BlobKindModel
+	BlobKindSysModel = wire.BlobKindSysModel
 )
 
 // Wire frame and decoded payload types.

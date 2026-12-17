@@ -100,8 +100,8 @@ type PodCgroupPolicyUpdate struct {
 
 // K8sPodWatcherConfig configures a live in-cluster Kubernetes pod watcher.
 type K8sPodWatcherConfig struct {
-	APIServer    string
-	Token        string
+	APIServer string
+	Token     string
 	// TokenPath is an optional path to a Kubernetes projected ServiceAccount
 	// token file. When set, the watcher transparently reloads the token when
 	// the file's mtime changes or when the API server responds with 401.
