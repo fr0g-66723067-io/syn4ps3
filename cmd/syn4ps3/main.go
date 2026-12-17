@@ -893,6 +893,9 @@ func cmdVerify(args []string) error {
 			if p.VerifiedInKernel {
 				fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=true  processed=%-5d stack=%-3dB max_states=%d peak_states=%d\n",
 					p.Name, p.BytecodeInsns, p.FloatOps, p.ProcessedInsns, p.StackDepthBytes, p.MaxStatesPerInsn, p.PeakStates)
+			} else if p.VerifierStatsLine != "" {
+				fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=skipped (%s)\n",
+					p.Name, p.BytecodeInsns, p.FloatOps, p.VerifierStatsLine)
 			} else {
 				fmt.Printf("  %-20s bytecode=%-4d float_ops=%d verified=static-only (run with sudo for kernel verifier proof)\n",
 					p.Name, p.BytecodeInsns, p.FloatOps)

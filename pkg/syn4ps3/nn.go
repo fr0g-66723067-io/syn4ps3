@@ -192,8 +192,9 @@ func WriteSysSamplesJSONL(path string, samples []V2Sample) error {
 	return nn.WriteSysSamplesJSONL(path, samples)
 }
 
-// ExtractPcapFile extracts labeled 64-D v2 flow samples from a classic libpcap (.pcap) file
-// using the exact EWMA and rolling-window math of bpf/xdp_v2.c.
+// ExtractPcapFile extracts labeled 64-D v2 flow samples from a libpcap (.pcap)
+// or PCAPNG (.pcapng) capture using the exact EWMA and rolling-window math of
+// bpf/xdp_v2.c.
 func ExtractPcapFile(path string, opts PcapExtractOptions) (PcapExtractReport, error) {
 	return nn.ExtractPcapFile(path, opts)
 }

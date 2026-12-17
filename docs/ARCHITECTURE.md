@@ -152,7 +152,24 @@ All 38 CO-RE eBPF programs (6 `v1` + 4 `v2` + 4 `plugins` + 24 `sys`) compile wi
 | `sys` | `sys_lsm_socket_connect` | LSM `socket_connect` synchronous network gate (IPv4 & IPv6 peer tracking) | 3,646 | 80,415 | 72 B | 957 |
 | `sys` | `sys_lsm_bpf` | LSM `bpf` synchronous BPF-gate | 3,458 | 79,319 | 40 B | 903 |
 | `sys` | `sys_lsm_kmod` | LSM `kernel_module_request` kernel-module gate | 3,458 | 79,318 | 40 B | 903 |
-| `sys` | `sys_tp_io_uring_submit` | Tracepoint `io_uring/io_uring_submit_req` post-setup submission opcode capture (`CONNECT`/`OPENAT`/`OPENAT2`/`SOCKET`/`URING_CMD`; optional when `CONFIG_IO_URING` is absent) | 3,247 | — | 48 B | — |
+| `sys` | `sys_tp_io_uring_submit` | Tracepoint `io_uring/io_uring_submit_req` CO-RE post-setup submission opcode capture (`CONNECT`/`OPENAT`/`OPENAT2`/`SOCKET`/`URING_CMD`; optional when `CONFIG_IO_URING` is absent) | 3,249 | 78,824 | 48 B | 933 |
+
+### Multi-Distro Verified Kernel Matrix
+
+All 38 CO-RE programs and the 24-test `internal/bpf` suite (`BPF_PROG_TEST_RUN` + `LoadAndAttachSys`) are verified live across 6 real Linux kernels spanning 5 distributions and 2 architectures:
+
+| Distro | Arch | Kernel | Active LSMs | `syn4ps3 verify` | `bpf.test` |
+| --- | --- | --- | --- | :---: | :---: |
+| Ubuntu 26.04 | `x86_64` | `7.0.0-48-generic` | `...,bpf` | 38/38 | 24/24 PASS |
+| Debian 13 (trixie) | `x86_64` | `6.12.111+deb13-cloud-amd64` | `...,apparmor,bpf,...` | 38/38 | 24/24 PASS |
+| Alpine Linux 3.22 | `x86_64` | `6.12.110-0-virt` | `lockdown,capability,landlock` (no `CONFIG_BPF_LSM`) | 29/38 + 9 LSM skipped | 24/24 PASS |
+| Ubuntu 24.04.5 LTS | `x86_64` | `6.8.0-142-generic` | `lockdown,capability,landlock,yama,apparmor` | 38/38 | 24/24 PASS |
+| Ubuntu 24.04 LTS | `arm64` | `6.8.0-147-generic` (QEMU) | `lockdown,capability,landlock,yama,apparmor` | 38/38 | 24/24 PASS |
+| Rocky Linux 9.8 (RHEL 9) | `x86_64` | `5.14.0-687.10.1.el9_8.0.1.x86_64` | `...,selinux,bpf` (`PREEMPT_LAZY` `trace_entry`) | 38/38 | 24/24 PASS |
+
+Compatibility notes discovered and hardened via live guest testing:
+- **RHEL 9 / Rocky 9 (`PREEMPT_LAZY`)**: `sys_tp_*` syscall tracepoints use CO-RE `struct syscall_trace_enter` (rather than `trace_event_raw_sys_enter`) and `sys_tp_io_uring_submit` uses CO-RE `struct trace_event_raw_io_uring_submit_req` guarded by `__builtin_preserve_field_info`, avoiding offset drift from `common_preempt_lazy_count`.
+- **Minimal `-virt` kernels (Alpine 3.22)**: `VerifySysAll` and `LoadAndAttachSys` degrade cleanly when `CONFIG_BPF_LSM`, `CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS` (`fentry`), `CONFIG_IO_URING`, or `CONFIG_USERFAULTFD` are absent.
 
 ## BPF Map Inventory
 

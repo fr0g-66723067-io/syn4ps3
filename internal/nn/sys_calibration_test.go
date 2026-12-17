@@ -694,18 +694,29 @@ func TestSysSpecializedSlotModels(t *testing.T) {
 	}
 }
 
-// TestSysModelHelmDefaultCopyInSync pins the Helm chart default ConfigMap model
-// byte-for-byte to the calibrated slot-0 testdata model so the two never drift.
+// TestSysModelHelmDefaultCopyInSync pins the Helm chart bundled model ConfigMap
+// files (Slots 0..2) byte-for-byte to the calibrated testdata models so they
+// never drift.
 func TestSysModelHelmDefaultCopyInSync(t *testing.T) {
-	want, err := os.ReadFile(sysCalibModelPath)
-	if err != nil {
-		t.Fatalf("read testdata sys model: %v", err)
+	pairs := []struct {
+		src  string
+		helm string
+	}{
+		{sysCalibModelPath, "../../deploy/helm/syn4ps3/files/v2_sys_model.json"},
+		{sysCalibJITModelPath, "../../deploy/helm/syn4ps3/files/v2_sys_model_jit.json"},
+		{sysCalibStrictModelPath, "../../deploy/helm/syn4ps3/files/v2_sys_model_strict.json"},
 	}
-	got, err := os.ReadFile("../../deploy/helm/syn4ps3/files/v2_sys_model.json")
-	if err != nil {
-		t.Fatalf("read helm sys model: %v", err)
-	}
-	if !bytes.Equal(got, want) {
-		t.Errorf("deploy/helm/syn4ps3/files/v2_sys_model.json differs from testdata/v2_sys_model.json; copy the calibrated default model byte-for-byte")
+	for _, p := range pairs {
+		want, err := os.ReadFile(p.src)
+		if err != nil {
+			t.Fatalf("read %s: %v", p.src, err)
+		}
+		got, err := os.ReadFile(p.helm)
+		if err != nil {
+			t.Fatalf("read %s: %v", p.helm, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s differs from %s; copy the calibrated model byte-for-byte", p.helm, p.src)
+		}
 	}
 }

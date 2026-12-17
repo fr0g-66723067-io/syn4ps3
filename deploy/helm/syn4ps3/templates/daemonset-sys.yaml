@@ -63,6 +63,17 @@ spec:
             - sys-serve
             - --weights
             - /etc/syn4ps3/{{ .Values.sys.model.key | default .Values.sys.sysModelKey | default "v2_sys_model.json" }}
+            {{- if .Values.sys.model.extraSlots }}
+            {{- range .Values.sys.model.extraSlots }}
+            - --model-slot
+            - {{ printf "%d=/etc/syn4ps3/%s" (int .id) .key | quote }}
+            {{- end }}
+            {{- else if and .Values.sys.model.bundleExtraSlots .Values.sys.model.createConfigMap (not .Values.sys.model.existingConfigMap) (not .Values.sys.modelConfigMap) (not .Values.sys.signedModel.enabled) }}
+            - --model-slot
+            - "1=/etc/syn4ps3/v2_sys_model_jit.json"
+            - --model-slot
+            - "2=/etc/syn4ps3/v2_sys_model_strict.json"
+            {{- end }}
             - --enforce
             - {{ .Values.sys.enforce | quote }}
             - --pin-dir
@@ -98,6 +109,10 @@ spec:
             - {{ .Values.sys.autopilot.soak | quote }}
             - --autopilot-max-deny
             - {{ .Values.sys.autopilot.maxDenySpike | quote }}
+            {{- if .Values.sys.autopilot.stateFile }}
+            - --autopilot-state-file
+            - {{ .Values.sys.autopilot.stateFile | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.sys.alertSink.url }}
             - --alert-sink-url
@@ -221,6 +236,10 @@ spec:
             - name: tracefs
               mountPath: /sys/kernel/tracing
               readOnly: true
+            {{- if and .Values.sys.autopilot.enabled .Values.sys.autopilot.stateFile }}
+            - name: autopilot-state
+              mountPath: {{ dir .Values.sys.autopilot.stateFile | quote }}
+            {{- end }}
             {{- if .Values.sys.alertSink.url }}
             - name: spool
               mountPath: {{ .Values.sys.alertSink.spoolDir | quote }}
@@ -240,7 +259,7 @@ spec:
             secretName: {{ required "sys.signedModel.pubkeySecretName is required when signedModel.enabled=true" .Values.sys.signedModel.pubkeySecretName }}
             items:
               - key: {{ .Values.sys.signedModel.pubkeyKey }}
-                path: sys-model.pub
+                path: {{ .Values.sys.signedModel.pubkeyKey }}
         {{- end }}
         - name: bpffs
           hostPath:
@@ -260,6 +279,12 @@ spec:
           hostPath:
             path: /sys/kernel/tracing
             type: Directory
+        {{- if and .Values.sys.autopilot.enabled .Values.sys.autopilot.stateFile }}
+        - name: autopilot-state
+          hostPath:
+            path: {{ dir .Values.sys.autopilot.stateFile | quote }}
+            type: DirectoryOrCreate
+        {{- end }}
         {{- if .Values.sys.alertSink.url }}
         - name: spool
           hostPath:

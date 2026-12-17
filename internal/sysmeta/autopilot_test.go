@@ -1,6 +1,7 @@
 package sysmeta
 
 import (
+	"path/filepath"
 	"reflect"
 	"sync/atomic"
 	"testing"
@@ -255,5 +256,156 @@ func TestAutopilotDefaults(t *testing.T) {
 	}
 	if c.cfg.MaxAllowedBinariesPerCgroup != 32 {
 		t.Errorf("default MaxAllowedBinariesPerCgroup = %d", c.cfg.MaxAllowedBinariesPerCgroup)
+	}
+}
+
+func TestAutopilotPerCgroupDenyIsolation(t *testing.T) {
+	const cgA = uint64(201)
+	const cgB = uint64(202)
+	var reverted []uint64
+
+	a := NewAutopilot(AutopilotConfig{
+		SoakWindow:      5 * time.Minute,
+		MaxDenySpike:    3,
+		PerCgroupDenies: true,
+		OnRevert: func(cgroupID uint64, denyDelta uint64) error {
+			reverted = append(reverted, cgroupID)
+			return nil
+		},
+	})
+
+	t0 := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	a.Observe(cgA, 0, 255, 220, "/usr/bin/app-a", t0)
+	a.Observe(cgB, 0, 255, 220, "/usr/bin/app-b", t0)
+
+	// Promote both cgroups cleanly.
+	p, rv := a.Tick(t0.Add(5*time.Minute), 0)
+	if !reflect.DeepEqual(p, []uint64{cgA, cgB}) || len(rv) != 0 {
+		t.Fatalf("promote tick p=%v rv=%v, want [%d %d]", p, rv, cgA, cgB)
+	}
+
+	// Spike denies ONLY on cgA (4 > MaxDenySpike 3).
+	for range 4 {
+		a.RecordLSMDeny(cgA)
+	}
+	// Passing a huge global currentLSMDeny must NOT revert cgB when PerCgroupDenies=true.
+	p, rv = a.Tick(t0.Add(6*time.Minute), 9999)
+	if len(p) != 0 || !reflect.DeepEqual(rv, []uint64{cgA}) {
+		t.Fatalf("revert tick p=%v rv=%v, want only [%d]", p, rv, cgA)
+	}
+	if !reflect.DeepEqual(reverted, []uint64{cgA}) {
+		t.Fatalf("OnRevert called for %v, want [%d]", reverted, cgA)
+	}
+
+	states := map[uint64]string{}
+	for _, s := range a.Status() {
+		states[s.CgroupID] = s.State
+	}
+	if states[cgA] != AutopilotStateReverted {
+		t.Fatalf("cgA state = %q, want reverted", states[cgA])
+	}
+	if states[cgB] != AutopilotStatePromoted {
+		t.Fatalf("cgB state = %q, want promoted (isolated from cgA deny spike)", states[cgB])
+	}
+}
+
+func TestAutopilotGitOpsManagedPrecedence(t *testing.T) {
+	const cgManaged = uint64(301)
+	const cgFree = uint64(302)
+	managed := map[uint64]bool{cgManaged: true}
+	var promoted []uint64
+
+	a := NewAutopilot(AutopilotConfig{
+		SoakWindow:      5 * time.Minute,
+		MaxDenySpike:    2,
+		PerCgroupDenies: true,
+		IsManagedCgroup: func(id uint64) bool { return managed[id] },
+		OnPromote: func(id uint64, _ []string) error {
+			promoted = append(promoted, id)
+			return nil
+		},
+	})
+
+	t0 := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	a.Observe(cgManaged, 0, 255, 220, "/usr/bin/a", t0)
+	a.Observe(cgFree, 0, 255, 220, "/usr/bin/b", t0)
+
+	p, _ := a.Tick(t0.Add(10*time.Minute), 0)
+	if !reflect.DeepEqual(p, []uint64{cgFree}) || !reflect.DeepEqual(promoted, []uint64{cgFree}) {
+		t.Fatalf("promoted = %v (cb=%v), want only unmanaged [%d]", p, promoted, cgFree)
+	}
+}
+
+func TestAutopilotStatePersistenceAndReapply(t *testing.T) {
+	const cgPromoted = uint64(401)
+	const cgSoaking = uint64(402)
+	const cgReverted = uint64(403)
+
+	statePath := filepath.Join(t.TempDir(), "autopilot-state.json")
+	t0 := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+
+	a1 := NewAutopilot(AutopilotConfig{
+		SoakWindow:      10 * time.Minute,
+		MaxDenySpike:    2,
+		PerCgroupDenies: true,
+		StatePath:       statePath,
+	})
+	a1.ObserveWithInode(cgPromoted, 0, 255, 220, "/usr/bin/nginx", 10, 1001, t0)
+	a1.ObserveWithInode(cgReverted, 0, 255, 220, "/usr/bin/noisy", 10, 1002, t0)
+	a1.ObserveWithInode(cgSoaking, 0, 255, 220, "/usr/bin/worker", 10, 1003, t0.Add(8*time.Minute))
+
+	// Promote cgPromoted and cgReverted at t0+10m (cgSoaking only soaked 2m).
+	p, _ := a1.Tick(t0.Add(10*time.Minute), 0)
+	if !reflect.DeepEqual(p, []uint64{cgPromoted, cgReverted}) {
+		t.Fatalf("initial promote = %v", p)
+	}
+	// Revert cgReverted.
+	for range 3 {
+		a1.RecordLSMDeny(cgReverted)
+	}
+	_, rv := a1.Tick(t0.Add(11*time.Minute), 0)
+	if !reflect.DeepEqual(rv, []uint64{cgReverted}) {
+		t.Fatalf("initial revert = %v", rv)
+	}
+	if err := a1.SaveState(); err != nil {
+		t.Fatalf("SaveState: %v", err)
+	}
+
+	// Simulate daemon restart into a fresh Autopilot instance.
+	var reappliedIDs []uint64
+	var reappliedInodes []AutopilotInodeRef
+	a2 := NewAutopilot(AutopilotConfig{
+		SoakWindow:      10 * time.Minute,
+		MaxDenySpike:    2,
+		PerCgroupDenies: true,
+		StatePath:       statePath,
+		OnPromoteInodes: func(id uint64, _ []string, inodes []AutopilotInodeRef) error {
+			reappliedIDs = append(reappliedIDs, id)
+			reappliedInodes = append(reappliedInodes, inodes...)
+			return nil
+		},
+	})
+	if err := a2.LoadState(); err != nil {
+		t.Fatalf("LoadState: %v", err)
+	}
+	gotReapplied, errs := a2.ReapplyPromoted()
+	if len(errs) != 0 {
+		t.Fatalf("ReapplyPromoted errs = %v", errs)
+	}
+	if !reflect.DeepEqual(gotReapplied, []uint64{cgPromoted}) || !reflect.DeepEqual(reappliedIDs, []uint64{cgPromoted}) {
+		t.Fatalf("ReapplyPromoted = %v (cb=%v), want [%d]", gotReapplied, reappliedIDs, cgPromoted)
+	}
+	if len(reappliedInodes) != 1 || reappliedInodes[0].Ino != 1001 {
+		t.Fatalf("reapplied inodes = %+v, want ino=1001", reappliedInodes)
+	}
+	// ReapplyPromoted must not inflate Promotions counter.
+	if a2.Promotions() != 2 || a2.Reversions() != 1 {
+		t.Fatalf("restored counters = %d/%d, want 2/1", a2.Promotions(), a2.Reversions())
+	}
+
+	// Soaking cgroup kept its original FirstSeen (t0+8m), so at t0+18m it promotes!
+	p2, _ := a2.Tick(t0.Add(18*time.Minute), 0)
+	if !reflect.DeepEqual(p2, []uint64{cgSoaking}) {
+		t.Fatalf("post-restart soak promotion = %v, want [%d]", p2, cgSoaking)
 	}
 }

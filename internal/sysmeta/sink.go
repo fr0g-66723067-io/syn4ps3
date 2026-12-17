@@ -76,8 +76,11 @@ type AlertSinkStats struct {
 // AlertSink is a durable, non-blocking alert delivery sink with a bounded
 // in-memory queue and an optional bounded on-disk NDJSON spool.
 type AlertSink struct {
-	cfg    AlertSinkConfig
-	client *http.Client
+	cfg AlertSinkConfig
+
+	clientMu     sync.RWMutex
+	client       *http.Client
+	customClient bool
 
 	queue chan []byte
 
@@ -96,6 +99,92 @@ type AlertSink struct {
 	closeOnce sync.Once
 	stopCh    chan struct{}
 	wg        sync.WaitGroup
+}
+
+type clientCertReloader struct {
+	certFile string
+	keyFile  string
+
+	mu      sync.Mutex
+	cert    tls.Certificate
+	certMod time.Time
+	keyMod  time.Time
+}
+
+func newClientCertReloader(certFile, keyFile string) (*clientCertReloader, error) {
+	r := &clientCertReloader{certFile: certFile, keyFile: keyFile}
+	if err := r.loadLocked(); err != nil {
+		return nil, err
+	}
+	return r, nil
+}
+
+func (r *clientCertReloader) loadLocked() error {
+	cert, err := tls.LoadX509KeyPair(r.certFile, r.keyFile)
+	if err != nil {
+		return err
+	}
+	if fi, serr := os.Stat(r.certFile); serr == nil {
+		r.certMod = fi.ModTime()
+	}
+	if fi, serr := os.Stat(r.keyFile); serr == nil {
+		r.keyMod = fi.ModTime()
+	}
+	r.cert = cert
+	return nil
+}
+
+func (r *clientCertReloader) getClientCertificate(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	needReload := false
+	if fi, err := os.Stat(r.certFile); err == nil && !fi.ModTime().Equal(r.certMod) {
+		needReload = true
+	}
+	if fi, err := os.Stat(r.keyFile); err == nil && !fi.ModTime().Equal(r.keyMod) {
+		needReload = true
+	}
+	if needReload {
+		// Best-effort reload: if files are mid-rotation, keep serving the last
+		// valid certificate instead of breaking delivery.
+		_ = r.loadLocked()
+	}
+	c := r.cert
+	return &c, nil
+}
+
+func buildSinkHTTPClient(cfg AlertSinkConfig) (*http.Client, error) {
+	if cfg.CACertFile == "" && cfg.ClientCertFile == "" && cfg.ClientKeyFile == "" && !cfg.TLSInsecureSkipVerify {
+		return &http.Client{Timeout: defaultSinkHTTPTimeout}, nil
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: cfg.TLSInsecureSkipVerify,
+	}
+	if cfg.CACertFile != "" {
+		pemData, err := os.ReadFile(cfg.CACertFile)
+		if err != nil {
+			return nil, fmt.Errorf("sysmeta: read CA cert file: %w", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemData) {
+			return nil, fmt.Errorf("sysmeta: no valid certificates found in CA cert file %q", cfg.CACertFile)
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if cfg.ClientCertFile != "" {
+		reloader, err := newClientCertReloader(cfg.ClientCertFile, cfg.ClientKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("sysmeta: load client cert/key: %w", err)
+		}
+		tlsCfg.GetClientCertificate = reloader.getClientCertificate
+	}
+	return &http.Client{
+		Timeout: defaultSinkHTTPTimeout,
+		Transport: &http.Transport{
+			TLSClientConfig: tlsCfg,
+		},
+	}, nil
 }
 
 // NewAlertSink validates cfg, applies defaults and prepares the spool directory.
@@ -130,45 +219,21 @@ func NewAlertSink(cfg AlertSinkConfig) (*AlertSink, error) {
 		return nil, errors.New("sysmeta: alert sink ClientCertFile and ClientKeyFile must both be set or both be empty")
 	}
 	client := cfg.HTTPClient
+	customClient := client != nil
 	if client == nil {
-		client = &http.Client{Timeout: defaultSinkHTTPTimeout}
-		if cfg.CACertFile != "" || cfg.ClientCertFile != "" || cfg.ClientKeyFile != "" || cfg.TLSInsecureSkipVerify {
-			tlsCfg := &tls.Config{
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: cfg.TLSInsecureSkipVerify,
-			}
-			if cfg.CACertFile != "" {
-				pemData, err := os.ReadFile(cfg.CACertFile)
-				if err != nil {
-					return nil, fmt.Errorf("sysmeta: read CA cert file: %w", err)
-				}
-				pool := x509.NewCertPool()
-				if !pool.AppendCertsFromPEM(pemData) {
-					return nil, fmt.Errorf("sysmeta: no valid certificates found in CA cert file %q", cfg.CACertFile)
-				}
-				tlsCfg.RootCAs = pool
-			}
-			if cfg.ClientCertFile != "" {
-				cert, err := tls.LoadX509KeyPair(cfg.ClientCertFile, cfg.ClientKeyFile)
-				if err != nil {
-					return nil, fmt.Errorf("sysmeta: load client cert/key: %w", err)
-				}
-				tlsCfg.Certificates = []tls.Certificate{cert}
-			}
-			client = &http.Client{
-				Timeout: defaultSinkHTTPTimeout,
-				Transport: &http.Transport{
-					TLSClientConfig: tlsCfg,
-				},
-			}
+		var err error
+		client, err = buildSinkHTTPClient(cfg)
+		if err != nil {
+			return nil, err
 		}
 	}
 
 	s := &AlertSink{
-		cfg:    cfg,
-		client: client,
-		queue:  make(chan []byte, cfg.QueueSize),
-		stopCh: make(chan struct{}),
+		cfg:          cfg,
+		client:       client,
+		customClient: customClient,
+		queue:        make(chan []byte, cfg.QueueSize),
+		stopCh:       make(chan struct{}),
 	}
 	if cfg.SpoolDir != "" {
 		if err := os.MkdirAll(cfg.SpoolDir, 0o755); err != nil {
@@ -508,6 +573,35 @@ func (s *AlertSink) consumeSpool(n int) error {
 	return os.WriteFile(s.spoolPath, buf.Bytes(), 0o644)
 }
 
+// ReloadTLS reloads the configured CA bundle and mTLS client certificate/key
+// from disk and swaps in a fresh HTTP transport so rotated credentials take
+// effect immediately without restarting the process. When an explicit
+// HTTPClient was injected, ReloadTLS is a no-op.
+func (s *AlertSink) ReloadTLS() error {
+	if s.customClient {
+		return nil
+	}
+	next, err := buildSinkHTTPClient(s.cfg)
+	if err != nil {
+		return err
+	}
+	s.clientMu.Lock()
+	prev := s.client
+	s.client = next
+	s.clientMu.Unlock()
+	if prev != nil {
+		prev.CloseIdleConnections()
+	}
+	return nil
+}
+
+func (s *AlertSink) httpClient() *http.Client {
+	s.clientMu.RLock()
+	cl := s.client
+	s.clientMu.RUnlock()
+	return cl
+}
+
 func (s *AlertSink) deliver(ctx context.Context, batch [][]byte) error {
 	endpoint := s.cfg.URL
 	var contentType string
@@ -542,7 +636,7 @@ func (s *AlertSink) deliver(ctx context.Context, batch [][]byte) error {
 	if s.cfg.AuthHeader != "" {
 		req.Header.Set("Authorization", s.cfg.AuthHeader)
 	}
-	resp, err := s.client.Do(req)
+	resp, err := s.httpClient().Do(req)
 	if err != nil {
 		return err
 	}

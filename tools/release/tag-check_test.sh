@@ -11,7 +11,7 @@ set -eu
 
 cd "${1:-.}"
 
-marker=$(mktemp -u "${TMPDIR:-/tmp}/sc4n-tagcheck.XXXXXX")
+marker=$(mktemp -u "${TMPDIR:-/tmp}/syn4ps3-tagcheck.XXXXXX")
 trap 'rm -f "$marker"' EXIT
 
 hostile="v1.0.0-\`touch $marker\`"

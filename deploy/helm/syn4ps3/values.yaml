@@ -32,6 +32,15 @@ sys:
     # When true and existingConfigMap is empty, the chart creates a default
     # ConfigMap from the bundled calibrated model (zero-touch helm install).
     createConfigMap: true
+    # When true and createConfigMap is active, also bundle Slot 1 (JIT/compiler)
+    # and Slot 2 (strict ingress/DB) models into the ConfigMap and wire
+    # --model-slot so GitOps syn4ps3.66723067.io/model-slot annotations work
+    # out of the box.
+    bundleExtraSlots: true
+    # Optional custom additional model slots loaded from the mounted model
+    # ConfigMap (each item: {id: 1..3, key: <configmap-key>}). Overrides
+    # bundleExtraSlots when non-empty.
+    extraSlots: []
     # Optional existing ConfigMap name for custom or signed SYNS models.
     existingConfigMap: ""
     key: v2_sys_model.json
@@ -43,6 +52,10 @@ sys:
     enabled: false
     soak: 24h
     maxDenySpike: 5
+    # Optional persistent JSON state file path inside the container (hostPath
+    # directory is auto-mounted when non-empty so soak/promoted state survives
+    # DaemonSet restarts).
+    stateFile: /var/lib/syn4ps3/autopilot/state.json
   # Fail-closed Ed25519 SYNS v2 signed model verification
   signedModel:
     enabled: false

@@ -61,3 +61,30 @@ func ExampleListenV1UDP() {
 	// Output:
 	// out=[40 0 0 0]
 }
+
+func ExampleSignSysModelWithEpoch() {
+	var fw syn4ps3.FloatV2Weights
+	fw.W1[0][0] = 1.0
+	fw.W2[0][0] = 1.0
+	fw.W3[0][0] = 1.5
+	rep, err := syn4ps3.QuantizeV2(fw, nil)
+	if err != nil {
+		panic(err)
+	}
+
+	pub, priv, err := syn4ps3.GenerateSysModelKeypair()
+	if err != nil {
+		panic(err)
+	}
+	env, err := syn4ps3.SignSysModelWithEpoch(rep.Model, priv, 3)
+	if err != nil {
+		panic(err)
+	}
+	verified, epoch, _, err := syn4ps3.VerifySysModelWithEpoch(env, pub, 3)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("signed_bytes=%d epoch=%d match=%v\n", len(env), epoch, verified == rep.Model)
+	// Output:
+	// signed_bytes=3008 epoch=3 match=true
+}

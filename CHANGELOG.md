@@ -6,6 +6,28 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+### Added
+
+- **Public Go SDK (`pkg/syn4ps3`) Ed25519 `"SYNS"` v1/v2 model signing & verification (`pkg/syn4ps3/sign.go`, `internal/nn/sys_sign.go`)**:
+  Exposed zero-dependency Ed25519 keygen/loading (`GenerateSysModelKeypair`, `WriteEd25519KeypairFiles`, `LoadEd25519{Public,Private}Key`, `ParseEd25519{Public,Private}KeyHex`), canonical 2,928-byte binary model codecs (`EncodeV2ModelRaw`, `DecodeV2ModelRaw`, `V2ModelRawSize`), high-level model signing and fail-closed anti-rollback verification (`SignSysModel`, `SignSysModelWithEpoch`, `VerifySysModel`, `VerifySysModelWithEpoch`), raw/unwrap helpers, sentinel errors (`ErrSysModelNotEnvelope`, `ErrSysModelEpochRollback`), and `BlobKindSysModel`, while keeping `pkg/syn4ps3` 100% Go stdlib across all 5 OS/arch targets.
+- **Persistent per-cgroup Autopilot state & Prometheus K8s sync error metric (`internal/sysmeta/autopilot.go`, `internal/metrics/prometheus.go`, `cmd/syn4ps3/sys.go`)**:
+  Added `--autopilot-state-file` (`StatePath`, `LoadState`, `SaveState`, `ReapplyPromoted`) so soak timers, observed binaries/inodes, promoted, and reverted states survive DaemonSet restarts, plus `syn4ps3_sys_k8s_sync_errors_total` for `--k8s-auto` API health visibility.
+- **Helm multi-model slot bundling & 6-kernel compatibility matrix (`deploy/helm/syn4ps3/`, `README.md`, `docs/ARCHITECTURE.md`)**:
+  Bundled byte-synced Slot 1 (`v2_sys_model_jit.json`) and Slot 2 (`v2_sys_model_strict.json`) models into the default Helm ConfigMap (`sys.model.bundleExtraSlots`, overridable via `sys.model.extraSlots`), added `sys.autopilot.stateFile` volume wiring, and verified all CO-RE eBPF programs + 24-test `internal/bpf` suite across 6 real Linux kernels (Ubuntu 7.0 x86_64, Debian 13 6.12 x86_64, Alpine 3.22 6.12 `-virt`, Ubuntu 24.04 6.8 x86_64 & arm64 QEMU, Rocky Linux 9.8 5.14 backport).
+
+### Fixed
+
+- **RHEL 9 / Rocky 9 `PREEMPT_LAZY` CO-RE tracepoint relocations & Alpine `-virt` graceful fallbacks (`bpf/sys_v2.c`, `internal/bpf/sys_loader.go`, `cmd/syn4ps3/main.go`)**:
+  Switched `sys_tp_*` syscall tracepoints from `struct trace_event_raw_sys_enter` to CO-RE `struct syscall_trace_enter` (fixing `-EACCES` on `sys_enter_mprotect` under RHEL 9's `common_preempt_lazy_count` layout) and switched `sys_tp_io_uring_submit` from hardcoded offset `32` to CO-RE `struct trace_event_raw_io_uring_submit_req` guarded by `__builtin_preserve_field_info`; made `VerifySysAll` and `LoadAndAttachSys` degrade cleanly on minimal kernels lacking `CONFIG_BPF_LSM`, `CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS` (`fentry`), or `CONFIG_USERFAULTFD`.
+- **Kubernetes projected ServiceAccount token rotation & per-container image attribution (`internal/sysmeta/{k8s_watcher,resolver}.go`)**:
+  Reloads projected ServiceAccount tokens automatically on mtime change or `401 Unauthorized` retry so `--k8s-auto` survives past the 1-hour bound-token expiry, and maps `containerID -> image` across regular, init, and ephemeral container statuses for multi-container pods.
+- **Autopilot per-cgroup deny isolation & GitOps policy precedence (`internal/sysmeta/autopilot.go`, `cmd/syn4ps3/sys.go`)**:
+  Isolated LSM deny spike reverts per cgroup (`PerCgroupDenies` + `RecordLSMDeny`) so a deny spike in one pod no longer reverts healthy promoted pods node-wide, and gave explicit `--k8s-auto` GitOps pod annotations precedence over autopilot mutations.
+- **Alert sink mTLS cert hot-reload & multi-slot `SIGHUP` reload (`internal/sysmeta/sink.go`, `cmd/syn4ps3/sys.go`)**:
+  Wired `tls.Config.GetClientCertificate` mtime reload plus `AlertSink.ReloadTLS()`, and updated `sys-serve`'s `SIGHUP` handler to hot-swap all configured model slots (`0..3`) and reload alert-sink TLS credentials without restart.
+- **Helm custom `pubkeyKey` mount-path bug, CI flag-parity exemption removal, and `SECURITY.md` update (`deploy/helm/syn4ps3/templates/daemonset-sys.yaml`, `.github/workflows/ci.yml`, `SECURITY.md`, `deploy/k8s/`, `tools/release/tag-check_test.sh`)**:
+  Matched the projected `sys-model-pubkey` Secret item `path` to `sys.signedModel.pubkeyKey`, removed the legacy `pending_wave2` flag exemption from CI (adding custom `pubkeyKey` mount-path assertions), updated `SECURITY.md` for `v0.9.x`/`v1.x` scope, and refreshed stale manifest/doc version references.
+
 ## [0.9.1] - 2026-12-16
 
 ### Changed

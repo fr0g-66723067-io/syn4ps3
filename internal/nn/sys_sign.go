@@ -7,11 +7,16 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"strings"
 )
+
+// V2ModelRawSize is the exact little-endian binary size of struct v2_model
+// matching bpf/v2_core.h bit-for-bit (2,928 bytes).
+const V2ModelRawSize = V2H1Dim*V2InDim + V2H1Dim*4 + V2H2Dim*V2H1Dim + V2H2Dim*4 + V2OutDim*V2H2Dim + V2OutDim*4 + 16
 
 // SysModelSignedMagic identifies a binary signed sys_model envelope.
 const SysModelSignedMagic = "SYNS"
@@ -293,4 +298,162 @@ func UnwrapSysModelPayloadWithEpoch(payload []byte, pub ed25519.PublicKey, minEp
 		return nil, false, 0, "", fmt.Errorf("%w: unsigned model payload has no epoch (minEpoch %d requires a signed v2 envelope)", ErrSysModelEpochRollback, minEpoch)
 	}
 	return payload, false, 0, SHA256Hex(payload), nil
+}
+
+// EncodeV2ModelRaw serializes m into the exact 2,928-byte little-endian
+// struct v2_model binary layout expected by BPF maps and SYNS envelopes.
+func EncodeV2ModelRaw(m V2Model) ([]byte, error) {
+	if err := m.Validate(); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, V2ModelRawSize)
+	for h := range V2H1Dim {
+		for i := range V2InDim {
+			out = append(out, byte(m.W1[h][i]))
+		}
+	}
+	var tmp [4]byte
+	putU32 := func(v uint32) {
+		binary.LittleEndian.PutUint32(tmp[:], v)
+		out = append(out, tmp[:]...)
+	}
+	for h := range V2H1Dim {
+		putU32(uint32(m.B1[h]))
+	}
+	for j := range V2H2Dim {
+		for h := range V2H1Dim {
+			out = append(out, byte(m.W2[j][h]))
+		}
+	}
+	for j := range V2H2Dim {
+		putU32(uint32(m.B2[j]))
+	}
+	for o := range V2OutDim {
+		for j := range V2H2Dim {
+			out = append(out, byte(m.W3[o][j]))
+		}
+	}
+	for o := range V2OutDim {
+		putU32(uint32(m.B3[o]))
+	}
+	putU32(m.Shift1)
+	putU32(m.Shift2)
+	putU32(m.Shift3)
+	putU32(m.Flags)
+	if len(out) != V2ModelRawSize {
+		return nil, fmt.Errorf("encoded v2_model size %d != %d", len(out), V2ModelRawSize)
+	}
+	return out, nil
+}
+
+// DecodeV2ModelRaw decodes and validates a 2,928-byte little-endian struct
+// v2_model binary payload.
+func DecodeV2ModelRaw(raw []byte) (V2Model, error) {
+	if len(raw) != V2ModelRawSize {
+		return V2Model{}, fmt.Errorf("raw v2_model must be %d bytes, got %d", V2ModelRawSize, len(raw))
+	}
+	var m V2Model
+	off := 0
+	for h := range V2H1Dim {
+		for i := range V2InDim {
+			m.W1[h][i] = int8(raw[off])
+			off++
+		}
+	}
+	for h := range V2H1Dim {
+		m.B1[h] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	for j := range V2H2Dim {
+		for h := range V2H1Dim {
+			m.W2[j][h] = int8(raw[off])
+			off++
+		}
+	}
+	for j := range V2H2Dim {
+		m.B2[j] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	for o := range V2OutDim {
+		for j := range V2H2Dim {
+			m.W3[o][j] = int8(raw[off])
+			off++
+		}
+	}
+	for o := range V2OutDim {
+		m.B3[o] = int32(binary.LittleEndian.Uint32(raw[off : off+4]))
+		off += 4
+	}
+	m.Shift1 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Shift2 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Shift3 = binary.LittleEndian.Uint32(raw[off : off+4])
+	off += 4
+	m.Flags = binary.LittleEndian.Uint32(raw[off : off+4])
+	if err := m.Validate(); err != nil {
+		return V2Model{}, err
+	}
+	return m, nil
+}
+
+// SignSysModel encodes m into the canonical 2,928-byte raw format and signs it
+// as a v1 SYNS envelope. Prefer SignSysModelWithEpoch for anti-rollback epochs.
+func SignSysModel(m V2Model, priv ed25519.PrivateKey) ([]byte, error) {
+	raw, err := EncodeV2ModelRaw(m)
+	if err != nil {
+		return nil, err
+	}
+	return SignSysModelRaw(raw, priv)
+}
+
+// SignSysModelWithEpoch encodes m into the canonical 2,928-byte raw format and
+// signs it as a v2 SYNS envelope carrying a monotonic anti-rollback epoch.
+func SignSysModelWithEpoch(m V2Model, priv ed25519.PrivateKey, epoch uint64) ([]byte, error) {
+	raw, err := EncodeV2ModelRaw(m)
+	if err != nil {
+		return nil, err
+	}
+	return SignSysModelRawWithEpoch(raw, priv, epoch)
+}
+
+func decodeVerifiedSysModelPayload(payload []byte) (V2Model, error) {
+	if len(payload) == V2ModelRawSize {
+		return DecodeV2ModelRaw(payload)
+	}
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		var m V2Model
+		if err := json.Unmarshal(trimmed, &m); err != nil {
+			return V2Model{}, fmt.Errorf("decode signed sys model JSON: %w", err)
+		}
+		if err := m.Validate(); err != nil {
+			return V2Model{}, err
+		}
+		return m, nil
+	}
+	return DecodeV2ModelRaw(payload)
+}
+
+// VerifySysModel verifies a SYNS v1/v2 envelope's Ed25519 signature (with no
+// epoch floor) and decodes and validates the inner V2Model (raw 2,928-byte or
+// JSON payload).
+func VerifySysModel(envelope []byte, pub ed25519.PublicKey) (V2Model, error) {
+	m, _, _, err := VerifySysModelWithEpoch(envelope, pub, 0)
+	return m, err
+}
+
+// VerifySysModelWithEpoch verifies a SYNS v1/v2 envelope's Ed25519 signature,
+// enforces minEpoch, decodes and validates the inner V2Model, and returns the
+// model, verified epoch, and SHA-256 hex digest of the inner payload.
+func VerifySysModelWithEpoch(envelope []byte, pub ed25519.PublicKey, minEpoch uint64) (model V2Model, epoch uint64, sha256Hex string, err error) {
+	payload, ep, err := VerifySysModelEnvelopeWithEpoch(envelope, pub, minEpoch)
+	if err != nil {
+		return V2Model{}, 0, "", err
+	}
+	m, err := decodeVerifiedSysModelPayload(payload)
+	if err != nil {
+		return V2Model{}, 0, "", err
+	}
+	return m, ep, SHA256Hex(payload), nil
 }

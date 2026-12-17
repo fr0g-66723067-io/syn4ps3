@@ -103,12 +103,13 @@ func ResolvePIDExeInode(pid uint32) (SysInodeKey, error) {
 
 // SysRunner manages the sys behavioral tracer's BPF programs, maps and links.
 type SysRunner struct {
-	objs        sysv2Objects
-	links       []link.Link
-	pinDir      string
-	lsmAttached bool
-	closeOnce   sync.Once
-	closeErr    error
+	objs           sysv2Objects
+	links          []link.Link
+	pinDir         string
+	lsmAttached    bool
+	fentryAttached bool
+	closeOnce      sync.Once
+	closeErr       error
 }
 
 func sysModelToBPF(m nn.V2Model) sysv2V2Model {
@@ -431,10 +432,17 @@ func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) {
 	} else {
 		links = append(links, l)
 	}
+	fentryAttached := false
 	if l, err := link.AttachTracing(link.TracingOptions{Program: objs.SysFentryCommitCreds}); err != nil {
-		return fail(fmt.Errorf("attach fentry/commit_creds: %w", err), links)
+		// Minimal/virtualized kernels without CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS
+		// (e.g. Alpine -virt) reject fentry trampolines with EBUSY/EOPNOTSUPP/ENOSYS.
+		if !errors.Is(err, syscall.EBUSY) && !errors.Is(err, syscall.EOPNOTSUPP) &&
+			!errors.Is(err, syscall.ENOSYS) && !errors.Is(err, ebpf.ErrNotSupported) {
+			return fail(fmt.Errorf("attach fentry/commit_creds: %w", err), links)
+		}
 	} else {
 		links = append(links, l)
+		fentryAttached = true
 	}
 	tpAttach := []struct {
 		group, name string
@@ -453,8 +461,8 @@ func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) {
 	for _, a := range tpAttach {
 		l, err := link.Tracepoint(a.group, a.name, a.prog, nil)
 		if err != nil {
-			// Older kernels may lack the io_uring_setup tracepoint.
-			if a.name == "sys_enter_io_uring_setup" && errors.Is(err, os.ErrNotExist) {
+			// Minimal/older kernels may lack optional CONFIG_IO_URING or CONFIG_USERFAULTFD tracepoints.
+			if (a.name == "sys_enter_io_uring_setup" || a.name == "sys_enter_userfaultfd") && errors.Is(err, os.ErrNotExist) {
 				continue
 			}
 			return fail(fmt.Errorf("attach %s/%s: %w", a.group, a.name, err), links)
@@ -497,15 +505,19 @@ func LoadAndAttachSys(opts SysLoadOptions) (*SysRunner, error) {
 	}
 
 	return &SysRunner{
-		objs:        objs,
-		links:       links,
-		pinDir:      opts.PinDir,
-		lsmAttached: useLSM,
+		objs:           objs,
+		links:          links,
+		pinDir:         opts.PinDir,
+		lsmAttached:    useLSM,
+		fentryAttached: fentryAttached,
 	}, nil
 }
 
 // LSMAttached reports whether Tier-2 BPF LSM hooks are attached.
 func (r *SysRunner) LSMAttached() bool { return r.lsmAttached }
+
+// FentryAttached reports whether the Tier-1 fentry/commit_creds trampoline is attached.
+func (r *SysRunner) FentryAttached() bool { return r.fentryAttached }
 
 func (r *SysRunner) Stats() (SysStats, error) {
 	s, err := readSysStats(r.objs.SysStatsMap, r.objs.SysCtrlMap)
@@ -1576,6 +1588,22 @@ func VerifySysAll() (VerifyReport, error) {
 				LogLevel: ebpf.LogLevelStats,
 			},
 		})
+		if err != nil && !HasBPFLSM() && (errors.Is(err, ebpf.ErrNotSupported) || strings.Contains(err.Error(), "LSM hook not supported")) {
+			// Kernels compiled without CONFIG_BPF_LSM (e.g. Alpine -virt) cannot
+			// load optional Tier-2 lsm/* programs; verify all 15 Tier-1 programs.
+			tier1Spec, serr := loadSysv2()
+			if serr != nil {
+				return rep, serr
+			}
+			for _, lsmName := range sysLSMPrograms {
+				delete(tier1Spec.Programs, lsmName)
+			}
+			coll, err = ebpf.NewCollectionWithOptions(tier1Spec, ebpf.CollectionOptions{
+				Programs: ebpf.ProgramOptions{
+					LogLevel: ebpf.LogLevelStats,
+				},
+			})
+		}
 		if err != nil {
 			return rep, fmt.Errorf("kernel verifier rejected sysv2: %+v", err)
 		}
@@ -1590,24 +1618,28 @@ func VerifySysAll() (VerifyReport, error) {
 			FloatOps:      0,
 		}
 		if coll != nil {
-			log := coll.Programs[name].VerifierLog
-			pr.VerifiedInKernel = true
-			pr.ProcessedInsns = parseMatchInt(reProcessed, log)
-			pr.StackDepthBytes = parseMatchInt(reStack, log)
-			pr.MaxStatesPerInsn = parseMatchInt(reMaxStates, log)
-			pr.TotalStates = parseMatchInt(reTotalState, log)
-			pr.PeakStates = parseMatchInt(rePeakState, log)
-			for _, line := range splitLines(log) {
-				if reProcessed.MatchString(line) {
-					pr.VerifierStatsLine = line
-					break
+			if prog := coll.Programs[name]; prog != nil {
+				log := prog.VerifierLog
+				pr.VerifiedInKernel = true
+				pr.ProcessedInsns = parseMatchInt(reProcessed, log)
+				pr.StackDepthBytes = parseMatchInt(reStack, log)
+				pr.MaxStatesPerInsn = parseMatchInt(reMaxStates, log)
+				pr.TotalStates = parseMatchInt(reTotalState, log)
+				pr.PeakStates = parseMatchInt(rePeakState, log)
+				for _, line := range splitLines(log) {
+					if reProcessed.MatchString(line) {
+						pr.VerifierStatsLine = line
+						break
+					}
 				}
-			}
-			if pr.StackDepthBytes > 512 {
-				return rep, fmt.Errorf("sys program %s stack %d > 512", name, pr.StackDepthBytes)
-			}
-			if pr.ProcessedInsns <= 0 || pr.ProcessedInsns >= 1_000_000 {
-				return rep, fmt.Errorf("sys program %s processed insns out of bounds: %d", name, pr.ProcessedInsns)
+				if pr.StackDepthBytes > 512 {
+					return rep, fmt.Errorf("sys program %s stack %d > 512", name, pr.StackDepthBytes)
+				}
+				if pr.ProcessedInsns <= 0 || pr.ProcessedInsns >= 1_000_000 {
+					return rep, fmt.Errorf("sys program %s processed insns out of bounds: %d", name, pr.ProcessedInsns)
+				}
+			} else if strings.HasPrefix(name, "sys_lsm_") {
+				pr.VerifierStatsLine = "kernel lacks CONFIG_BPF_LSM"
 			}
 		}
 		rep.Programs = append(rep.Programs, pr)

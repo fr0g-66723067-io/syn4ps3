@@ -129,21 +129,38 @@ chmod +x "syn4ps3_${VERSION}_${OS}_${ARCH}"
 
 Only **Go `1.27.3+`** (`CGO_ENABLED=0`) is needed (`make build` or `go build -o bin/syn4ps3 ./cmd/syn4ps3`). To recompile the eBPF C sources (`bpf/*.c`) on Linux, install `clang` + `bpftool` and run `make generate`.
 
-### Platform matrix
+### Platform & Kernel Compatibility Matrix
 
 | Target | CLI, SDK, Trainers, `*-serve-udp`, `mcp-serve`, Static `verify` | Linux Kernel eBPF / XDP / LSM Runtime |
 | --- | --- | --- |
-| `linux/amd64` | Full | Full (Linux `5.8+` v1 / `sys` tracepoints; `5.17+` v2 & plugins; `CONFIG_DEBUG_INFO_BTF=y`; tested on Linux `7.0`) |
-| `linux/arm64` | Full | Full CO-RE little-endian (verified on `aarch64` Linux `6.8.0-147-generic` QEMU: 38/38 programs + BPF tests) |
+| `linux/amd64` | Full | Full (`CONFIG_DEBUG_INFO_BTF=y`; verified across Linux `5.14` RHEL 9 backport through `7.0`) |
+| `linux/arm64` | Full | Full CO-RE little-endian (verified on `aarch64` Linux `6.8.0-147-generic` QEMU: 38/38 programs + 24/24 BPF tests) |
 | `darwin/amd64`, `darwin/arm64`, `windows/amd64` | Full | Userspace only (kernel attach commands return `ErrLinuxOnly`) |
+
+Verified Linux kernel matrix (live `syn4ps3 verify` + 24-test `BPF_PROG_TEST_RUN` + `LoadAndAttachSys` suite):
+
+| Distro | Arch | Kernel | BPF LSM | `syn4ps3 verify` | `bpf.test` |
+| --- | --- | --- | :---: | :---: | :---: |
+| Ubuntu 26.04 | `x86_64` | `7.0.0-48-generic` | Enabled | **38/38** (`float_ops=0`) | **24/24 PASS** |
+| Debian 13 (trixie) | `x86_64` | `6.12.111+deb13-cloud-amd64` | Enabled | **38/38** (`float_ops=0`) | **24/24 PASS** |
+| Alpine Linux 3.22 | `x86_64` | `6.12.110-0-virt` | Optional (absent in `-virt`) | **29/38** + 9 LSM skipped | **24/24 PASS** |
+| Ubuntu 24.04.5 LTS | `x86_64` | `6.8.0-142-generic` | Boot opt-in (`lsm=...,bpf`) | **38/38** (`float_ops=0`) | **24/24 PASS** |
+| Ubuntu 24.04 LTS | `arm64` | `6.8.0-147-generic` (QEMU) | Boot opt-in | **38/38** (`float_ops=0`) | **24/24 PASS** |
+| Rocky Linux 9.8 (RHEL 9) | `x86_64` | `5.14.0-687.10.1.el9_8.0.1` | Enabled | **38/38** (`float_ops=0`) | **24/24 PASS** |
 
 ---
 
 ## Go SDK & Runnable Examples
 
-Import `github.com/fr0g-66723067-io/syn4ps3/pkg/syn4ps3` in any Go module (**100% Go stdlib, zero third-party dependencies**, cross-OS):
+Import `github.com/fr0g-66723067-io/syn4ps3/pkg/syn4ps3` in any Go module (**100% Go stdlib, zero third-party dependencies**, cross-OS). It includes dual-stack IPv4/IPv6 inference and control clients, Swarm Coordinator RPCs, userspace v1/v2 servers, PCAP/PCAPNG flow extraction, trainers/quantizers, and Ed25519 `"SYNS"` v1/v2 model signing and fail-closed anti-rollback verification (`SignSysModelWithEpoch` / `VerifySysModelWithEpoch`):
 
 ```go
+// Sign and verify a quantized model with monotonic anti-rollback epoch:
+pub, priv, _ := syn4ps3.GenerateSysModelKeypair()
+env, _ := syn4ps3.SignSysModelWithEpoch(model, priv, 3)
+verified, epoch, sha256Hex, err := syn4ps3.VerifySysModelWithEpoch(env, pub, 3)
+
+// Run line-rate v2 inference over UDP:
 cl, err := syn4ps3.DialV2("10.99.7.2:9998", 250*time.Millisecond, 2, 1)
 if err != nil {
 	panic(err)
