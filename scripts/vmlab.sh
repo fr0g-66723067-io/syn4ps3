@@ -289,7 +289,8 @@ launch_vm() {
     -netdev "${mgmt_netdev}" \
     -device "virtio-net-pci,netdev=mgmt,mac=${mgmt_mac}" \
     -netdev "${data_netdev}" \
-    -device "virtio-net-pci,netdev=data,mac=${data_mac},gso=off,guest_tso4=off,guest_tso6=off,guest_ecn=off,guest_ufo=off,mrg_rxbuf=off"
+    -device "virtio-net-pci,netdev=data,mac=${data_mac},gso=off,guest_tso4=off,guest_tso6=off,guest_ecn=off,guest_ufo=off,mrg_rxbuf=off" \
+    9>&-
 
   echo "[vmlab] started ${name} (pid $(cat "${pidfile}"), ssh=127.0.0.1:${ssh_port}, net=${net_mode})"
 }
@@ -314,7 +315,10 @@ acquire_lock() {
   if command -v flock >/dev/null 2>&1; then
     mkdir -p "${VM_DIR}"
     exec 9>"${VM_DIR}/.lock"
-    flock 9
+    if ! flock -n 9; then
+      echo "[vmlab] Waiting for lock ${VM_DIR}/.lock..." >&2
+      flock -w 30 9 || die "timed out waiting for ${VM_DIR}/.lock (check for another running vmlab.sh or stale QEMU process holding the lock)"
+    fi
   fi
 }
 
