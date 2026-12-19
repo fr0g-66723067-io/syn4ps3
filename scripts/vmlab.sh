@@ -75,9 +75,57 @@ ensure_base_image() {
   fi
   need_cmd curl
   mkdir -p "$(dirname "${VM_BASE_IMAGE}")"
-  echo "[vmlab] Downloading base cloud image to ${VM_BASE_IMAGE}..."
-  curl -fsSL -o "${VM_BASE_IMAGE}.tmp" "${VM_IMAGE_URL}"
-  mv "${VM_BASE_IMAGE}.tmp" "${VM_BASE_IMAGE}"
+
+  local tmp="${VM_BASE_IMAGE}.tmp"
+  if [[ -s "${tmp}" ]]; then
+    local have remote_len
+    have="$(stat -c %s "${tmp}" 2>/dev/null || wc -c < "${tmp}")"
+    remote_len="$(curl -fsIL --connect-timeout 10 "${VM_IMAGE_URL}" 2>/dev/null \
+      | awk 'tolower($1)=="content-length:" {gsub("\r","",$2); len=$2} END {print len}')"
+    if [[ "${remote_len}" =~ ^[0-9]+$ ]] && (( have > remote_len )); then
+      echo "[vmlab] Existing partial file (${have} B) is larger than remote (${remote_len} B); restarting download..."
+      rm -f "${tmp}"
+    fi
+  fi
+
+  if [[ -s "${tmp}" ]]; then
+    local have
+    have="$(stat -c %s "${tmp}" 2>/dev/null || wc -c < "${tmp}")"
+    echo "[vmlab] Resuming base cloud image download (${have} bytes already fetched) -> ${VM_BASE_IMAGE}"
+  else
+    echo "[vmlab] Downloading base cloud image -> ${VM_BASE_IMAGE}"
+    echo "[vmlab]   url: ${VM_IMAGE_URL}"
+    echo "[vmlab]   tip: set VM_BASE_IMAGE=/path/to/local.img to skip download"
+  fi
+
+  local curl_args=(
+    -fL
+    --progress-bar
+    -C -
+    --connect-timeout 20
+    --speed-limit 1024
+    --speed-time 30
+    --retry 5
+    --retry-delay 3
+    --retry-all-errors
+    -o "${tmp}"
+    "${VM_IMAGE_URL}"
+  )
+
+  local rc=0
+  curl "${curl_args[@]}" || rc=$?
+  if [[ "${rc}" -eq 33 ]]; then
+    # HTTP range error (server rejected resume or stale .tmp larger than remote): restart cleanly.
+    echo "[vmlab] Resume range rejected (curl exit 33); restarting download from byte 0..." >&2
+    rm -f "${tmp}"
+    rc=0
+    curl "${curl_args[@]}" || rc=$?
+  fi
+  if [[ "${rc}" -ne 0 ]]; then
+    die "download failed (curl exit ${rc}); partial file kept at ${tmp} — re-run 'make vm-up' to resume"
+  fi
+
+  mv "${tmp}" "${VM_BASE_IMAGE}"
 }
 
 ensure_ssh_key() {
