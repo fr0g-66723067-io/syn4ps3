@@ -310,13 +310,22 @@ wait_for_ssh() {
   die "timed out waiting for SSH on ${name} (127.0.0.1:${port}); see ${VM_DIR}/${name}-serial.log"
 }
 
+acquire_lock() {
+  if command -v flock >/dev/null 2>&1; then
+    mkdir -p "${VM_DIR}"
+    exec 9>"${VM_DIR}/.lock"
+    flock 9
+  fi
+}
+
 sync_binary() {
   local name="$1"
   local port="$2"
   if [[ -x "${SYN4PS3_BIN}" ]]; then
-    scp "${SSH_OPTS[@]}" -P "${port}" "${SYN4PS3_BIN}" "${VM_USER}@127.0.0.1:/tmp/syn4ps3" >/dev/null
+    local remote_tmp="/tmp/syn4ps3.$$"
     ssh "${SSH_OPTS[@]}" -p "${port}" "${VM_USER}@127.0.0.1" \
-      "sudo install -m 0755 /tmp/syn4ps3 /usr/local/bin/syn4ps3 && rm -f /tmp/syn4ps3"
+      "cat > '${remote_tmp}' && sudo install -m 0755 '${remote_tmp}' /usr/local/bin/syn4ps3; rc=\$?; rm -f '${remote_tmp}'; exit \$rc" \
+      < "${SYN4PS3_BIN}"
   fi
 }
 
@@ -453,12 +462,12 @@ cmd_ssh() {
 }
 
 case "${1:-}" in
-  up) cmd_up ;;
-  down) cmd_down ;;
-  clean) cmd_clean ;;
+  up) acquire_lock; cmd_up ;;
+  down) acquire_lock; cmd_down ;;
+  clean) acquire_lock; cmd_clean ;;
   status) cmd_status ;;
-  isolate) cmd_set_net_mode "isolated" ;;
-  expose) cmd_set_net_mode "exposed" ;;
+  isolate) acquire_lock; cmd_set_net_mode "isolated" ;;
+  expose) acquire_lock; cmd_set_net_mode "exposed" ;;
   ssh) shift; cmd_ssh "$@" ;;
   *)
     echo "usage: $0 {up|down|clean|status|isolate|expose|ssh <source|target> [cmd...]}" >&2
