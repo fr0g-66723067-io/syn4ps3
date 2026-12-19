@@ -191,7 +191,34 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
 | `make eval-sys-corpus` | `sudo` | [scripts/eval_sys_corpus.sh](../scripts/eval_sys_corpus.sh): capture **1,193** post-trigger Linux 7.0 real kernel vectors across all **8/8 classes (`0..7`)** (including 251 real `priv_escalation`) into `testdata/v2_sys_real_corpus.csv` and run the QAT confusion-matrix gate |
 | `make eval-sys-blind` | `sudo` | [scripts/eval_sys_blind.sh](../scripts/eval_sys_blind.sh): cgroup-scoped independent blind benchmark measured on Linux 7.0 — `0.00%` (`0/500`) blind benign FP, `11` live autopilot promotions, `5/5` unseen OOD attacks caught (`memfd` `1`, CLI `unshare` `2`, 50ms slow-drip `nginx->python3` cred-exfil `14`, ctypes `ptrace` `5`, raw `io_uring` `1`), and `667/667` (`bad=0`) wall-clock ECS `@timestamp` lines delivered over HTTP (`BLIND_EVAL_OK`) |
 | `make verify-arm64` | User (QEMU) | [scripts/verify_arm64_qemu.sh](../scripts/verify_arm64_qemu.sh): boot real Linux `6.8.0-147-generic` `aarch64` kernel in QEMU and verify all 38/38 CO-RE eBPF programs (`v1`, `v2`, `plugins`, `sys`) + `BPF_PROG_TEST_RUN` suites (including `TestVerifySysAll`) |
+| `make vm-up` | User (QEMU/KVM) | [scripts/vmlab.sh](../scripts/vmlab.sh): boot isolated 2-VM lab (`source` + `target`) over a point-to-point L2 `eth-lab` link (`10.99.42.10/24` <-> `10.99.42.20/24`), deploy `bin/syn4ps3` to `/usr/local/bin/syn4ps3` on both VMs, and verify `eth-lab` connectivity |
+| `make vm-status` | User | Print running state, PIDs, localhost SSH ports (`2221`/`2222`), and `eth-lab` IPs for `source` and `target` |
+| `make vm-ssh-source` / `vm-ssh-target` | User | Open an SSH shell into the `source` (`127.0.0.1:2221`) or `target` (`127.0.0.1:2222`) VM using the lab keypair in `.vmlab/id_ed25519` |
+| `make vm-down` / `vm-clean` | User | Stop both VMs (`vm-down`), or stop and remove `.vmlab/` overlays and seed ISOs while keeping the base image cache (`vm-clean`; set `VM_PURGE_CACHE=1` to purge the cache too) |
 | `make test-all` | `sudo` | Complete verification + unit + BPF + `test-sys` + all E2E + benchmark pipeline |
+
+### 2-VM Isolated Capture & XDP Lab (`make vm-up`)
+
+[scripts/vmlab.sh](../scripts/vmlab.sh) provisions two unprivileged QEMU/KVM Ubuntu 24.04 cloud-image VMs with thin copy-on-write qcow2 overlays (`.vmlab/`):
+
+| VM | Management NIC (`eth-mgmt`) | Isolated Data NIC (`eth-lab`) | Role |
+| --- | --- | --- | --- |
+| `source` | `127.0.0.1:2221` (SSH) | `10.99.42.10/24` (`52:54:00:42:01:10`) | Traffic generator (add extra source-IP aliases for multi-class `--ip-labels`) |
+| `target` | `127.0.0.1:2222` (SSH) | `10.99.42.20/24` (`52:54:00:42:01:20`) | Ingress PCAP capture (`tcpdump -i eth-lab -Q in`) and inline `syn4ps3 v2-serve --iface eth-lab` |
+
+- **Native XDP & packet fidelity**: `eth-lab` connects `source` and `target` over a local QEMU L2 socket (`127.0.0.1:19420`) with `virtio-net-pci` GSO/TSO/UFO/mergeable-rxbuf disabled (`ethtool -K eth-lab gro off lro off tso off gso off`), so native XDP attaches cleanly and packet lengths/IATs are not coalesced.
+- **Common overrides**: `VM_BASE_IMAGE` (reuse a local `.img`/`.qcow2` cloud image instead of downloading), `VM_CACHE_DIR` (default `/tmp/syn4ps3-vm-cache`), `VM_DIR` (default `.vmlab`), `VM_MEM_MB` (`1024`), `VM_CPUS` (`2`), `VM_SOURCE_SSH_PORT` (`2221`), `VM_TARGET_SSH_PORT` (`2222`), `VM_LINK_PORT` (`19420`), `VM_SOURCE_IP` (`10.99.42.10`), `VM_TARGET_IP` (`10.99.42.20`).
+- **Capture -> extract -> train loop**:
+  ```bash
+  make vm-up
+  # On target: capture ingress-only packets on eth-lab (-U flushes per packet)
+  ./scripts/vmlab.sh ssh target "sudo tcpdump -U -i eth-lab -Q in -nn -s 128 -c 200 -w /tmp/benign.pcap"
+  # Copy PCAP back, extract kernel-exact 64-D int8 features, and train for inline XDP (--scale none)
+  scp -i .vmlab/id_ed25519 -P 2222 lab@127.0.0.1:/tmp/benign.pcap ./benign.pcap
+  ./bin/syn4ps3 v2-extract-pcap --in ./benign.pcap --out ./flows.csv --label benign_web --stride 4 --min-packets 4
+  ./bin/syn4ps3 v2-train --dataset ./flows.csv --scale none --out-weights ./my_xdp.json --out-samples ""
+  make vm-down
+  ```
 
 ### Measured Linux 7.0 Performance Summary (veth `XDPDriverMode`, single worker)
 

@@ -16,7 +16,9 @@ RELEASE_LDFLAGS ?= -s -w $(LDFLAGS)
 
 .PHONY: all vmlinux generate build train v2-train sys-train python-env check verify-static verify-kernel verify verify-arm64 \
 	test test-bpf test-sys test-sys-redteam test-sys-swarm test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
-	bench-e2e bench-v2 bench-sys eval-sys-corpus eval-sys-blind test-all release-gate release-binaries verify-release release clean
+	bench-e2e bench-v2 bench-sys eval-sys-corpus eval-sys-blind test-all \
+	vm-up vm-down vm-clean vm-status vm-ssh-source vm-ssh-target \
+	release-gate release-binaries verify-release release clean
 
 all: build
 
@@ -86,6 +88,25 @@ verify: verify-static verify-kernel
 
 verify-arm64:
 	./scripts/verify_arm64_qemu.sh
+
+# Local 2-VM QEMU/KVM lab (source + target) with an isolated point-to-point L2 link (eth-lab).
+vm-up: build
+	./scripts/vmlab.sh up
+
+vm-down:
+	./scripts/vmlab.sh down
+
+vm-clean:
+	./scripts/vmlab.sh clean
+
+vm-status:
+	./scripts/vmlab.sh status
+
+vm-ssh-source:
+	./scripts/vmlab.sh ssh source
+
+vm-ssh-target:
+	./scripts/vmlab.sh ssh target
 
 test:
 	$(GO) test -race -count=1 ./...

@@ -204,6 +204,8 @@ make test-sys-redteam # red-team checks (LRU churn, slow-drip OCSF, SYNS v2 epoc
 make eval-sys-blind   # independent blind benchmark (benign soak, autopilot, 5 unseen OOD attacks, ECS sink)
 make test-v2          # 2-netns native XDPDriverMode inline-defense & throughput suite
 make test-swarm       # 3-netns XDP + MCP + cold-ARP + 30% packet-loss chaos suite
+make vm-up            # boot isolated 2-VM QEMU/KVM lab (source + target on eth-lab) for capture & XDP testing
+make vm-down          # stop the 2-VM lab (make vm-clean removes overlays/state)
 ```
 
 See [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md#5-verification-testing--measured-performance) for the full `Makefile` target list and measured Linux 7.0 latency/throughput numbers.

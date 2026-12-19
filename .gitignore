@@ -14,5 +14,6 @@ coverage.out
 *~
 .DS_Store
 .venv/
+.vmlab/
 __pycache__/
 *.py[cod]
