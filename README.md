@@ -205,6 +205,8 @@ make eval-sys-blind   # independent blind benchmark (benign soak, autopilot, 5 u
 make test-v2          # 2-netns native XDPDriverMode inline-defense & throughput suite
 make test-swarm       # 3-netns XDP + MCP + cold-ARP + 30% packet-loss chaos suite
 make vm-up            # boot isolated 2-VM QEMU/KVM lab (source + target on eth-lab) for capture & XDP testing
+make vm-isolate       # block guest internet/host egress via QEMU restrict=on while keeping eth-lab + SSH
+make vm-expose        # temporarily restore guest outbound internet for package/setup work
 make vm-down          # stop the 2-VM lab (make vm-clean removes overlays/state)
 ```
 

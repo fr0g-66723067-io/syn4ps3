@@ -37,6 +37,7 @@ SOURCE_DATA_MAC="52:54:00:42:01:10"
 TARGET_DATA_MAC="52:54:00:42:01:20"
 
 KEY_PATH="${VM_DIR}/id_ed25519"
+NET_MODE_FILE="${VM_DIR}/net-mode"
 
 SSH_OPTS=(
   -i "${KEY_PATH}"
@@ -67,6 +68,27 @@ is_running() {
     fi
   fi
   return 1
+}
+
+current_net_mode() {
+  if [[ "${VM_ISOLATED:-0}" == "1" ]]; then
+    echo "isolated"
+    return 0
+  fi
+  if [[ -f "${NET_MODE_FILE}" ]] && [[ "$(cat "${NET_MODE_FILE}" 2>/dev/null || true)" == "isolated" ]]; then
+    echo "isolated"
+    return 0
+  fi
+  echo "exposed"
+}
+
+live_net_mode() {
+  local pid="$1"
+  if [[ -r "/proc/${pid}/cmdline" ]] && tr '\0' ' ' < "/proc/${pid}/cmdline" | grep -q "restrict=on"; then
+    echo "isolated"
+  else
+    echo "exposed"
+  fi
 }
 
 ensure_base_image() {
@@ -243,6 +265,13 @@ launch_vm() {
 
   local pidfile="${VM_DIR}/${name}.pid"
   local log="${VM_DIR}/${name}-serial.log"
+  local net_mode mgmt_netdev
+  net_mode="$(current_net_mode)"
+  if [[ "${net_mode}" == "isolated" ]]; then
+    mgmt_netdev="user,id=mgmt,restrict=on,hostfwd=tcp:127.0.0.1:${ssh_port}-:22"
+  else
+    mgmt_netdev="user,id=mgmt,hostfwd=tcp:127.0.0.1:${ssh_port}-:22"
+  fi
   rm -f "${pidfile}"
 
   "${QEMU}" \
@@ -257,12 +286,12 @@ launch_vm() {
     -serial "file:${log}" \
     -drive "file=${VM_DIR}/${name}.qcow2,format=qcow2,if=virtio" \
     -drive "file=${VM_DIR}/${name}-seed.iso,format=raw,media=cdrom,readonly=on" \
-    -netdev "user,id=mgmt,hostfwd=tcp:127.0.0.1:${ssh_port}-:22" \
+    -netdev "${mgmt_netdev}" \
     -device "virtio-net-pci,netdev=mgmt,mac=${mgmt_mac}" \
     -netdev "${data_netdev}" \
     -device "virtio-net-pci,netdev=data,mac=${data_mac},gso=off,guest_tso4=off,guest_tso6=off,guest_ecn=off,guest_ufo=off,mrg_rxbuf=off"
 
-  echo "[vmlab] started ${name} (pid $(cat "${pidfile}"), ssh=127.0.0.1:${ssh_port})"
+  echo "[vmlab] started ${name} (pid $(cat "${pidfile}"), ssh=127.0.0.1:${ssh_port}, net=${net_mode})"
 }
 
 wait_for_ssh() {
@@ -327,10 +356,10 @@ cmd_up() {
   ssh "${SSH_OPTS[@]}" -p "${VM_SOURCE_SSH_PORT}" "${VM_USER}@127.0.0.1" \
     "ping -I eth-lab -c 2 -W 2 ${VM_TARGET_IP}" >/dev/null
 
-  echo "[vmlab] READY:"
+  echo "[vmlab] READY (net=$(current_net_mode)):"
   echo "  source: ssh -i ${KEY_PATH} -p ${VM_SOURCE_SSH_PORT} ${VM_USER}@127.0.0.1  (eth-lab=${VM_SOURCE_IP}/24)"
   echo "  target: ssh -i ${KEY_PATH} -p ${VM_TARGET_SSH_PORT} ${VM_USER}@127.0.0.1  (eth-lab=${VM_TARGET_IP}/24)"
-  echo "  quick:  make vm-ssh-source  |  make vm-ssh-target  |  make vm-down"
+  echo "  quick:  make vm-ssh-source  |  make vm-ssh-target  |  make vm-isolate  |  make vm-expose  |  make vm-down"
 }
 
 stop_vm() {
@@ -370,8 +399,21 @@ cmd_clean() {
   echo "[vmlab] Cleaned ${VM_DIR} (base image cache kept at ${VM_CACHE_DIR}; set VM_PURGE_CACHE=1 to remove)"
 }
 
+cmd_set_net_mode() {
+  local mode="$1"
+  mkdir -p "${VM_DIR}"
+  echo "${mode}" > "${NET_MODE_FILE}"
+  if is_running "source" || is_running "target"; then
+    echo "[vmlab] Switching running VMs to net=${mode} (hypervisor QEMU restrict=$( [[ "${mode}" == "isolated" ]] && echo on || echo off ))..."
+    cmd_down
+    cmd_up
+  else
+    echo "[vmlab] Network mode set to ${mode} (will apply on next 'make vm-up')"
+  fi
+}
+
 cmd_status() {
-  local name port ip state pid
+  local name port ip state pid net
   for name in source target; do
     if [[ "${name}" == "source" ]]; then
       port="${VM_SOURCE_SSH_PORT}"
@@ -383,10 +425,12 @@ cmd_status() {
     if is_running "${name}"; then
       pid="$(cat "${VM_DIR}/${name}.pid")"
       state="running (pid ${pid})"
+      net="$(live_net_mode "${pid}")"
     else
       state="stopped"
+      net="$(current_net_mode)"
     fi
-    printf "%-8s %-20s ssh=127.0.0.1:%-5s eth-lab=%s/24\n" "${name}" "${state}" "${port}" "${ip}"
+    printf "%-8s %-20s ssh=127.0.0.1:%-5s eth-lab=%-14s net=%s\n" "${name}" "${state}" "${port}" "${ip}/24" "${net}"
   done
 }
 
@@ -413,9 +457,11 @@ case "${1:-}" in
   down) cmd_down ;;
   clean) cmd_clean ;;
   status) cmd_status ;;
+  isolate) cmd_set_net_mode "isolated" ;;
+  expose) cmd_set_net_mode "exposed" ;;
   ssh) shift; cmd_ssh "$@" ;;
   *)
-    echo "usage: $0 {up|down|clean|status|ssh <source|target> [cmd...]}" >&2
+    echo "usage: $0 {up|down|clean|status|isolate|expose|ssh <source|target> [cmd...]}" >&2
     exit 2
     ;;
 esac
