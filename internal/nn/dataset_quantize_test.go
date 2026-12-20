@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -230,6 +232,98 @@ func TestQuantizeV1AndV2ExternalWeights(t *testing.T) {
 	// Also verify QuantizeV2 with nil calibration samples succeeds analytically.
 	if _, err := QuantizeV2(fw2, nil); err != nil {
 		t.Fatalf("QuantizeV2(no calib): %v", err)
+	}
+}
+
+func TestBYODatasetMaxBytesAndStreamingPaths(t *testing.T) {
+	if MaxDatasetBytes < 1024*1024*1024 {
+		t.Fatalf("expected MaxDatasetBytes >= 1 GiB, got %d", MaxDatasetBytes)
+	}
+	syn := GenerateV2Dataset(303, 6)
+	var csvBuf bytes.Buffer
+	for i := 0; i < V2InDim; i++ {
+		fmt.Fprintf(&csvBuf, "f%d,", i)
+	}
+	csvBuf.WriteString("label\n")
+	for _, s := range syn {
+		for i := 0; i < V2InDim; i++ {
+			fmt.Fprintf(&csvBuf, "%d,", s.Features[i])
+		}
+		fmt.Fprintf(&csvBuf, "%d\n", s.Label)
+	}
+	csvPath := filepath.Join(t.TempDir(), "v2_stream.csv")
+	if err := os.WriteFile(csvPath, csvBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fileSize := int64(csvBuf.Len())
+
+	// Reject when file exceeds explicit MaxBytes.
+	if _, _, err := LoadV2Dataset(csvPath, DatasetOptions{Scale: ScaleNone, MaxBytes: fileSize - 1}); err == nil {
+		t.Fatalf("expected error when file size %d > MaxBytes %d", fileSize, fileSize-1)
+	}
+	// Accept exact size match with direct int8 ScaleNone fast path.
+	direct, scDirect, err := LoadV2Dataset(csvPath, DatasetOptions{Scale: ScaleNone, MaxBytes: fileSize})
+	if err != nil {
+		t.Fatalf("LoadV2Dataset exact MaxBytes: %v", err)
+	}
+	if scDirect.Mode != ScaleNone || len(direct) != len(syn) {
+		t.Fatalf("unexpected direct load: n=%d mode=%s", len(direct), scDirect.Mode)
+	}
+	// Accept with MaxBytes < 0 (unlimited) and verify parity with ScaleAuto.
+	autoSamples, scAuto, err := LoadV2Dataset(csvPath, DatasetOptions{Scale: ScaleAuto, MaxBytes: -1})
+	if err != nil {
+		t.Fatalf("LoadV2Dataset unlimited: %v", err)
+	}
+	if scAuto.Mode != ScaleNone || len(autoSamples) != len(direct) {
+		t.Fatalf("unexpected auto load: n=%d mode=%s", len(autoSamples), scAuto.Mode)
+	}
+	for i := range syn {
+		if direct[i] != syn[i] || autoSamples[i] != syn[i] {
+			t.Fatalf("row %d mismatch between direct/auto/source", i)
+		}
+	}
+	// Verify pre-fitted Scaler direct path matches flat-float path.
+	csvFloat := buildSeparableFloatCSV(InDim, OutDim, 8, 77, nil)
+	floatPath := filepath.Join(t.TempDir(), "v1_float.csv")
+	if err := os.WriteFile(floatPath, csvFloat, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fittedSamples, fittedSc, err := LoadV1Dataset(floatPath, DatasetOptions{Scale: ScaleZScore})
+	if err != nil {
+		t.Fatalf("LoadV1Dataset zscore: %v", err)
+	}
+	prefitSamples, _, err := LoadV1Dataset(floatPath, DatasetOptions{Scaler: &fittedSc})
+	if err != nil {
+		t.Fatalf("LoadV1Dataset pre-fitted scaler: %v", err)
+	}
+	if len(prefitSamples) != len(fittedSamples) {
+		t.Fatalf("length mismatch: %d vs %d", len(prefitSamples), len(fittedSamples))
+	}
+	for i := range fittedSamples {
+		if prefitSamples[i] != fittedSamples[i] {
+			t.Fatalf("pre-fitted direct path mismatch at %d", i)
+		}
+	}
+}
+
+func TestTrainV2ParallelChunkDeterminism(t *testing.T) {
+	// 256 per class * 8 classes = 2048 samples -> exercises chunked parallel path.
+	trainSet := GenerateV2Dataset(505, 256)
+	testSet := GenerateV2Dataset(506, 16)
+
+	prev := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(prev)
+	rep1, err := TrainV2OnDataset(505, 6, trainSet, testSet)
+	if err != nil {
+		t.Fatalf("TrainV2OnDataset(GOMAXPROCS=1): %v", err)
+	}
+	runtime.GOMAXPROCS(4)
+	rep4, err := TrainV2OnDataset(505, 6, trainSet, testSet)
+	if err != nil {
+		t.Fatalf("TrainV2OnDataset(GOMAXPROCS=4): %v", err)
+	}
+	if rep1.Model != rep4.Model {
+		t.Fatalf("parallel chunked training diverged between GOMAXPROCS=1 and GOMAXPROCS=4")
 	}
 }
 

@@ -269,7 +269,13 @@ func TestCLIV2ServeUDPAndFloatInputScaler(t *testing.T) {
 	}
 	v2W := filepath.Join(tmp, "v2_w.json")
 	v2Sc := filepath.Join(tmp, "v2_sc.json")
-	if rc := run([]string{"v2-train", "--dataset", v2CSV, "--epochs", "15", "--out-weights", v2W, "--out-samples", "", "--out-scaler", v2Sc}); rc != 0 {
+	if rc := run([]string{"v2-train", "--dataset", v2CSV, "--max-dataset-bytes", "-1", "--out-weights", v2W, "--out-samples", ""}); rc != 2 {
+		t.Fatalf("v2-train negative --max-dataset-bytes: got rc=%d want 2", rc)
+	}
+	if rc := run([]string{"v2-train", "--dataset", v2CSV, "--max-dataset-bytes", "64", "--out-weights", v2W, "--out-samples", ""}); rc == 0 {
+		t.Fatalf("v2-train with tiny --max-dataset-bytes unexpectedly succeeded")
+	}
+	if rc := run([]string{"v2-train", "--dataset", v2CSV, "--max-dataset-bytes", "0", "--epochs", "15", "--out-weights", v2W, "--out-samples", "", "--out-scaler", v2Sc}); rc != 0 {
 		t.Fatalf("v2-train failed rc=%d", rc)
 	}
 	m2, err := nn.LoadV2JSON(v2W)

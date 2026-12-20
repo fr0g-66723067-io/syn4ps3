@@ -23,6 +23,16 @@ func parseLabelList(spec string) []string {
 	return out
 }
 
+func resolveMaxDatasetBytes(flagVal int64) (int64, error) {
+	if flagVal < 0 {
+		return 0, errUsage("--max-dataset-bytes must be >= 0 (0 = unlimited)")
+	}
+	if flagVal == 0 {
+		return -1, nil
+	}
+	return flagVal, nil
+}
+
 func cmdQuantize(args []string) error {
 	fs := flag.NewFlagSet("quantize", flag.ContinueOnError)
 	inPath := fs.String("in", "", "path to external float64 v1 weights JSON (required)")
@@ -32,12 +42,17 @@ func cmdQuantize(args []string) error {
 	scale := fs.String("scale", nn.ScaleAuto, "calibration feature scaling: auto, none, maxabs, minmax, or zscore")
 	scalerPath := fs.String("scaler", "", "optional pre-fitted Scaler JSON to apply to --calib")
 	labelsSpec := fs.String("labels", "", "optional comma-separated class names for string labels in --calib")
+	maxDatasetBytes := fs.Int64("max-dataset-bytes", nn.MaxDatasetBytes, "maximum calibration dataset file size in bytes (0 = unlimited)")
 	asJSON := fs.Bool("json", false, "print quantization parity report as JSON")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *inPath == "" || *outWeights == "" {
 		return errUsage("quantize requires --in and --out-weights")
+	}
+	maxBytes, err := resolveMaxDatasetBytes(*maxDatasetBytes)
+	if err != nil {
+		return err
 	}
 
 	fw, err := nn.LoadFloatV1WeightsJSON(*inPath)
@@ -47,9 +62,10 @@ func cmdQuantize(args []string) error {
 	var calib []nn.Sample
 	if *calibPath != "" {
 		opts := nn.DatasetOptions{
-			Format: *format,
-			Scale:  *scale,
-			Labels: parseLabelList(*labelsSpec),
+			Format:   *format,
+			Scale:    *scale,
+			Labels:   parseLabelList(*labelsSpec),
+			MaxBytes: maxBytes,
 		}
 		if *scalerPath != "" {
 			sc, err := nn.LoadScalerJSON(*scalerPath)
@@ -94,12 +110,17 @@ func cmdV2Quantize(args []string) error {
 	scale := fs.String("scale", nn.ScaleAuto, "calibration feature scaling: auto, none, maxabs, minmax, or zscore")
 	scalerPath := fs.String("scaler", "", "optional pre-fitted Scaler JSON to apply to --calib")
 	labelsSpec := fs.String("labels", "", "optional comma-separated class names for string labels in --calib")
+	maxDatasetBytes := fs.Int64("max-dataset-bytes", nn.MaxDatasetBytes, "maximum calibration dataset file size in bytes (0 = unlimited)")
 	asJSON := fs.Bool("json", false, "print quantization parity report as JSON")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *inPath == "" || *outWeights == "" {
 		return errUsage("v2-quantize requires --in and --out-weights")
+	}
+	maxBytes, err := resolveMaxDatasetBytes(*maxDatasetBytes)
+	if err != nil {
+		return err
 	}
 
 	fw, err := nn.LoadFloatV2WeightsJSON(*inPath)
@@ -109,9 +130,10 @@ func cmdV2Quantize(args []string) error {
 	var calib []nn.V2Sample
 	if *calibPath != "" {
 		opts := nn.DatasetOptions{
-			Format: *format,
-			Scale:  *scale,
-			Labels: parseLabelList(*labelsSpec),
+			Format:   *format,
+			Scale:    *scale,
+			Labels:   parseLabelList(*labelsSpec),
+			MaxBytes: maxBytes,
 		}
 		if *scalerPath != "" {
 			sc, err := nn.LoadScalerJSON(*scalerPath)

@@ -654,6 +654,7 @@ func cmdTrain(args []string) error {
 	scale := fs.String("scale", nn.ScaleAuto, "feature scaling mode: auto, none, maxabs, minmax, or zscore")
 	labelsSpec := fs.String("labels", "", "optional comma-separated class names for string labels")
 	splitRatio := fs.Float64("split", 0.8, "stratified train split ratio in (0, 1] when --dataset is set")
+	maxDatasetBytes := fs.Int64("max-dataset-bytes", nn.MaxDatasetBytes, "maximum dataset file size in bytes (0 = unlimited)")
 	outWeights := fs.String("out-weights", "testdata/weights_trained.json", "output quantized weights JSON path")
 	outSamples := fs.String("out-samples", "testdata/samples_trained.json", "output labeled evaluation samples JSON path")
 	outScaler := fs.String("out-scaler", "", "optional output path for fitted feature Scaler JSON")
@@ -666,17 +667,21 @@ func cmdTrain(args []string) error {
 	if *outScaler != "" && *datasetPath == "" {
 		return errUsage("--out-scaler requires --dataset")
 	}
+	maxBytes, err := resolveMaxDatasetBytes(*maxDatasetBytes)
+	if err != nil {
+		return err
+	}
 
 	var (
 		rep nn.TrainReport
 		sc  *nn.Scaler
-		err error
 	)
 	if *datasetPath != "" {
 		samples, fitted, lErr := nn.LoadV1Dataset(*datasetPath, nn.DatasetOptions{
-			Format: *format,
-			Scale:  *scale,
-			Labels: parseLabelList(*labelsSpec),
+			Format:   *format,
+			Scale:    *scale,
+			Labels:   parseLabelList(*labelsSpec),
+			MaxBytes: maxBytes,
 		})
 		if lErr != nil {
 			return lErr

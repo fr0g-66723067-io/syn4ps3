@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"runtime"
+	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -359,6 +362,132 @@ func softmaxV2(logits [V2OutDim]float64) [V2OutDim]float64 {
 	return exps
 }
 
+type v2Grads struct {
+	gw1 [V2H1Dim][V2InDim]float64
+	gb1 [V2H1Dim]float64
+	gw2 [V2H2Dim][V2H1Dim]float64
+	gb2 [V2H2Dim]float64
+	gw3 [V2OutDim][V2H2Dim]float64
+	gb3 [V2OutDim]float64
+}
+
+func (g *v2Grads) add(other *v2Grads) {
+	for h := 0; h < V2H1Dim; h++ {
+		g.gb1[h] += other.gb1[h]
+		for i := 0; i < V2InDim; i++ {
+			g.gw1[h][i] += other.gw1[h][i]
+		}
+	}
+	for j := 0; j < V2H2Dim; j++ {
+		g.gb2[j] += other.gb2[j]
+		for i := 0; i < V2H1Dim; i++ {
+			g.gw2[j][i] += other.gw2[j][i]
+		}
+	}
+	for o := 0; o < V2OutDim; o++ {
+		g.gb3[o] += other.gb3[o]
+		for j := 0; j < V2H2Dim; j++ {
+			g.gw3[o][j] += other.gw3[o][j]
+		}
+	}
+}
+
+func accumulateV2Grads(fm *floatV2MLP, batch []V2Sample) v2Grads {
+	const inv127 = 1.0 / 127.0
+	const invSqrt2 = 1.0 / math.Sqrt2
+	invSqrt2Pi := 1.0 / math.Sqrt(2.0*math.Pi)
+
+	var g v2Grads
+	var xIn [V2InDim]float64
+	var z1, cdf1, h1 [V2H1Dim]float64
+	var z2, cdf2, h2 [V2H2Dim]float64
+	var logits [V2OutDim]float64
+	var dOut [V2OutDim]float64
+	var dH2, dZ2 [V2H2Dim]float64
+
+	for idx := range batch {
+		s := &batch[idx]
+		for i := 0; i < V2InDim; i++ {
+			xIn[i] = float64(s.Features[i]) * inv127
+		}
+		for h := 0; h < V2H1Dim; h++ {
+			acc := fm.b1[h]
+			w := &fm.w1[h]
+			for i := 0; i < V2InDim; i++ {
+				acc += w[i] * xIn[i]
+			}
+			z1[h] = acc
+			cdf := 0.5 * (1.0 + math.Erf(acc*invSqrt2))
+			cdf1[h] = cdf
+			h1[h] = acc * cdf
+		}
+		for j := 0; j < V2H2Dim; j++ {
+			acc := fm.b2[j]
+			w := &fm.w2[j]
+			for i := 0; i < V2H1Dim; i++ {
+				acc += w[i] * h1[i]
+			}
+			z2[j] = acc
+			cdf := 0.5 * (1.0 + math.Erf(acc*invSqrt2))
+			cdf2[j] = cdf
+			h2[j] = acc*cdf + 0.5*(h1[2*j]+h1[2*j+1])
+		}
+		for o := 0; o < V2OutDim; o++ {
+			acc := fm.b3[o]
+			w := &fm.w3[o]
+			for j := 0; j < V2H2Dim; j++ {
+				acc += w[j] * h2[j]
+			}
+			logits[o] = acc
+		}
+
+		probs := softmaxV2(logits)
+		for o := 0; o < V2OutDim; o++ {
+			do := probs[o]
+			if o == s.Label {
+				do -= 1.0
+			}
+			dOut[o] = do
+			g.gb3[o] += do
+			gw := &g.gw3[o]
+			for j := 0; j < V2H2Dim; j++ {
+				gw[j] += do * h2[j]
+			}
+		}
+
+		for j := 0; j < V2H2Dim; j++ {
+			dh := 0.0
+			for o := 0; o < V2OutDim; o++ {
+				dh += dOut[o] * fm.w3[o][j]
+			}
+			dH2[j] = dh
+			z := z2[j]
+			dz := dh * (cdf2[j] + z*math.Exp(-0.5*z*z)*invSqrt2Pi)
+			dZ2[j] = dz
+			g.gb2[j] += dz
+			gw := &g.gw2[j]
+			for i := 0; i < V2H1Dim; i++ {
+				gw[i] += dz * h1[i]
+			}
+		}
+
+		for i := 0; i < V2H1Dim; i++ {
+			dh1 := 0.5 * dH2[i/2] // gradient through pooled residual skip
+			for j := 0; j < V2H2Dim; j++ {
+				dh1 += dZ2[j] * fm.w2[j][i]
+			}
+			z := z1[i]
+			dz1 := dh1 * (cdf1[i] + z*math.Exp(-0.5*z*z)*invSqrt2Pi)
+			g.gb1[i] += dz1
+			gw := &g.gw1[i]
+			for k := 0; k < V2InDim; k++ {
+				gw[k] += dz1 * xIn[k]
+			}
+		}
+	}
+	return g
+}
+
 // TrainV2AndQuantize trains the 3-layer residual GELU MLP (64->32->16->8) and
 // quantizes it with exact power-of-2 scales aligned with the GELU LUT scale (32.0).
 func TrainV2AndQuantize(seed int64, epochs int) (V2TrainReport, error) {
@@ -421,74 +550,81 @@ func trainV2OnDataset(seed int64, epochs int, trainSet, testSet []V2Sample) (V2T
 
 	const lr = 0.20
 	const l2 = 1e-4
+	const chunkSize = 1024
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers < 1 {
+		workers = 1
+	}
+	numChunks := (len(trainSet) + chunkSize - 1) / chunkSize
+	var chunkGrads []v2Grads
+	if len(trainSet) >= 2*chunkSize {
+		chunkGrads = make([]v2Grads, numChunks)
+		if workers > numChunks {
+			workers = numChunks
+		}
+	}
 
 	for ep := 0; ep < epochs; ep++ {
-		var gw1 [V2H1Dim][V2InDim]float64
-		var gb1 [V2H1Dim]float64
-		var gw2 [V2H2Dim][V2H1Dim]float64
-		var gb2 [V2H2Dim]float64
-		var gw3 [V2OutDim][V2H2Dim]float64
-		var gb3 [V2OutDim]float64
-
-		for _, s := range trainSet {
-			z1, h1, z2, h2, logits := fm.forward(s.Features)
-			probs := softmaxV2(logits)
-
-			var dOut [V2OutDim]float64
-			for o := 0; o < V2OutDim; o++ {
-				dOut[o] = probs[o]
-				if o == s.Label {
-					dOut[o] -= 1.0
+		var g v2Grads
+		if len(chunkGrads) > 0 {
+			if workers > 1 {
+				var nextChunk atomic.Int64
+				var wg sync.WaitGroup
+				wg.Add(workers)
+				for w := 0; w < workers; w++ {
+					go func() {
+						defer wg.Done()
+						for {
+							c := int(nextChunk.Add(1) - 1)
+							if c >= numChunks {
+								return
+							}
+							lo := c * chunkSize
+							hi := lo + chunkSize
+							if hi > len(trainSet) {
+								hi = len(trainSet)
+							}
+							chunkGrads[c] = accumulateV2Grads(&fm, trainSet[lo:hi])
+						}
+					}()
 				}
-				gb3[o] += dOut[o]
-				for j := 0; j < V2H2Dim; j++ {
-					gw3[o][j] += dOut[o] * h2[j]
-				}
-			}
-
-			var dH2 [V2H2Dim]float64
-			var dZ2 [V2H2Dim]float64
-			for j := 0; j < V2H2Dim; j++ {
-				for o := 0; o < V2OutDim; o++ {
-					dH2[j] += dOut[o] * fm.w3[o][j]
-				}
-				dZ2[j] = dH2[j] * geluDerivF(z2[j])
-				gb2[j] += dZ2[j]
-				for i := 0; i < V2H1Dim; i++ {
-					gw2[j][i] += dZ2[j] * h1[i]
-				}
-			}
-
-			for i := 0; i < V2H1Dim; i++ {
-				dh1 := 0.5 * dH2[i/2] // gradient through pooled residual skip
-				for j := 0; j < V2H2Dim; j++ {
-					dh1 += dZ2[j] * fm.w2[j][i]
-				}
-				dz1 := dh1 * geluDerivF(z1[i])
-				gb1[i] += dz1
-				for k := 0; k < V2InDim; k++ {
-					gw1[i][k] += dz1 * (float64(s.Features[k]) / 127.0)
+				wg.Wait()
+			} else {
+				for c := 0; c < numChunks; c++ {
+					lo := c * chunkSize
+					hi := lo + chunkSize
+					if hi > len(trainSet) {
+						hi = len(trainSet)
+					}
+					chunkGrads[c] = accumulateV2Grads(&fm, trainSet[lo:hi])
 				}
 			}
+			// Reduce in strict chunk index order so training is bit-exact across CPU counts.
+			for c := 0; c < numChunks; c++ {
+				g.add(&chunkGrads[c])
+			}
+		} else {
+			g = accumulateV2Grads(&fm, trainSet)
 		}
 
 		invN := 1.0 / float64(len(trainSet))
 		for h := 0; h < V2H1Dim; h++ {
-			fm.b1[h] -= lr * gb1[h] * invN
+			fm.b1[h] -= lr * g.gb1[h] * invN
 			for i := 0; i < V2InDim; i++ {
-				fm.w1[h][i] -= lr * (gw1[h][i]*invN + l2*fm.w1[h][i])
+				fm.w1[h][i] -= lr * (g.gw1[h][i]*invN + l2*fm.w1[h][i])
 			}
 		}
 		for j := 0; j < V2H2Dim; j++ {
-			fm.b2[j] -= lr * gb2[j] * invN
+			fm.b2[j] -= lr * g.gb2[j] * invN
 			for i := 0; i < V2H1Dim; i++ {
-				fm.w2[j][i] -= lr * (gw2[j][i]*invN + l2*fm.w2[j][i])
+				fm.w2[j][i] -= lr * (g.gw2[j][i]*invN + l2*fm.w2[j][i])
 			}
 		}
 		for o := 0; o < V2OutDim; o++ {
-			fm.b3[o] -= lr * gb3[o] * invN
+			fm.b3[o] -= lr * g.gb3[o] * invN
 			for j := 0; j < V2H2Dim; j++ {
-				fm.w3[o][j] -= lr * (gw3[o][j]*invN + l2*fm.w3[o][j])
+				fm.w3[o][j] -= lr * (g.gw3[o][j]*invN + l2*fm.w3[o][j])
 			}
 		}
 	}

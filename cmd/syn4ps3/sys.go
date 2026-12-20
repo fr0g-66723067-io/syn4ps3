@@ -216,13 +216,32 @@ func parseMask32CLI(spec string) (uint32, error) {
 // normalizeSysDataset rewrites a dataset to a temp JSONL/CSV file when
 // --label-col or --label-map requires label extraction/remapping that
 // nn.LoadV2Dataset does not perform natively.
-func normalizeSysDataset(path, format, labelCol string, labelMap map[string]int) (string, func(), error) {
+func normalizeSysDataset(path, format, labelCol string, labelMap map[string]int, maxBytes int64) (string, func(), error) {
 	if labelCol == "" && len(labelMap) == 0 {
 		return path, func() {}, nil
 	}
-	raw, err := os.ReadFile(path)
+	fHandle, err := os.Open(path)
 	if err != nil {
 		return "", nil, fmt.Errorf("read dataset %s: %w", path, err)
+	}
+	defer fHandle.Close()
+	var raw []byte
+	if maxBytes > 0 {
+		if fi, statErr := fHandle.Stat(); statErr == nil && fi.Mode().IsRegular() && fi.Size() > maxBytes {
+			return "", nil, fmt.Errorf("read dataset %s: file %s exceeds max allowed size %d bytes", path, path, maxBytes)
+		}
+		raw, err = io.ReadAll(io.LimitReader(fHandle, maxBytes+1))
+		if err != nil {
+			return "", nil, fmt.Errorf("read dataset %s: %w", path, err)
+		}
+		if int64(len(raw)) > maxBytes {
+			return "", nil, fmt.Errorf("read dataset %s: file %s exceeds max allowed size %d bytes", path, path, maxBytes)
+		}
+	} else {
+		raw, err = io.ReadAll(fHandle)
+		if err != nil {
+			return "", nil, fmt.Errorf("read dataset %s: %w", path, err)
+		}
 	}
 	f := strings.ToLower(strings.TrimSpace(format))
 	if f == "" || f == nn.DatasetFormatAuto {
@@ -514,6 +533,7 @@ func cmdSysTrain(args []string) error {
 	format := fs.String("format", nn.DatasetFormatAuto, "dataset format: auto, json, jsonl, or csv")
 	scale := fs.String("scale", nn.ScaleAuto, "feature scaling mode: auto, none, maxabs, minmax, or zscore")
 	splitRatio := fs.Float64("split", 0.8, "stratified train split ratio in (0, 1] when --dataset is set")
+	maxDatasetBytes := fs.Int64("max-dataset-bytes", nn.MaxDatasetBytes, "maximum dataset file size in bytes (0 = unlimited)")
 	labelCol := fs.String("label-col", "", "optional label column name or index for --dataset")
 	labelMap := fs.String("label-map", "", "optional comma-separated src=dst label remapping (dst = sys class name or 0..7)")
 	outWeights := fs.String("out-weights", "testdata/v2_sys_model.json", "output quantized sys model JSON")
@@ -529,6 +549,10 @@ func cmdSysTrain(args []string) error {
 	if *outScaler != "" && *datasetPath == "" {
 		return errUsage("--out-scaler requires --dataset")
 	}
+	maxBytes, err := resolveMaxDatasetBytes(*maxDatasetBytes)
+	if err != nil {
+		return err
+	}
 	lmap, err := parseLabelMap(*labelMap)
 	if err != nil {
 		return errUsage("%v", err)
@@ -539,12 +563,12 @@ func cmdSysTrain(args []string) error {
 		sc  *nn.Scaler
 	)
 	if *datasetPath != "" {
-		normPath, cleanup, err := normalizeSysDataset(*datasetPath, *format, *labelCol, lmap)
+		normPath, cleanup, err := normalizeSysDataset(*datasetPath, *format, *labelCol, lmap, maxBytes)
 		if err != nil {
 			return err
 		}
 		defer cleanup()
-		opts := nn.DatasetOptions{Format: *format, Scale: *scale}
+		opts := nn.DatasetOptions{Format: *format, Scale: *scale, MaxBytes: maxBytes}
 		if len(lmap) == 0 {
 			opts.Labels = append([]string(nil), nn.SysClassNames[:]...)
 		}
