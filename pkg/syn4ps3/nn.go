@@ -18,6 +18,20 @@ const (
 	DatasetFormatJSONL = nn.DatasetFormatJSONL
 	DatasetFormatCSV   = nn.DatasetFormatCSV
 
+	DatasetTypeNetwork    = nn.DatasetTypeNetwork
+	DatasetTypeAIAttacker = nn.DatasetTypeAIAttacker
+
+	AIAttackerClassBenign      = nn.AIAttackerClassBenign
+	AIAttackerClassAttacker    = nn.AIAttackerClassAttacker
+	AIAttackerClassPortScan    = nn.AIAttackerClassPortScan
+	AIAttackerClassExfilTunnel = nn.AIAttackerClassExfilTunnel
+	AIAttackerClassDNSAmp      = nn.AIAttackerClassDNSAmp
+	AIAttackerClassC2Beacon    = nn.AIAttackerClassC2Beacon
+	AIAttackerClassLateralSMB  = nn.AIAttackerClassLateralSMB
+	AIAttackerClassBurstDDoS   = nn.AIAttackerClassBurstDDoS
+	AIAttackerPolicyMask       = nn.AIAttackerPolicyMask
+	AIAttackerFullPolicyMask   = nn.AIAttackerFullPolicyMask
+
 	ScaleAuto   = nn.ScaleAuto
 	ScaleNone   = nn.ScaleNone
 	ScaleMaxAbs = nn.ScaleMaxAbs
@@ -36,10 +50,11 @@ const (
 
 // Default class and swarm action labels.
 var (
-	V1ClassNames     = nn.ClassNames
-	V2ClassNames     = nn.V2ClassNames
-	SysClassNames    = nn.SysClassNames
-	SwarmActionNames = nn.SwarmActionNames
+	V1ClassNames         = nn.ClassNames
+	V2ClassNames         = nn.V2ClassNames
+	AIAttackerClassNames = nn.AIAttackerClassNames
+	SysClassNames        = nn.SysClassNames
+	SwarmActionNames     = nn.SwarmActionNames
 )
 
 // Neural model, dataset, scaler, float-weight, and report types.
@@ -59,10 +74,13 @@ type (
 	FlowSampleState  = nn.FlowSampleState
 	SysSampleState   = nn.SysSampleState
 
-	DatasetOptions     = nn.DatasetOptions
-	Scaler             = nn.Scaler
-	PcapExtractOptions = nn.PcapExtractOptions
-	PcapExtractReport  = nn.PcapExtractReport
+	DatasetOptions         = nn.DatasetOptions
+	Scaler                 = nn.Scaler
+	PcapExtractOptions     = nn.PcapExtractOptions
+	PcapExtractReport      = nn.PcapExtractReport
+	AIAttackerTrainOptions = nn.AIAttackerTrainOptions
+	AIAttackerDatasetStats = nn.AIAttackerDatasetStats
+	AIAttackerTrainReport  = nn.AIAttackerTrainReport
 )
 
 // DefaultV2LUTs returns the exact 256-entry quantized GELU and Softmax exp lookup tables
@@ -197,4 +215,41 @@ func WriteSysSamplesJSONL(path string, samples []V2Sample) error {
 // bpf/xdp_v2.c.
 func ExtractPcapFile(path string, opts PcapExtractOptions) (PcapExtractReport, error) {
 	return nn.ExtractPcapFile(path, opts)
+}
+
+// NormalizeDatasetType validates and canonicalizes a v2 data type ("network" or "ai_attacker").
+func NormalizeDatasetType(raw string) (string, error) { return nn.NormalizeDatasetType(raw) }
+
+// V2ClassNamesForType returns the 8-class label table for the given v2 data type.
+func V2ClassNamesForType(dataType string) ([V2OutDim]string, error) {
+	return nn.V2ClassNamesForType(dataType)
+}
+
+// V2ClassNameForType resolves a predicted v2 class index (0..7) to its display name.
+func V2ClassNameForType(dataType string, cls uint8) string {
+	return nn.V2ClassNameForType(dataType, cls)
+}
+
+// ParseAIAttackerLabel parses a numeric label (0..7) or class name from AIAttackerClassNames.
+func ParseAIAttackerLabel(raw string) (int, error) { return nn.ParseAIAttackerLabel(raw) }
+
+// GenerateBenignFlowDataset generates flow-calibrated multi-protocol benign_web (class 0) samples.
+func GenerateBenignFlowDataset(seed int64, count int) []V2Sample {
+	return nn.GenerateBenignFlowDataset(seed, count)
+}
+
+// GenerateAIAttackerFlowDataset generates a balanced 8-class flow-calibrated ai_attacker dataset.
+func GenerateAIAttackerFlowDataset(seed int64, perClass int) []V2Sample {
+	return nn.GenerateAIAttackerFlowDataset(seed, perClass)
+}
+
+// BuildAIAttackerDataset builds a balanced defensive ai_attacker dataset from PCAP/PCAPNG
+// captures, pre-extracted datasets, and/or flow-calibrated synthetic traffic.
+func BuildAIAttackerDataset(opts AIAttackerTrainOptions) ([]V2Sample, AIAttackerDatasetStats, error) {
+	return nn.BuildAIAttackerDataset(opts)
+}
+
+// TrainV2AIAttacker trains and quantizes a defensive v2 XDP model for blocking ai_attacker flows.
+func TrainV2AIAttacker(opts AIAttackerTrainOptions) (AIAttackerTrainReport, error) {
+	return nn.TrainV2AIAttacker(opts)
 }

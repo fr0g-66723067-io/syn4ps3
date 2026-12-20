@@ -26,7 +26,7 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 
 ---
 
-## 2. Complete CLI Subcommand Reference (49 Subcommands)
+## 2. Complete CLI Subcommand Reference (50 Subcommands)
 
 ### v1 Compact XDP Engine (UDP `:9999`, `"SYN4"`)
 
@@ -53,20 +53,21 @@ make clean          # removes bin/, dist/, and bpf/vmlinux.h
 
 | Subcommand | Key Flags | Purpose |
 | --- | --- | --- |
-| `v2-train` | `--seed` (`2026`), `--epochs` (`200`), `--out-weights`, `--out-samples`, `--dataset`, `--format` (`auto\|json\|jsonl\|csv`), `--scale` (`auto\|none\|maxabs\|minmax\|zscore`), `--labels`, `--split` (`0.8`), `--max-dataset-bytes` (`1 GiB`, `0`=unlimited), `--out-scaler` | Train & INT8-quantize a v2 8-class residual GELU MLP on the built-in 8-class dataset or a user-supplied CSV/JSON/JSONL `--dataset` |
+| `v2-train` | `--seed` (`2026`), `--epochs` (`200`), `--data-type` (`network\|ai_attacker`), `--out-weights`, `--out-samples`, `--dataset`, `--format` (`auto\|json\|jsonl\|csv`), `--scale` (`auto\|none\|maxabs\|minmax\|zscore`), `--labels`, `--split` (`0.8`), `--max-dataset-bytes` (`1 GiB`, `0`=unlimited), `--attack-pcap`, `--benign-pcap`, `--attack-ips`, `--stride`, `--min-packets`, `--max-samples-per-class`, `--synthetic-benign`, `--include-other-attacks`, `--out-dataset`, `--out-scaler`, `--json` | Train & INT8-quantize a v2 8-class residual GELU MLP on the built-in 8-class dataset, `--data-type ai_attacker` PCAP/flow captures, or a user-supplied CSV/JSON/JSONL `--dataset` |
 | `v2-train-flow` | `--seed` (`4242`), `--epochs` (`220`), `--out-weights` | Train flow-calibrated v2 model matched to `v2_flow_to_features` live extractor |
+| `v2-train-ai-attacker` | `--attack-pcap`, `--benign-pcap`, `--attack-ips`, `--dataset`, `--format`, `--scale` (`none`), `--stride` (`4`), `--min-packets` (`4`), `--max-pcap-bytes` (`1 GiB`, `0`=unlimited), `--max-dataset-bytes` (`1 GiB`, `0`=unlimited), `--max-samples-per-class` (`2000`, `0`=unlimited), `--synthetic-benign` (`0`=auto, `-1`=off), `--include-other-attacks`, `--seed` (`2026`), `--epochs` (`220`), `--split` (`0.8`), `--out-weights`, `--out-samples`, `--out-dataset`, `--out-scaler`, `--json` | Train & INT8-quantize a defensive `ai_attacker` XDP blocking model (`class 0 = benign_web`, `class 1 = ai_attacker`, `--policy-mask 0x02`) directly from attacker PCAP/PCAPNG captures (with early-preserving timeline sampling and automatic multi-protocol benign counterexamples) or pre-extracted datasets |
 | `v2-train-swarm` | `--seed` (`7777`), `--epochs` (`200`), `--out-weights` | Train 8-action swarm latent-intent router (`testdata/v2_swarm_model.json`) |
-| `v2-extract-pcap` | `--in` (required), `--out` (required), `--format` (`auto\|csv\|jsonl\|json`), `--label`, `--ip-labels`, `--stride`, `--min-packets` (`4`), `--max-samples`, `--include-syn5`, `--append`, `--json` | Extract bit-exact 64-D v2 flow features from classic `.pcap` captures (matching `bpf/xdp_v2.c` `v2_track_live_flow`) for `v2-train --dataset` or PyTorch QAT |
+| `v2-extract-pcap` | `--in` (required), `--out` (required), `--format` (`auto\|csv\|jsonl\|json`), `--data-type` (`network\|ai_attacker`), `--label`, `--ip-labels`, `--stride`, `--min-packets` (`4`), `--max-samples`, `--max-pcap-bytes` (`1 GiB`, `0`=unlimited), `--include-syn5`, `--append`, `--json` | Extract bit-exact 64-D v2 flow features from classic `.pcap` or `.pcapng` captures (matching `bpf/xdp_v2.c` `v2_track_live_flow`; supports `ai_attacker` labels) for `v2-train --dataset`, `v2-train-ai-attacker`, or PyTorch QAT |
 | `v2-quantize` | `--in` (required), `--out-weights` (required), `--calib`, `--format`, `--scale`, `--scaler`, `--labels`, `--max-dataset-bytes`, `--json` | Quantize externally trained float64 v2 weights (`64->32->16->8`, GELU+residual or ReLU-only, e.g. from `tools/export_weights.py`) into XDP `int8`/`int32` format with optional calibration parity metrics |
 | `v2-serve` | `--iface`, `--mode` (`driver`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--allowlist-cidrs`, `--auth-key-file` / `SYN4PS3_AUTH_KEY` / `--insecure-dev-key`, `--pin-dir`, `--metrics-listen` | Attach 4-stage tail-called v2 XDP engine with up to 3 initial models, inline defense policy, IPv4/IPv6 LPM CIDR allowlist, `SIGHUP` reload, and optional Prometheus `/metrics` endpoint |
 | `v2-serve-udp` | `--listen` (`127.0.0.1:9998`), `--model0`, `--model1`, `--model2`, `--policy-mask` (`0x06`), `--inline-enforce`, `--eval-stride` (`8`), `--conf-threshold` (`80`), `--inline-model-id` (`0`), `--auth-key-file` / `SYN4PS3_AUTH_KEY` / `--insecure-dev-key`, `--metrics-listen` | Run unprivileged cross-OS userspace v2 (`"SYN5"`) UDP server with bit-exact parity to `bpf/xdp_v2.c` and optional Prometheus `/metrics` endpoint |
-| `v2-send` | `--addr`, `--op` (`infer\|batch\|policy\|flow\|ping\|stats\|delta\|policy-set\|flow-reset`), `--model-id`, `--samples`, `--float-input` + `--scaler` (64 `float64`), `--sample-idx`, `--batch-len`, `--weights`, `--target-ip`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--update-seq`, `--neuron`, `--bias-delta`, `--weight-delta`, `--policy-mask`, `--inline-enforce`, `--eval-stride`, `--conf-threshold`, `--inline-model-id`, `--timeout`, `--retries` | Execute any v2 inference (`--samples` or `--float-input --scaler`), telemetry, or SipHash-2-4 authenticated control opcode |
+| `v2-send` | `--addr`, `--op` (`infer\|batch\|policy\|flow\|ping\|stats\|delta\|policy-set\|flow-reset`), `--data-type` (`network\|ai_attacker`), `--model-id`, `--samples`, `--float-input` + `--scaler` (64 `float64`), `--sample-idx`, `--batch-len`, `--weights`, `--target-ip`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--update-seq`, `--neuron`, `--bias-delta`, `--weight-delta`, `--policy-mask`, `--inline-enforce`, `--eval-stride`, `--conf-threshold`, `--inline-model-id`, `--timeout`, `--retries` | Execute any v2 inference (`--samples` or `--float-input --scaler`), telemetry, or SipHash-2-4 authenticated control opcode |
 | `v2-swap` | `--pin-dir`, `--model-id`, `--weights` | Atomically hot-swap a full 2,928-byte v2 model into inactive slot and flip `v2_ctrl_map[model_id]` |
 | `v2-rotate-key` | `--pin-dir`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--clear-grace` | Rotate the pinned 128-bit SipHash-2-4 auth key in `v2_ctrl_map` with zero-downtime grace window (retaining previous key until `--clear-grace`); `v2-serve`, `v2-serve-udp`, and `swarm-node` also rotate keys & hot-swap models in place on `SIGHUP` |
 | `v2-allowlist` | `--pin-dir`, `--op` (`add\|del\|list`), `--cidr`, `--json` | Manage live IPv4/IPv6 `BPF_MAP_TYPE_LPM_TRIE` CIDR allowlist (`v2_allow4_map`, `v2_allow6_map`) bypassing autonomous inline ML drops without detaching XDP |
 | `v2-stats` | `--pin-dir`, `--json` | Print aggregated per-CPU v2 counters (`rx_valid`, `tx_ok`, `policy_drop`, `inline_allow`, `inline_drop`, `allowlist_pass`, `tail_calls`, `weight_upd`, `policy_set`, `flow_reset`, `auth_fail`, `flow_pkts`, `ring_emit`, `ring_drop`, `ring_drop_swarm`, `ring_drop_fwd`, `flow_err`, `xdp_fwd`, `fib_hit`, `fib_fb`, `err`) |
-| `v2-flows` | `--pin-dir`, `--json` | Enumerate all live tracked IPv4 & IPv6 flows (20-byte collision-free `v2_flow_key`) in `v2_flow_map` with EWMA stats and cached `ALLOW`/`DROP` verdicts |
-| `v2-watch` | `--pin-dir`, `--count`, `--timeout`, `--json` | Stream 32-byte `v2_events_rb` events asynchronously |
+| `v2-flows` | `--pin-dir`, `--data-type` (`network\|ai_attacker`), `--json` | Enumerate all live tracked IPv4 & IPv6 flows (20-byte collision-free `v2_flow_key`) in `v2_flow_map` with EWMA stats and cached `ALLOW`/`DROP` verdicts |
+| `v2-watch` | `--pin-dir`, `--data-type` (`network\|ai_attacker`), `--count`, `--timeout`, `--json` | Stream 32-byte `v2_events_rb` events asynchronously |
 | `v2-adapt` | `--pin-dir`, `--addr`, `--auth-key-file` / `SYN4PS3_AUTH_KEY`, `--model-id`, `--trigger-action` (`inline_drop`), `--target-neuron`, `--bias-delta`, `--start-update-seq`, `--max-updates`, `--timeout` | Closed-loop Observe(`v2_events_rb`) -> Decide -> Act(SipHash `OP_WEIGHT_DELTA`) controller |
 | `v2-bench` | `--addr`, `--count` (`1000`), `--warmup` (`50`), `--batch-len` (`1..4`), `--samples`, `--label` | Benchmark v2 throughput (`pps`, `infer/s`, `MMAC/s`) and p50/p95/p99 latency |
 
@@ -219,6 +220,10 @@ Pass `--allow-mutations` (or `--tools swarm_ping,swarm_fs_op,...`) to enable mut
   scp -i .vmlab/id_ed25519 -P 2222 lab@127.0.0.1:/tmp/benign.pcap ./benign.pcap
   ./bin/syn4ps3 v2-extract-pcap --in ./benign.pcap --out ./flows.csv --label benign_web --stride 4 --min-packets 4
   ./bin/syn4ps3 v2-train --dataset ./flows.csv --scale none --out-weights ./my_xdp.json --out-samples ""
+  # Or train a defensive ai_attacker XDP blocking model directly from an AI attacker PCAP:
+  ./bin/syn4ps3 v2-train-ai-attacker --attack-pcap ./attacker.pcap --out-weights ./ai_attacker_xdp.json --out-dataset ./ai_attacker_dataset.csv
+  # Serve inline on target to drop ai_attacker flows (class 1 = bit 0x02):
+  # sudo ./bin/syn4ps3 v2-serve --iface eth-lab --mode driver --model0 ./ai_attacker_xdp.json --inline-enforce --policy-mask 0x02
   make vm-down
   ```
 

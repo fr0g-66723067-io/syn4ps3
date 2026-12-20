@@ -1,6 +1,7 @@
 package nn
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
@@ -17,8 +18,9 @@ import (
 )
 
 const (
-	// MaxPcapBytes caps single PCAP/PCAPNG file reads to prevent OOM DoS (256 MiB).
-	MaxPcapBytes int64  = 256 * 1024 * 1024
+	// MaxPcapBytes caps single PCAP/PCAPNG file reads by default (1 GiB).
+	// Callers can override or disable this cap via PcapExtractOptions.MaxBytes.
+	MaxPcapBytes int64  = 1024 * 1024 * 1024
 	maxPcapRec   uint32 = 16 * 1024 * 1024
 
 	dltEthernet  uint32 = 1
@@ -55,6 +57,9 @@ type PcapExtractOptions struct {
 	// IncludeSyn5 includes UDP port 9998 ("SYN5") frames in flow tracking (default false,
 	// matching xdp_v2_entry which excludes its own control port from v2_flow_map).
 	IncludeSyn5 bool
+	// MaxBytes caps PCAP file reads in ExtractPcapFile.
+	// Zero uses MaxPcapBytes (1 GiB); negative values disable the size cap.
+	MaxBytes int64
 }
 
 // PcapExtractReport summarizes an offline PCAP/PCAPNG feature-extraction pass.
@@ -286,7 +291,19 @@ func ExtractPcapFile(path string, opts PcapExtractOptions) (PcapExtractReport, e
 		return PcapExtractReport{}, fmt.Errorf("open pcap %q: %w", path, err)
 	}
 	defer f.Close()
-	return ExtractPcap(io.LimitReader(f, MaxPcapBytes+1), opts)
+
+	maxBytes := opts.MaxBytes
+	if maxBytes == 0 {
+		maxBytes = MaxPcapBytes
+	}
+	var r io.Reader = f
+	if maxBytes > 0 {
+		if fi, statErr := f.Stat(); statErr == nil && fi.Mode().IsRegular() && fi.Size() > maxBytes {
+			return PcapExtractReport{}, fmt.Errorf("read pcap %s: file %s exceeds max allowed size %d bytes", path, path, maxBytes)
+		}
+		r = &boundedDatasetReader{r: f, path: path, maxBytes: maxBytes}
+	}
+	return ExtractPcap(bufio.NewReaderSize(r, 64*1024), opts)
 }
 
 // ExtractPcap parses a classic libpcap (.pcap) or PCAPNG (.pcapng) stream and extracts

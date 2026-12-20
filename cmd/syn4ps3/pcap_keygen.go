@@ -83,7 +83,10 @@ func cmdKeygen(args []string) error {
 	return nil
 }
 
-func parseV2LabelSpec(raw string) (int, error) {
+func parseV2LabelSpecForType(dataType, raw string) (int, error) {
+	if dataType == nn.DatasetTypeAIAttacker {
+		return nn.ParseAIAttackerLabel(raw)
+	}
 	s := strings.TrimSpace(raw)
 	if idx, err := strconv.Atoi(s); err == nil {
 		if idx < 0 || idx >= nn.V2OutDim {
@@ -96,19 +99,27 @@ func parseV2LabelSpec(raw string) (int, error) {
 			return i, nil
 		}
 	}
-	return 0, fmt.Errorf("unknown v2 class label %q (expected 0..7 or class name like benign_web, burst_ddos, port_scan)", raw)
+	switch strings.ToLower(s) {
+	case "benign":
+		return nn.AIAttackerClassBenign, nil
+	case "ai_attacker", "ai-attacker", "aiattacker":
+		return nn.AIAttackerClassAttacker, nil
+	}
+	return 0, fmt.Errorf("unknown v2 class label %q (expected 0..7 or class name like benign_web, ai_attacker, burst_ddos, port_scan)", raw)
 }
 
 func cmdV2ExtractPcap(args []string) error {
 	fs := flag.NewFlagSet("v2-extract-pcap", flag.ContinueOnError)
-	inPath := fs.String("in", "", "path to classic libpcap (.pcap) capture file (required)")
+	inPath := fs.String("in", "", "path to classic libpcap (.pcap) or PCAPNG (.pcapng) capture file (required)")
 	outPath := fs.String("out", "", "output dataset path (.csv, .jsonl, or .json) (required)")
 	format := fs.String("format", nn.DatasetFormatAuto, "output format: auto, csv, jsonl, or json")
-	labelStr := fs.String("label", "0", "default v2 class label (0..7 or class name, e.g. benign_web, burst_ddos)")
-	ipLabelsStr := fs.String("ip-labels", "", "optional comma-separated per-source-IP overrides (e.g. 10.0.0.5=1,10.0.0.6=port_scan)")
+	dataType := fs.String("data-type", nn.DatasetTypeNetwork, "label taxonomy: network or ai_attacker")
+	labelStr := fs.String("label", "0", "default v2 class label (0..7 or class name, e.g. benign_web, ai_attacker, burst_ddos, port_scan)")
+	ipLabelsStr := fs.String("ip-labels", "", "optional comma-separated per-source-IP overrides (e.g. 10.0.0.5=benign_web,10.0.0.6=ai_attacker)")
 	stride := fs.Uint64("stride", 0, "emit a sample every N packets per flow (0 = one final snapshot per flow)")
 	minPkts := fs.Uint64("min-packets", 4, "minimum packets per flow before emitting samples")
 	maxSamples := fs.Int("max-samples", 0, "optional cap on emitted samples (0 = unlimited)")
+	maxPcapBytes := fs.Int64("max-pcap-bytes", nn.MaxPcapBytes, "maximum PCAP file size in bytes (0 = unlimited)")
 	includeSyn5 := fs.Bool("include-syn5", false, "include UDP/9998 SYN5 packets in flow tracking")
 	appendMode := fs.Bool("append", false, "append samples to existing --out file (csv/jsonl only)")
 	asJSON := fs.Bool("json", false, "print extraction summary as JSON")
@@ -118,7 +129,18 @@ func cmdV2ExtractPcap(args []string) error {
 	if *inPath == "" || *outPath == "" {
 		return errUsage("v2-extract-pcap requires --in and --out")
 	}
-	defaultLabel, err := parseV2LabelSpec(*labelStr)
+	normType, err := nn.NormalizeDatasetType(*dataType)
+	if err != nil {
+		return errUsage("--data-type: %v", err)
+	}
+	if *maxPcapBytes < 0 {
+		return errUsage("--max-pcap-bytes must be >= 0 (0 = unlimited)")
+	}
+	pcapMax := *maxPcapBytes
+	if pcapMax == 0 {
+		pcapMax = -1
+	}
+	defaultLabel, err := parseV2LabelSpecForType(normType, *labelStr)
 	if err != nil {
 		return errUsage("--label: %v", err)
 	}
@@ -137,7 +159,7 @@ func cmdV2ExtractPcap(args []string) error {
 			if ip == nil {
 				return errUsage("invalid IP in --ip-labels: %q", k)
 			}
-			lbl, err := parseV2LabelSpec(v)
+			lbl, err := parseV2LabelSpecForType(normType, v)
 			if err != nil {
 				return errUsage("--ip-labels %q: %v", item, err)
 			}
@@ -152,6 +174,7 @@ func cmdV2ExtractPcap(args []string) error {
 		MinPackets:   *minPkts,
 		MaxSamples:   *maxSamples,
 		IncludeSyn5:  *includeSyn5,
+		MaxBytes:     pcapMax,
 	})
 	if err != nil {
 		return err

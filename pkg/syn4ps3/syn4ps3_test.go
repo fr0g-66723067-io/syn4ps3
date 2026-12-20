@@ -443,3 +443,23 @@ func TestPublicSDKSysModelSigningAndVerification(t *testing.T) {
 		t.Fatalf("UnwrapSysModelPayloadWithEpoch(dev): signed=%v ep=%d err=%v", devSigned, devEpoch, err)
 	}
 }
+
+func TestPublicSDKAIAttackerDefense(t *testing.T) {
+	if lbl, err := syn4ps3.ParseAIAttackerLabel("ai_attacker"); err != nil || lbl != syn4ps3.AIAttackerClassAttacker {
+		t.Fatalf("ParseAIAttackerLabel(ai_attacker) = (%d, %v)", lbl, err)
+	}
+	if name := syn4ps3.V2ClassNameForType(syn4ps3.DatasetTypeAIAttacker, syn4ps3.AIAttackerClassAttacker); name != "ai_attacker" {
+		t.Fatalf("V2ClassNameForType = %q", name)
+	}
+	rep, err := syn4ps3.TrainV2AIAttacker(syn4ps3.AIAttackerTrainOptions{
+		Seed:   2026,
+		Epochs: 60,
+	})
+	if err != nil {
+		t.Fatalf("TrainV2AIAttacker: %v", err)
+	}
+	if rep.RecommendedPolicyMask != syn4ps3.AIAttackerPolicyMask || rep.AttackRecall < 0.90 || rep.BenignFalsePositive > 0.05 {
+		t.Fatalf("unexpected ai_attacker SDK report: mask=0x%x recall=%.2f%% fp=%.2f%%",
+			rep.RecommendedPolicyMask, rep.AttackRecall*100, rep.BenignFalsePositive*100)
+	}
+}

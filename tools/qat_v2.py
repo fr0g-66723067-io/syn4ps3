@@ -116,18 +116,30 @@ def load_csv_dataset(path: str) -> Tuple[np.ndarray, np.ndarray, List[str]]:
     if not rows_x:
         raise ValueError(f"{path}: no 64-feature labeled rows found")
 
-    # Resolve integer labels or ordered unique string labels.
+    # Resolve integer labels or canonical/ordered string labels.
     label_names: List[str] = []
     ys: List[int] = []
     if all(lbl.isdigit() for lbl in raw_labels):
         ys = [int(lbl) for lbl in raw_labels]
     else:
-        seen: dict[str, int] = {}
-        for lbl in raw_labels:
-            if lbl not in seen:
-                seen[lbl] = len(label_names)
-                label_names.append(lbl)
-            ys.append(seen[lbl])
+        canonical_tables = [
+            ["benign_web", "burst_ddos", "port_scan", "exfil_tunnel", "dns_amp", "c2_beacon", "lateral_smb", "crypto_miner"],
+            ["benign_web", "ai_attacker", "port_scan", "exfil_tunnel", "dns_amp", "c2_beacon", "lateral_smb", "burst_ddos"],
+            ["benign_sys", "priv_escalation", "mem_corruption", "code_injection", "fileless_exec", "container_escape", "kernel_tamper", "cred_exfil_shell"],
+        ]
+        unique_set = set(raw_labels)
+        matched_table = next((tbl for tbl in canonical_tables if unique_set.issubset(tbl)), None)
+        if matched_table is not None:
+            label_names = list(matched_table)
+            idx_map = {name: i for i, name in enumerate(matched_table)}
+            ys = [idx_map[lbl] for lbl in raw_labels]
+        else:
+            seen: dict[str, int] = {}
+            for lbl in raw_labels:
+                if lbl not in seen:
+                    seen[lbl] = len(label_names)
+                    label_names.append(lbl)
+                ys.append(seen[lbl])
     if any(y < 0 or y >= 8 for y in ys):
         raise ValueError(f"{path}: class labels must be in [0..7]")
     return np.asarray(rows_x, dtype=np.float64), np.asarray(ys, dtype=np.int64), label_names

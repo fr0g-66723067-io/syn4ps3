@@ -21,31 +21,225 @@ import (
 	"github.com/fr0g-66723067-io/syn4ps3/internal/wire"
 )
 
+func parseCommaPaths(spec string) []string {
+	if strings.TrimSpace(spec) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.Split(spec, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func resolveMaxPcapBytes(flagVal int64) (int64, error) {
+	if flagVal < 0 {
+		return 0, errUsage("--max-pcap-bytes must be >= 0 (0 = unlimited)")
+	}
+	if flagVal == 0 {
+		return -1, nil
+	}
+	return flagVal, nil
+}
+
+func executeAIAttackerTrain(opts nn.AIAttackerTrainOptions, outWeights, outSamples, outDataset, outScaler string, asJSON bool) error {
+	rep, err := nn.TrainV2AIAttacker(opts)
+	if err != nil {
+		return err
+	}
+	if err := rep.Model.SaveJSON(outWeights); err != nil {
+		return err
+	}
+	if outSamples != "" {
+		if err := nn.SaveV2SamplesJSON(outSamples, rep.EvalSubset); err != nil {
+			return err
+		}
+	}
+	if outDataset != "" {
+		if err := nn.WriteV2SamplesFormatted(outDataset, nn.DatasetFormatAuto, rep.TrainingDataset, false); err != nil {
+			return err
+		}
+	}
+	if outScaler != "" && rep.DatasetStats.Scaler != nil {
+		if err := rep.DatasetStats.Scaler.SaveJSON(outScaler); err != nil {
+			return err
+		}
+	}
+
+	if asJSON {
+		out := struct {
+			DataType              string                    `json:"data_type"`
+			ClassNames            [nn.V2OutDim]string       `json:"class_names"`
+			RecommendedPolicyMask uint32                    `json:"recommended_policy_mask"`
+			FullPolicyMask        uint32                    `json:"full_policy_mask"`
+			Seed                  int64                     `json:"seed"`
+			Epochs                int                       `json:"epochs"`
+			TrainSamples          int                       `json:"train_samples"`
+			TestSamples           int                       `json:"test_samples"`
+			FloatAccuracy         float64                   `json:"float_accuracy"`
+			QuantAccuracy         float64                   `json:"quant_accuracy"`
+			AttackRecall          float64                   `json:"attack_recall"`
+			AttackBlockedRate     float64                   `json:"attack_blocked_rate"`
+			BenignFalsePositive   float64                   `json:"benign_false_positive_rate"`
+			FullPcapAttackRecall  float64                   `json:"full_pcap_attack_recall,omitempty"`
+			FullPcapAttackEvalN   int                       `json:"full_pcap_attack_eval_samples,omitempty"`
+			Shift1                uint32                    `json:"shift1"`
+			Shift2                uint32                    `json:"shift2"`
+			Shift3                uint32                    `json:"shift3"`
+			Flags                 uint32                    `json:"flags"`
+			DatasetStats          nn.AIAttackerDatasetStats `json:"dataset_stats"`
+			OutWeights            string                    `json:"out_weights"`
+			OutSamples            string                    `json:"out_samples,omitempty"`
+			OutDataset            string                    `json:"out_dataset,omitempty"`
+			OutScaler             string                    `json:"out_scaler,omitempty"`
+		}{
+			DataType:              rep.DataType,
+			ClassNames:            rep.ClassNames,
+			RecommendedPolicyMask: rep.RecommendedPolicyMask,
+			FullPolicyMask:        rep.FullPolicyMask,
+			Seed:                  opts.Seed,
+			Epochs:                opts.Epochs,
+			TrainSamples:          rep.TrainSamples,
+			TestSamples:           rep.TestSamples,
+			FloatAccuracy:         rep.FloatAccuracy,
+			QuantAccuracy:         rep.QuantAccuracy,
+			AttackRecall:          rep.AttackRecall,
+			AttackBlockedRate:     rep.AttackBlockedRate,
+			BenignFalsePositive:   rep.BenignFalsePositive,
+			FullPcapAttackRecall:  rep.FullPcapAttackRecall,
+			FullPcapAttackEvalN:   rep.FullPcapAttackEvalN,
+			Shift1:                rep.Model.Shift1,
+			Shift2:                rep.Model.Shift2,
+			Shift3:                rep.Model.Shift3,
+			Flags:                 rep.Model.Flags,
+			DatasetStats:          rep.DatasetStats,
+			OutWeights:            outWeights,
+			OutSamples:            outSamples,
+			OutDataset:            outDataset,
+			OutScaler:             outScaler,
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
+	fmt.Printf("trained ai_attacker v2 64->32->16->8 residual GELU MLP (seed=%d epochs=%d train=%d test=%d)\n",
+		opts.Seed, opts.Epochs, rep.TrainSamples, rep.TestSamples)
+	fmt.Printf("dataset: total=%d benign=%d ai_attacker=%d other_attacks=%d (pcap_attack=%d/%d pcap_benign=%d/%d synth_benign=%d)\n",
+		rep.DatasetStats.TotalSamples,
+		rep.DatasetStats.ClassCounts[nn.AIAttackerClassBenign],
+		rep.DatasetStats.ClassCounts[nn.AIAttackerClassAttacker],
+		rep.DatasetStats.OtherAttackSamples,
+		rep.DatasetStats.AttackPcapKept, rep.DatasetStats.AttackPcapExtracted,
+		rep.DatasetStats.BenignPcapKept, rep.DatasetStats.BenignPcapExtracted,
+		rep.DatasetStats.SyntheticBenign)
+	fmt.Printf("accuracy: float=%.2f%% quantized_int8=%.2f%% (shifts=%d,%d,%d flags=0x%x)\n",
+		rep.FloatAccuracy*100, rep.QuantAccuracy*100, rep.Model.Shift1, rep.Model.Shift2, rep.Model.Shift3, rep.Model.Flags)
+	if rep.FullPcapAttackEvalN > 0 {
+		fmt.Printf("defense: ai_attacker_recall=%.2f%% blocked_0xfe=%.2f%% benign_fp=%.2f%% full_pcap_recall=%.2f%% (%d held-out)\n",
+			rep.AttackRecall*100, rep.AttackBlockedRate*100, rep.BenignFalsePositive*100,
+			rep.FullPcapAttackRecall*100, rep.FullPcapAttackEvalN)
+	} else {
+		fmt.Printf("defense: ai_attacker_recall=%.2f%% blocked_0xfe=%.2f%% benign_fp=%.2f%%\n",
+			rep.AttackRecall*100, rep.AttackBlockedRate*100, rep.BenignFalsePositive*100)
+	}
+	fmt.Printf("wrote %s (serve inline block: v2-serve --model0 %s --inline-enforce --policy-mask 0x%02x)\n",
+		outWeights, outWeights, rep.RecommendedPolicyMask)
+	return nil
+}
+
 func cmdV2Train(args []string) error {
 	fs := flag.NewFlagSet("v2-train", flag.ContinueOnError)
 	seed := fs.Int64("seed", 2026, "deterministic RNG seed")
 	epochs := fs.Int("epochs", 200, "training epochs")
+	dataType := fs.String("data-type", nn.DatasetTypeNetwork, "training data type: network or ai_attacker")
 	datasetPath := fs.String("dataset", "", "optional BYO labeled dataset (JSON, JSONL, or CSV, 64 features)")
 	format := fs.String("format", nn.DatasetFormatAuto, "dataset format: auto, json, jsonl, or csv")
 	scale := fs.String("scale", nn.ScaleAuto, "feature scaling mode: auto, none, maxabs, minmax, or zscore")
 	labelsSpec := fs.String("labels", "", "optional comma-separated class names for string labels")
-	splitRatio := fs.Float64("split", 0.8, "stratified train split ratio in (0, 1] when --dataset is set")
+	splitRatio := fs.Float64("split", 0.8, "stratified train split ratio in (0, 1] when --dataset or --data-type ai_attacker is set")
 	maxDatasetBytes := fs.Int64("max-dataset-bytes", nn.MaxDatasetBytes, "maximum dataset file size in bytes (0 = unlimited)")
+	attackPcap := fs.String("attack-pcap", "", "comma-separated AI attacker .pcap/.pcapng file(s) (with --data-type ai_attacker)")
+	benignPcap := fs.String("benign-pcap", "", "optional comma-separated benign baseline .pcap/.pcapng file(s) (with --data-type ai_attacker)")
+	attackIPs := fs.String("attack-ips", "", "optional comma-separated attacker source IP(s) inside --attack-pcap (other IPs labeled benign_web)")
+	stride := fs.Uint64("stride", 4, "PCAP extraction packet stride per flow (with --data-type ai_attacker)")
+	minPkts := fs.Uint64("min-packets", 4, "PCAP extraction minimum packets per flow (with --data-type ai_attacker)")
+	includeSyn5 := fs.Bool("include-syn5", false, "include UDP/9998 SYN5 packets during PCAP extraction")
+	maxPcapBytes := fs.Int64("max-pcap-bytes", nn.MaxPcapBytes, "maximum PCAP file size in bytes (0 = unlimited)")
+	maxSamplesPerClass := fs.Int("max-samples-per-class", 2000, "early-preserving cap per class for ai_attacker PCAP/dataset sampling (0 = unlimited)")
+	syntheticBenign := fs.Int("synthetic-benign", 0, "synthetic benign_web count for ai_attacker (0 = auto-balance, -1 = disable)")
+	includeOtherAttacks := fs.Bool("include-other-attacks", false, "also include flow-calibrated background attack classes 2..7 (port_scan..burst_ddos)")
 	outWeights := fs.String("out-weights", "testdata/v2_weights_0.json", "output quantized v2 model JSON")
 	outSamples := fs.String("out-samples", "testdata/v2_samples.json", "output 8-class labeled samples JSON")
+	outDataset := fs.String("out-dataset", "", "optional output path to export balanced ai_attacker training dataset (.csv/.jsonl/.json)")
 	outScaler := fs.String("out-scaler", "", "optional output path for fitted feature Scaler JSON")
+	asJSON := fs.Bool("json", false, "print JSON training summary (supported with --data-type ai_attacker)")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
 	if *epochs < 0 {
 		return errUsage("--epochs must be >= 0")
 	}
-	if *outScaler != "" && *datasetPath == "" {
-		return errUsage("--out-scaler requires --dataset")
+	normType, err := nn.NormalizeDatasetType(*dataType)
+	if err != nil {
+		return errUsage("--data-type: %v", err)
 	}
 	maxBytes, err := resolveMaxDatasetBytes(*maxDatasetBytes)
 	if err != nil {
 		return err
+	}
+	pcapMax, err := resolveMaxPcapBytes(*maxPcapBytes)
+	if err != nil {
+		return err
+	}
+
+	if normType == nn.DatasetTypeAIAttacker {
+		if *maxSamplesPerClass < 0 {
+			return errUsage("--max-samples-per-class must be >= 0 (0 = unlimited)")
+		}
+		maxPerSide := *maxSamplesPerClass
+		if maxPerSide == 0 {
+			maxPerSide = -1
+		}
+		if *outScaler != "" && *datasetPath == "" {
+			return errUsage("--out-scaler requires --dataset")
+		}
+		effEpochs := *epochs
+		if effEpochs == 0 {
+			effEpochs = 220
+		}
+		effScale := *scale
+		if !flagPassed(fs, "scale") {
+			effScale = nn.ScaleNone
+		}
+		return executeAIAttackerTrain(nn.AIAttackerTrainOptions{
+			Seed:                *seed,
+			Epochs:              effEpochs,
+			SplitRatio:          *splitRatio,
+			AttackPcapPaths:     parseCommaPaths(*attackPcap),
+			BenignPcapPaths:     parseCommaPaths(*benignPcap),
+			AttackSrcIPs:        parseCommaPaths(*attackIPs),
+			DatasetPath:         *datasetPath,
+			DatasetFormat:       *format,
+			DatasetScale:        effScale,
+			DatasetMaxBytes:     maxBytes,
+			EvalStride:          *stride,
+			MinPackets:          *minPkts,
+			IncludeSyn5:         *includeSyn5,
+			PcapMaxBytes:        pcapMax,
+			MaxSamplesPerSide:   maxPerSide,
+			SyntheticBenign:     *syntheticBenign,
+			IncludeOtherAttacks: *includeOtherAttacks,
+		}, *outWeights, *outSamples, *outDataset, *outScaler, *asJSON)
+	}
+
+	if *attackPcap != "" || *benignPcap != "" || *attackIPs != "" || *includeOtherAttacks || *outDataset != "" {
+		return errUsage("--attack-pcap, --benign-pcap, --attack-ips, --include-other-attacks, and --out-dataset require --data-type ai_attacker (or v2-train-ai-attacker)")
+	}
+	if *outScaler != "" && *datasetPath == "" {
+		return errUsage("--out-scaler requires --dataset")
 	}
 
 	var (
@@ -94,6 +288,80 @@ func cmdV2Train(args []string) error {
 		rep.FloatAccuracy*100, rep.QuantAccuracy*100, rep.Model.Shift1, rep.Model.Shift2, rep.Model.Shift3, rep.Model.Flags)
 	fmt.Printf("wrote %s (and %s)\n", *outWeights, *outSamples)
 	return nil
+}
+
+func cmdV2TrainAIAttacker(args []string) error {
+	fs := flag.NewFlagSet("v2-train-ai-attacker", flag.ContinueOnError)
+	seed := fs.Int64("seed", 2026, "deterministic RNG seed")
+	epochs := fs.Int("epochs", 220, "training epochs")
+	attackPcap := fs.String("attack-pcap", "", "comma-separated AI attacker .pcap/.pcapng capture file(s)")
+	benignPcap := fs.String("benign-pcap", "", "optional comma-separated benign baseline .pcap/.pcapng file(s)")
+	attackIPs := fs.String("attack-ips", "", "optional comma-separated attacker source IP(s) inside --attack-pcap (other IPs labeled benign_web)")
+	datasetPath := fs.String("dataset", "", "optional pre-extracted labeled dataset (CSV/JSON/JSONL, 64 features)")
+	format := fs.String("format", nn.DatasetFormatAuto, "dataset format: auto, json, jsonl, or csv")
+	scale := fs.String("scale", nn.ScaleNone, "dataset feature scaling mode: none, auto, maxabs, minmax, or zscore")
+	splitRatio := fs.Float64("split", 0.8, "stratified train split ratio in (0, 1]")
+	stride := fs.Uint64("stride", 4, "PCAP extraction packet stride per flow")
+	minPkts := fs.Uint64("min-packets", 4, "PCAP extraction minimum packets per flow")
+	includeSyn5 := fs.Bool("include-syn5", false, "include UDP/9998 SYN5 packets during PCAP extraction")
+	maxPcapBytes := fs.Int64("max-pcap-bytes", nn.MaxPcapBytes, "maximum PCAP file size in bytes (0 = unlimited)")
+	maxDatasetBytes := fs.Int64("max-dataset-bytes", nn.MaxDatasetBytes, "maximum dataset file size in bytes (0 = unlimited)")
+	maxSamplesPerClass := fs.Int("max-samples-per-class", 2000, "early-preserving cap per class for PCAP/dataset sampling (0 = unlimited)")
+	syntheticBenign := fs.Int("synthetic-benign", 0, "synthetic benign_web sample count (0 = auto-balance, -1 = disable)")
+	includeOtherAttacks := fs.Bool("include-other-attacks", false, "also include flow-calibrated background attack classes 2..7 (port_scan..burst_ddos)")
+	outWeights := fs.String("out-weights", "testdata/v2_ai_attacker_model.json", "output quantized ai_attacker v2 model JSON")
+	outSamples := fs.String("out-samples", "", "optional output labeled eval samples JSON")
+	outDataset := fs.String("out-dataset", "", "optional output path to export balanced training dataset (.csv/.jsonl/.json)")
+	outScaler := fs.String("out-scaler", "", "optional output path for fitted feature Scaler JSON (requires --dataset)")
+	asJSON := fs.Bool("json", false, "output JSON training summary")
+	if err := parseFlags(fs, args); err != nil {
+		return err
+	}
+	if *epochs < 0 {
+		return errUsage("--epochs must be >= 0")
+	}
+	if *maxSamplesPerClass < 0 {
+		return errUsage("--max-samples-per-class must be >= 0 (0 = unlimited)")
+	}
+	if *outScaler != "" && *datasetPath == "" {
+		return errUsage("--out-scaler requires --dataset")
+	}
+	maxBytes, err := resolveMaxDatasetBytes(*maxDatasetBytes)
+	if err != nil {
+		return err
+	}
+	pcapMax, err := resolveMaxPcapBytes(*maxPcapBytes)
+	if err != nil {
+		return err
+	}
+	maxPerSide := *maxSamplesPerClass
+	if maxPerSide == 0 {
+		maxPerSide = -1
+	}
+	effEpochs := *epochs
+	if effEpochs == 0 {
+		effEpochs = 220
+	}
+
+	return executeAIAttackerTrain(nn.AIAttackerTrainOptions{
+		Seed:                *seed,
+		Epochs:              effEpochs,
+		SplitRatio:          *splitRatio,
+		AttackPcapPaths:     parseCommaPaths(*attackPcap),
+		BenignPcapPaths:     parseCommaPaths(*benignPcap),
+		AttackSrcIPs:        parseCommaPaths(*attackIPs),
+		DatasetPath:         *datasetPath,
+		DatasetFormat:       *format,
+		DatasetScale:        *scale,
+		DatasetMaxBytes:     maxBytes,
+		EvalStride:          *stride,
+		MinPackets:          *minPkts,
+		IncludeSyn5:         *includeSyn5,
+		PcapMaxBytes:        pcapMax,
+		MaxSamplesPerSide:   maxPerSide,
+		SyntheticBenign:     *syntheticBenign,
+		IncludeOtherAttacks: *includeOtherAttacks,
+	}, *outWeights, *outSamples, *outDataset, *outScaler, *asJSON)
 }
 
 func cmdV2TrainFlow(args []string) error {
@@ -445,6 +713,7 @@ func cmdV2Send(args []string) error {
 	fs := flag.NewFlagSet("v2-send", flag.ContinueOnError)
 	addr := fs.String("addr", fmt.Sprintf("10.99.4.2:%d", wire.V2DefaultPort), "target IPv4 UDP address")
 	op := fs.String("op", "infer", "opcode: infer, batch, policy, flow, ping, stats, delta, policy-set, flow-reset")
+	dataType := fs.String("data-type", nn.DatasetTypeNetwork, "class label display taxonomy: network or ai_attacker")
 	modelID := fs.Uint("model-id", 0, "target model_id (0..7)")
 	samplesPath := fs.String("samples", "", "JSON file of labeled 64-feature v2 samples")
 	floatInputStr := fs.String("float-input", "", "comma-separated 64 float64 feature values (for infer/policy, transformed via --scaler)")
@@ -467,6 +736,10 @@ func cmdV2Send(args []string) error {
 	retries := fs.Int("retries", 3, "maximum retransmission count")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	normType, err := nn.NormalizeDatasetType(*dataType)
+	if err != nil {
+		return errUsage("--data-type: %v", err)
 	}
 	if *modelID >= wire.V2MaxModels {
 		return errUsage("--model-id %d out of range [0..%d]", *modelID, wire.V2MaxModels-1)
@@ -620,7 +893,7 @@ func cmdV2Send(args []string) error {
 		item := rep.Frame.DecodeInferResults()[0]
 		fsumm := rep.Frame.DecodeFlowSummary()
 		fmt.Printf("v2 flow_infer: pred=%d(%s) conf=%d/255 logits=%v flow_pkts=%d flow_bytes=%d ewma_iat_us=%d ewma_len=%d port_changes=%d rtt=%s\n",
-			item.PredClass, nn.V2ClassNames[item.PredClass], item.Confidence, item.Logits,
+			item.PredClass, nn.V2ClassNameForType(normType, item.PredClass), item.Confidence, item.Logits,
 			fsumm.Packets, fsumm.Bytes, fsumm.EwmaIATUs, fsumm.EwmaLen, fsumm.PortChanges,
 			rep.RTT.Round(time.Microsecond))
 		return nil
@@ -659,10 +932,10 @@ func cmdV2Send(args []string) error {
 			}
 			if *op == "policy" {
 				fmt.Printf("v2 policy allowed (float-input): model=%d slot=%d pred=%d(%s) conf=%d/255 logits=%v rtt=%s\n",
-					item.ModelID, item.ActiveSlot, item.PredClass, nn.V2ClassNames[item.PredClass], item.Confidence, item.Logits, rep.RTT.Round(time.Microsecond))
+					item.ModelID, item.ActiveSlot, item.PredClass, nn.V2ClassNameForType(normType, item.PredClass), item.Confidence, item.Logits, rep.RTT.Round(time.Microsecond))
 			} else {
 				fmt.Printf("v2 infer (float-input): model=%d slot=%d pred=%d(%s) conf=%d/255 logits=%v rtt=%s\n",
-					item.ModelID, item.ActiveSlot, item.PredClass, nn.V2ClassNames[item.PredClass], item.Confidence, item.Logits, rep.RTT.Round(time.Microsecond))
+					item.ModelID, item.ActiveSlot, item.PredClass, nn.V2ClassNameForType(normType, item.PredClass), item.Confidence, item.Logits, rep.RTT.Round(time.Microsecond))
 			}
 			return nil
 		}
@@ -687,7 +960,7 @@ func cmdV2Send(args []string) error {
 			}
 			item := rep.Frame.DecodeInferResults()[0]
 			fmt.Printf("v2 policy allowed: sample=%d label=%d pred=%d(%s) conf=%d/255 rtt=%s\n",
-				*sampleIdx, s.Label, item.PredClass, nn.V2ClassNames[item.PredClass], item.Confidence, rep.RTT.Round(time.Microsecond))
+				*sampleIdx, s.Label, item.PredClass, nn.V2ClassNameForType(normType, item.PredClass), item.Confidence, rep.RTT.Round(time.Microsecond))
 			return nil
 		}
 
@@ -709,7 +982,7 @@ func cmdV2Send(args []string) error {
 				}
 			}
 			fmt.Printf("v2 infer: model=%d slot=%d label=%d pred=%d(%s) conf=%d/255 logits=%v rtt=%s\n",
-				item.ModelID, item.ActiveSlot, s.Label, item.PredClass, nn.V2ClassNames[item.PredClass], item.Confidence, item.Logits, rep.RTT.Round(time.Microsecond))
+				item.ModelID, item.ActiveSlot, s.Label, item.PredClass, nn.V2ClassNameForType(normType, item.PredClass), item.Confidence, item.Logits, rep.RTT.Round(time.Microsecond))
 			return nil
 		}
 
@@ -883,13 +1156,23 @@ func cmdV2Allowlist(args []string) error {
 func cmdV2Flows(args []string) error {
 	fs := flag.NewFlagSet("v2-flows", flag.ContinueOnError)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory")
+	dataType := fs.String("data-type", nn.DatasetTypeNetwork, "class label display taxonomy: network or ai_attacker")
 	asJSON := fs.Bool("json", false, "output JSON")
 	if err := parseFlags(fs, args); err != nil {
 		return err
 	}
+	normType, err := nn.NormalizeDatasetType(*dataType)
+	if err != nil {
+		return errUsage("--data-type: %v", err)
+	}
 	flows, err := synbpf.ReadV2FlowsPinned(*pinDir)
 	if err != nil {
 		return err
+	}
+	if normType != nn.DatasetTypeNetwork {
+		for i := range flows {
+			flows[i].PredName = nn.V2ClassNameForType(normType, flows[i].LastPred)
+		}
 	}
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -910,11 +1193,16 @@ func cmdV2Flows(args []string) error {
 func cmdV2Watch(args []string) error {
 	fs := flag.NewFlagSet("v2-watch", flag.ContinueOnError)
 	pinDir := fs.String("pin-dir", "/sys/fs/bpf/syn4ps3_v2", "bpffs pin directory")
+	dataType := fs.String("data-type", nn.DatasetTypeNetwork, "class label display taxonomy: network or ai_attacker")
 	count := fs.Int("count", 0, "stop after N events")
 	timeout := fs.Duration("timeout", 0, "optional timeout")
 	asJSON := fs.Bool("json", false, "output NDJSON")
 	if err := parseFlags(fs, args); err != nil {
 		return err
+	}
+	normType, err := nn.NormalizeDatasetType(*dataType)
+	if err != nil {
+		return errUsage("--data-type: %v", err)
 	}
 	if *count < 0 {
 		return errUsage("--count must be >= 0")
@@ -931,7 +1219,10 @@ func cmdV2Watch(args []string) error {
 	enc := json.NewEncoder(os.Stdout)
 	seen := 0
 	var writeErr error
-	err := synbpf.WatchV2Events(ctx, *pinDir, func(ev synbpf.V2Event) bool {
+	err = synbpf.WatchV2Events(ctx, *pinDir, func(ev synbpf.V2Event) bool {
+		if normType != nn.DatasetTypeNetwork {
+			ev.PredName = nn.V2ClassNameForType(normType, ev.PredClass)
+		}
 		seen++
 		if *asJSON {
 			if err := enc.Encode(ev); err != nil {

@@ -615,23 +615,33 @@ func resolveLabels(entries []labelEntry, outDim int, builtinNames []string, expl
 			}
 		}
 		if len(seenStr) > 0 {
-			builtinMap := make(map[string]int, len(builtinNames))
-			for i, name := range builtinNames {
-				builtinMap[name] = i
+			candidates := [][]string{builtinNames}
+			if outDim == V2OutDim {
+				candidates = append(candidates, AIAttackerClassNames[:], SysClassNames[:])
 			}
-			allBuiltin := true
-			for s := range seenStr {
-				if _, ok := builtinMap[s]; !ok {
-					allBuiltin = false
+			matched := false
+			for _, cand := range candidates {
+				candMap := make(map[string]int, len(cand))
+				for i, name := range cand {
+					candMap[name] = i
+				}
+				allMatch := true
+				for s := range seenStr {
+					if _, ok := candMap[s]; !ok {
+						allMatch = false
+						break
+					}
+				}
+				if allMatch {
+					table = append([]string(nil), cand...)
+					for k, v := range candMap {
+						labelToIdx[k] = v
+					}
+					matched = true
 					break
 				}
 			}
-			if allBuiltin {
-				table = append([]string(nil), builtinNames...)
-				for k, v := range builtinMap {
-					labelToIdx[k] = v
-				}
-			} else {
+			if !matched {
 				sorted := make([]string, 0, len(seenStr))
 				for s := range seenStr {
 					sorted = append(sorted, s)

@@ -74,6 +74,8 @@ func run(args []string) int {
 		err = cmdV2Train(args[1:])
 	case "v2-train-flow":
 		err = cmdV2TrainFlow(args[1:])
+	case "v2-train-ai-attacker":
+		err = cmdV2TrainAIAttacker(args[1:])
 	case "v2-train-swarm":
 		err = cmdV2TrainSwarm(args[1:])
 	case "v2-extract-pcap":
@@ -175,9 +177,10 @@ v1 XDP Data Plane (16->8->4 int8 MLP):
   watch          Stream pinned v1 ringbuf telemetry events
 
 v2 Tail-Call ML Engine (64->32->16->8 residual GELU MLP):
-  v2-train       Train and quantize a v2 8-class MLP (built-in or --dataset CSV/JSON/JSONL)
-  v2-train-flow  Train a flow-calibrated v2 model for inline L3/L4 defense
-  v2-train-swarm Train an 8-action latent-intent swarm router model
+  v2-train             Train and quantize a v2 8-class MLP (--data-type network|ai_attacker, built-in, PCAP, or --dataset)
+  v2-train-flow        Train a flow-calibrated v2 model for inline L3/L4 defense
+  v2-train-ai-attacker Train a defensive ai_attacker XDP blocking model from PCAP/PCAPNG, CSV/JSONL, or synthetic flows
+  v2-train-swarm       Train an 8-action latent-intent swarm router model
   v2-extract-pcap Extract 64-D v2 flow features from a .pcap capture into CSV/JSONL/JSON
   v2-quantize    Quantize external float64 v2 weights JSON (e.g. PyTorch/NumPy) for XDP
   v2-serve       Attach the 4-stage tail-called v2 XDP engine

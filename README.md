@@ -98,7 +98,10 @@ sudo ./bin/syn4ps3 sys-stats
 ./bin/syn4ps3 v2-extract-pcap --in ./capture.pcap --out ./flows.csv --ip-labels 10.0.0.5=benign,10.0.0.9=port_scan
 ./bin/syn4ps3 v2-train --dataset ./flows.csv --scale zscore --out-weights ./my_xdp.json --out-scaler ./my_scaler.json
 
-# Option B: Export a PyTorch (.pt) or NumPy (.npz) model and quantize for XDP/kernel execution
+# Option B: Train a defensive ai_attacker XDP blocking model directly from an AI attacker PCAP (class 1 = 0x02)
+./bin/syn4ps3 v2-train-ai-attacker --attack-pcap ./attacker.pcap --out-weights ./ai_attacker_xdp.json --out-dataset ./ai_dataset.csv
+
+# Option C: Export a PyTorch (.pt) or NumPy (.npz) model and quantize for XDP/kernel execution
 make python-env   # optional CPU-only .venv with torch + numpy
 .venv/bin/python tools/export_weights.py --arch v2 --in ./model.pt --out /tmp/float.json
 ./bin/syn4ps3 v2-quantize --in /tmp/float.json --calib ./flows.csv --out-weights ./my_xdp.json

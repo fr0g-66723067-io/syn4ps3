@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"flag"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -380,5 +381,168 @@ func TestCLIKeygenAndV2ExtractPcap(t *testing.T) {
 	modelOut := filepath.Join(tmp, "pcap_model.json")
 	if rc := run([]string{"v2-train", "--dataset", csvOut, "--epochs", "10", "--out-weights", modelOut, "--out-samples", ""}); rc != 0 {
 		t.Fatalf("v2-train on pcap-extracted CSV failed rc=%d", rc)
+	}
+}
+
+func TestCLIAIAttackerPcapTrainAndPolicyBlock(t *testing.T) {
+	tmp := t.TempDir()
+
+	buildPcap := func(srcIP net.IP, multiPort bool, count int, iatUs uint32) []byte {
+		var pcap bytes.Buffer
+		var ghdr [24]byte
+		binary.LittleEndian.PutUint32(ghdr[0:4], 0xa1b2c3d4)
+		binary.LittleEndian.PutUint16(ghdr[4:6], 2)
+		binary.LittleEndian.PutUint16(ghdr[6:8], 4)
+		binary.LittleEndian.PutUint32(ghdr[16:20], 65535)
+		binary.LittleEndian.PutUint32(ghdr[20:24], 1)
+		pcap.Write(ghdr[:])
+
+		tsUs := uint64(1700000000) * 1_000_000
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				tsUs += uint64(iatUs)
+			}
+			var pkt bytes.Buffer
+			pkt.Write([]byte{0x02, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 0, 1, 0x08, 0x00})
+			plen := 24
+			dport := uint16(443)
+			if multiPort {
+				dport = uint16(18000 + (i % 16))
+			} else {
+				plen = 700
+			}
+			ip := make([]byte, 20)
+			ip[0] = 0x45
+			binary.BigEndian.PutUint16(ip[2:4], uint16(40+plen))
+			ip[8] = 64
+			ip[9] = 6 // TCP
+			copy(ip[12:16], srcIP.To4())
+			copy(ip[16:20], net.IPv4(10, 99, 42, 20).To4())
+			pkt.Write(ip)
+			tcp := make([]byte, 20+plen)
+			binary.BigEndian.PutUint16(tcp[0:2], uint16(45000+(i%500)))
+			binary.BigEndian.PutUint16(tcp[2:4], dport)
+			tcp[12] = 5 << 4
+			pkt.Write(tcp)
+			raw := pkt.Bytes()
+			var rh [16]byte
+			binary.LittleEndian.PutUint32(rh[0:4], uint32(tsUs/1_000_000))
+			binary.LittleEndian.PutUint32(rh[4:8], uint32(tsUs%1_000_000))
+			binary.LittleEndian.PutUint32(rh[8:12], uint32(len(raw)))
+			binary.LittleEndian.PutUint32(rh[12:16], uint32(len(raw)))
+			pcap.Write(rh[:])
+			pcap.Write(raw)
+		}
+		return pcap.Bytes()
+	}
+
+	atkPcap := filepath.Join(tmp, "ai_attacker.pcap")
+	benPcap := filepath.Join(tmp, "benign.pcap")
+	if err := os.WriteFile(atkPcap, buildPcap(net.IPv4(10, 99, 42, 10), true, 320, 200), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(benPcap, buildPcap(net.IPv4(10, 99, 42, 11), false, 240, 25000), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. v2-extract-pcap recognizes --label ai_attacker -> class 1.
+	atkCSV := filepath.Join(tmp, "atk.csv")
+	if rc := run([]string{"v2-extract-pcap", "--in", atkPcap, "--out", atkCSV, "--label", "ai_attacker", "--stride", "4", "--min-packets", "4"}); rc != 0 {
+		t.Fatalf("v2-extract-pcap --label ai_attacker failed rc=%d", rc)
+	}
+	extracted, _, err := nn.LoadV2Dataset(atkCSV, nn.DatasetOptions{Scale: nn.ScaleNone})
+	if err != nil || len(extracted) == 0 || extracted[0].Label != nn.AIAttackerClassAttacker {
+		t.Fatalf("expected ai_attacker label=1, got err=%v n=%d label=%d", err, len(extracted), extracted[0].Label)
+	}
+
+	// 2. v2-train-ai-attacker trains directly from attacker + benign PCAPs and exports dataset/samples.
+	wPath := filepath.Join(tmp, "ai_attacker_xdp.json")
+	sPath := filepath.Join(tmp, "ai_attacker_samples.json")
+	dPath := filepath.Join(tmp, "ai_attacker_dataset.csv")
+	if rc := run([]string{
+		"v2-train-ai-attacker",
+		"--attack-pcap", atkPcap,
+		"--benign-pcap", benPcap,
+		"--epochs", "50",
+		"--out-weights", wPath,
+		"--out-samples", sPath,
+		"--out-dataset", dPath,
+		"--json",
+	}); rc != 0 {
+		t.Fatalf("v2-train-ai-attacker failed rc=%d", rc)
+	}
+
+	// 3. v2-train --data-type ai_attacker also trains cleanly from the exported CSV.
+	wPath2 := filepath.Join(tmp, "ai_attacker_xdp_2.json")
+	if rc := run([]string{
+		"v2-train",
+		"--data-type", "ai_attacker",
+		"--dataset", dPath,
+		"--epochs", "30",
+		"--out-weights", wPath2,
+		"--out-samples", "",
+	}); rc != 0 {
+		t.Fatalf("v2-train --data-type ai_attacker failed rc=%d", rc)
+	}
+	if rc := run([]string{"v2-train", "--attack-pcap", atkPcap, "--out-weights", wPath2, "--out-samples", ""}); rc != 2 {
+		t.Fatalf("expected usage error rc=2 when --attack-pcap used without --data-type ai_attacker, got rc=%d", rc)
+	}
+
+	// 4. Verify live defensive blocking over v2-serve-udp with PolicyMask=0x02 (ai_attacker).
+	model, err := nn.LoadV2JSON(wPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples, err := nn.LoadV2SamplesJSON(sPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	benIdx, atkIdx := -1, -1
+	for i, s := range samples {
+		if s.Label == nn.AIAttackerClassBenign && benIdx < 0 {
+			benIdx = i
+		}
+		if s.Label == nn.AIAttackerClassAttacker && atkIdx < 0 {
+			atkIdx = i
+		}
+	}
+	if benIdx < 0 || atkIdx < 0 {
+		t.Fatalf("expected both benign and ai_attacker samples in %s, got ben=%d atk=%d", sPath, benIdx, atkIdx)
+	}
+
+	srv, err := server.ListenV2UDP("127.0.0.1:0", server.V2UDPConfig{
+		Models:     map[uint8]nn.V2Model{0: model},
+		PolicyMask: nn.AIAttackerPolicyMask,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	// Benign flow passes policy check.
+	if rc := run([]string{
+		"v2-send", "--addr", srv.Addr(), "--data-type", "ai_attacker",
+		"--op", "policy", "--samples", sPath, "--sample-idx", fmt.Sprintf("%d", benIdx),
+		"--timeout", "100ms", "--retries", "1",
+	}); rc != 0 {
+		t.Fatalf("expected benign_web sample to be ALLOWED by policy 0x02, got rc=%d", rc)
+	}
+	// AI attacker flow is silently dropped under policy 0x02 (timeout -> non-zero rc).
+	if rc := run([]string{
+		"v2-send", "--addr", srv.Addr(), "--data-type", "ai_attacker",
+		"--op", "policy", "--samples", sPath, "--sample-idx", fmt.Sprintf("%d", atkIdx),
+		"--timeout", "50ms", "--retries", "0",
+	}); rc == 0 {
+		t.Fatalf("expected ai_attacker sample to be DROPPED by policy 0x02, but v2-send succeeded")
+	}
+	// Direct inference confirms pred=1(ai_attacker) with bit-exact parity.
+	if rc := run([]string{
+		"v2-send", "--addr", srv.Addr(), "--data-type", "ai_attacker",
+		"--op", "infer", "--samples", sPath, "--sample-idx", fmt.Sprintf("%d", atkIdx),
+		"--weights", wPath,
+	}); rc != 0 {
+		t.Fatalf("v2-send --data-type ai_attacker --op infer failed rc=%d", rc)
 	}
 }
