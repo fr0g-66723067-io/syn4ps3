@@ -1500,6 +1500,18 @@ func UnquarantineXDPPeerPinned(xdpPinDir string, ip netip.Addr) error {
 		return nil
 	}
 	state.Verdict = 0
+	state.VerdictTsNs = 0
+	state.PortChanges = 0
+	state.UniquePortXor = 0
+	state.TcpCount = 0
+	state.UdpCount = 0
+	state.IcmpCount = 0
+	state.SynCount = 0
+	state.RstCount = 0
+	state.FinCount = 0
+	state.PshCount = 0
+	state.SmallPktCount = 0
+	state.WindowPkts = 0
 	if err := fm.Update(&key, &state, ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("update v2_flow_map: %w", err)
 	}

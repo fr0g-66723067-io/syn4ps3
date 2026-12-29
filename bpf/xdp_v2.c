@@ -913,7 +913,33 @@ static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md
         return bpf_map_lookup_elem(&v2_flow_map, fkey);
     }
 
-    if (fs->last_decay_ns != 0 && now >= fs->last_decay_ns + V2_FLOW_DECAY_NS) {
+    if (fs->verdict == V2_VERDICT_DROP && fs->verdict_ts_ns != 0 &&
+        now >= fs->verdict_ts_ns + V2_VERDICT_TTL_NS) {
+        fs->verdict         = V2_VERDICT_ALLOW;
+        fs->verdict_ts_ns   = 0;
+        fs->port_changes    = 0;
+        fs->unique_port_xor = 0;
+        fs->tcp_count       = 0;
+        fs->udp_count       = 0;
+        fs->icmp_count      = 0;
+        fs->syn_count       = 0;
+        fs->rst_count       = 0;
+        fs->fin_count       = 0;
+        fs->psh_count       = 0;
+        fs->small_pkt_count = 0;
+        fs->window_pkts     = 0;
+        fs->ewma_len        = pkt_len;
+        fs->ewma_iat_us     = 10000;
+        fs->ewma_log_iat    = 13U << 4;
+        fs->ewma_iat_dev    = 0;
+        fs->hist_idx        = 0;
+        fs->last_decay_ns   = now;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            fs->recent_lens[i] = 0;
+            fs->recent_iats[i] = 0;
+        }
+    } else if (fs->last_decay_ns != 0 && now >= fs->last_decay_ns + V2_FLOW_DECAY_NS) {
         fs->port_changes    >>= 1;
         fs->tcp_count       >>= 1;
         fs->udp_count       >>= 1;
@@ -1063,7 +1089,33 @@ static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *c
         return bpf_map_lookup_elem(&v2_flow_map, &fkey);
     }
 
-    if (fs->last_decay_ns != 0 && now >= fs->last_decay_ns + V2_FLOW_DECAY_NS) {
+    if (fs->verdict == V2_VERDICT_DROP && fs->verdict_ts_ns != 0 &&
+        now >= fs->verdict_ts_ns + V2_VERDICT_TTL_NS) {
+        fs->verdict         = V2_VERDICT_ALLOW;
+        fs->verdict_ts_ns   = 0;
+        fs->port_changes    = 0;
+        fs->unique_port_xor = 0;
+        fs->tcp_count       = 0;
+        fs->udp_count       = 0;
+        fs->icmp_count      = 0;
+        fs->syn_count       = 0;
+        fs->rst_count       = 0;
+        fs->fin_count       = 0;
+        fs->psh_count       = 0;
+        fs->small_pkt_count = 0;
+        fs->window_pkts     = 0;
+        fs->ewma_len        = pkt_len;
+        fs->ewma_iat_us     = 10000;
+        fs->ewma_log_iat    = 13U << 4;
+        fs->ewma_iat_dev    = 0;
+        fs->hist_idx        = 0;
+        fs->last_decay_ns   = now;
+#pragma unroll
+        for (int i = 0; i < 16; i++) {
+            fs->recent_lens[i] = 0;
+            fs->recent_iats[i] = 0;
+        }
+    } else if (fs->last_decay_ns != 0 && now >= fs->last_decay_ns + V2_FLOW_DECAY_NS) {
         fs->port_changes    >>= 1;
         fs->tcp_count       >>= 1;
         fs->udp_count       >>= 1;
@@ -1426,6 +1478,11 @@ int xdp_v2_entry(struct xdp_md *ctx) {
                 v2_inc_stat(V2_STAT_ALLOWLIST_PASS);
                 return XDP_PASS;
             }
+            /* Fast-path active DROP verdict within TTL (zero MLP tail-calls, no flapping). */
+            if (fs->verdict == V2_VERDICT_DROP) {
+                v2_inc_stat(V2_STAT_INLINE_DROP);
+                return XDP_DROP;
+            }
             __u32 stride = gctrl->eval_stride ? gctrl->eval_stride : 8U;
             if (fs->pkt_count >= stride && (fs->pkt_count % stride) == 0) {
                 struct v2_scratch *sc = bpf_map_lookup_elem(&v2_scratch_map, &zero6);
@@ -1447,16 +1504,6 @@ int xdp_v2_entry(struct xdp_md *ctx) {
                     v2_inc_stat(V2_STAT_TAIL_CALLS);
                     bpf_tail_call(ctx, &v2_progs, V2_STAGE_L1);
                     v2_inc_stat(V2_STAT_ERR);
-                }
-            }
-            if (fs->verdict == V2_VERDICT_DROP) {
-                if (fs->verdict_ts_ns != 0 &&
-                    bpf_ktime_get_ns() >= fs->verdict_ts_ns + V2_VERDICT_TTL_NS) {
-                    fs->verdict       = V2_VERDICT_ALLOW;
-                    fs->verdict_ts_ns = 0;
-                } else {
-                    v2_inc_stat(V2_STAT_INLINE_DROP);
-                    return XDP_DROP;
                 }
             }
             v2_inc_stat(V2_STAT_INLINE_ALLOW);
@@ -1693,6 +1740,12 @@ int xdp_v2_entry(struct xdp_md *ctx) {
             return XDP_PASS;
         }
 
+        /* Fast-path active DROP verdict within TTL (zero MLP tail-calls, no flapping). */
+        if (fs->verdict == V2_VERDICT_DROP) {
+            v2_inc_stat(V2_STAT_INLINE_DROP);
+            return XDP_DROP;
+        }
+
         __u32 stride = gctrl->eval_stride;
         if (stride == 0)
             stride = 8;
@@ -1721,17 +1774,6 @@ int xdp_v2_entry(struct xdp_md *ctx) {
             }
         }
 
-        /* Fast-path cached autonomous verdict between re-classification strides (with 60s TTL) */
-        if (fs->verdict == V2_VERDICT_DROP) {
-            if (fs->verdict_ts_ns != 0 &&
-                bpf_ktime_get_ns() >= fs->verdict_ts_ns + V2_VERDICT_TTL_NS) {
-                fs->verdict       = V2_VERDICT_ALLOW;
-                fs->verdict_ts_ns = 0;
-            } else {
-                v2_inc_stat(V2_STAT_INLINE_DROP);
-                return XDP_DROP;
-            }
-        }
         v2_inc_stat(V2_STAT_INLINE_ALLOW);
         return XDP_PASS;
     }

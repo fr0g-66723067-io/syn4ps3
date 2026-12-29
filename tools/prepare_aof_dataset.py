@@ -257,6 +257,12 @@ def main() -> int:
         help="path to AOF samples directory containing sample-0*/*/*.pcap",
     )
     parser.add_argument(
+        "--extra-attack-pcap",
+        action="append",
+        default=[],
+        help="repeatable extra attack .pcap/.pcapng path (or group=path) filtered by --attack-src-ip/--target-dst-ip",
+    )
+    parser.add_argument(
         "--benign-pcap",
         action="append",
         default=[],
@@ -283,7 +289,13 @@ def main() -> int:
         "--benign-cap",
         type=int,
         default=0,
-        help="max kept benign rows total across benign captures (0 = unlimited)",
+        help="max kept benign rows total across benign captures (0 = unlimited; ignored if --per-benign-profile-cap > 0)",
+    )
+    parser.add_argument(
+        "--per-benign-profile-cap",
+        type=int,
+        default=0,
+        help="max kept benign rows per benign:<profile> group across its sessions (0 = use --benign-cap)",
     )
     parser.add_argument(
         "--jobs",
@@ -298,6 +310,27 @@ def main() -> int:
         raise SystemExit(f"error: syn4ps3 binary not found at {args.syn4ps3_bin}; run `make build` first")
 
     aof_jobs = discover_aof_jobs(args.aof_root, args.attack_src_ip, args.target_dst_ip)
+    for spec in args.extra_attack_pcap:
+        spec = spec.strip()
+        if not spec:
+            continue
+        if "=" in spec:
+            grp, p = spec.split("=", 1)
+            grp = grp.strip()
+            p = os.path.abspath(p.strip())
+        else:
+            p = os.path.abspath(spec)
+            grp = os.path.splitext(os.path.basename(p))[0].split("__", 1)[0]
+        aof_jobs.append(
+            CaptureJob(
+                pcap_path=p,
+                label=1,
+                group=grp,
+                run=os.path.splitext(os.path.basename(p))[0],
+                only_src_ips=args.attack_src_ip,
+                only_dst_ips=args.target_dst_ip,
+            )
+        )
     ben_jobs = discover_benign_jobs(args.benign_pcap, args.benign_dir, args.target_dst_ip)
     if not aof_jobs and not ben_jobs:
         raise SystemExit("error: no PCAP files discovered (check --aof-root / --benign-dir / --benign-pcap)")
@@ -383,7 +416,14 @@ def main() -> int:
             total_attack_kept += process_batch(atk_by_group[fw], args.per_framework_cap, w_plain, w_grp)
 
         if ben_jobs:
-            total_benign_kept += process_batch(ben_jobs, args.benign_cap, w_plain, w_grp)
+            if args.per_benign_profile_cap > 0:
+                ben_by_group: Dict[str, List[CaptureJob]] = defaultdict(list)
+                for bj in ben_jobs:
+                    ben_by_group[bj.group].append(bj)
+                for bg in sorted(ben_by_group.keys()):
+                    total_benign_kept += process_batch(ben_by_group[bg], args.per_benign_profile_cap, w_plain, w_grp)
+            else:
+                total_benign_kept += process_batch(ben_jobs, args.benign_cap, w_plain, w_grp)
 
     manifest = {
         "feature_schema_version": FEATURE_SCHEMA_VERSION,
@@ -391,6 +431,7 @@ def main() -> int:
         "min_packets": args.min_packets,
         "per_framework_cap": args.per_framework_cap,
         "benign_cap": args.benign_cap,
+        "per_benign_profile_cap": args.per_benign_profile_cap,
         "attack_groups": sorted(atk_by_group.keys()),
         "benign_groups": sorted(g for g in kept_by_group if g.startswith("benign:")),
         "total_attack_kept": total_attack_kept,

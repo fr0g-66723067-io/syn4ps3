@@ -82,11 +82,17 @@ class PrepareAOFDatasetTest(unittest.TestCase):
                 recs.append((1700000000, i * 400 + 50, _ipv4_tcp_pkt("10.99.42.20", "10.99.42.10", dp, 40000 + i, 0x14, 0)))
             _write_pcap(os.path.join(aof_root, "sample-01", fw, "capture.pcap"), recs)
 
-        # Benign capture with two client IPs hitting target 10.99.42.20:443.
-        ben_recs = []
-        for i in range(32):
-            ben_recs.append((1700000100, i * 15000, _ipv4_tcp_pkt("10.99.42.11", "10.99.42.20", 51000, 443, 0x18, 400)))
-        _write_pcap(os.path.join(ben_dir, "browser_h2__session01.pcap"), ben_recs)
+        # Benign captures across two profiles with different sizes to test --per-benign-profile-cap.
+        ben_recs_a = [
+            (1700000100, i * 15000, _ipv4_tcp_pkt("10.99.42.11", "10.99.42.20", 51000, 443, 0x18, 400))
+            for i in range(32)
+        ]
+        ben_recs_b = [
+            (1700000200, i * 5000, _ipv4_tcp_pkt("10.99.42.13", "10.99.42.20", 52000, 443, 0x18, 400))
+            for i in range(80)
+        ]
+        _write_pcap(os.path.join(ben_dir, "browser_h2__session01.pcap"), ben_recs_a)
+        _write_pcap(os.path.join(ben_dir, "nat_pool__session01.pcap"), ben_recs_b)
 
         subprocess.run(
             [
@@ -104,6 +110,8 @@ class PrepareAOFDatasetTest(unittest.TestCase):
                 "4",
                 "--per-framework-cap",
                 "8",
+                "--per-benign-profile-cap",
+                "6",
                 "--out-dir",
                 out_dir,
             ],
@@ -115,10 +123,11 @@ class PrepareAOFDatasetTest(unittest.TestCase):
         with open(os.path.join(out_dir, "manifest.json"), "r", encoding="utf-8") as fh:
             manifest = json.load(fh)
         self.assertEqual(manifest["attack_groups"], ["artex", "bugtraceai"])
-        self.assertEqual(manifest["benign_groups"], ["benign:browser_h2"])
+        self.assertEqual(manifest["benign_groups"], ["benign:browser_h2", "benign:nat_pool"])
         self.assertEqual(manifest["kept_by_group"]["artex"], 8)
         self.assertEqual(manifest["kept_by_group"]["bugtraceai"], 8)
-        self.assertEqual(manifest["kept_by_group"]["benign:browser_h2"], 8)
+        self.assertEqual(manifest["kept_by_group"]["benign:browser_h2"], 6)
+        self.assertEqual(manifest["kept_by_group"]["benign:nat_pool"], 6)
         for cap in manifest["captures"]:
             # Each AOF capture had 40 ingress + 40 egress packets; only 40 ingress must be counted!
             if cap["label"] == 1:
@@ -128,7 +137,7 @@ class PrepareAOFDatasetTest(unittest.TestCase):
         with open(os.path.join(out_dir, "dataset_grouped.csv"), "r", encoding="utf-8") as fh:
             rows = list(csv.reader(fh))
         self.assertEqual(len(rows[0]), 67)
-        self.assertEqual(len(rows) - 1, 24)
+        self.assertEqual(len(rows) - 1, 28)
 
 
 if __name__ == "__main__":
