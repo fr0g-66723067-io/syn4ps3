@@ -18,6 +18,7 @@ RELEASE_LDFLAGS ?= -s -w $(LDFLAGS)
 	test test-bpf test-sys test-sys-redteam test-sys-swarm test-e2e test-chain test-offload test-v2 test-swarm test-swarm-l3 \
 	bench-e2e bench-v2 bench-sys eval-sys-corpus eval-sys-blind test-all \
 	vm-up vm-down vm-clean vm-status vm-isolate vm-expose vm-ssh-source vm-ssh-target \
+	vm-web-up vm-web-provision vm-web-capture-benign vm-web-status vm-web-down vm-web-clean \
 	release-gate release-binaries verify-release release clean
 
 all: build
@@ -113,6 +114,25 @@ vm-ssh-source:
 
 vm-ssh-target:
 	./scripts/vmlab.sh ssh target
+
+# Isolated benign web-framework 2-VM lab (.vmlab-web/, leaves .vmlab/ untouched).
+vm-web-up: build
+	./scripts/vmlab_web.sh up
+
+vm-web-provision:
+	./scripts/vmlab_web.sh provision
+
+vm-web-capture-benign:
+	./scripts/vmlab_web.sh capture-benign
+
+vm-web-status:
+	./scripts/vmlab_web.sh status
+
+vm-web-down:
+	./scripts/vmlab_web.sh down
+
+vm-web-clean:
+	./scripts/vmlab_web.sh clean
 
 test:
 	$(GO) test -race -count=1 ./...

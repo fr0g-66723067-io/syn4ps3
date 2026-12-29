@@ -14,10 +14,43 @@ type FlowSampleState struct {
 	TCPCount      uint32
 	UDPCount      uint32
 	ICMPCount     uint32
+	SynCount      uint32
+	RstCount      uint32
+	FinCount      uint32
+	PshCount      uint32
+	SmallPktCount uint32
+	WindowPkts    uint32
+	EwmaLogIAT    uint32
+	EwmaIATDev    uint32
 	UniquePortXor uint32
 	PortChanges   uint16
 	RecentLens    [16]int8
 	RecentIATs    [16]int8
+}
+
+// v2Ilog2U32 matches bpf/xdp_v2.c v2_ilog2_u32() bit-for-bit.
+func v2Ilog2U32(v uint32) uint32 {
+	var r uint32
+	if v >= (1 << 16) {
+		v >>= 16
+		r += 16
+	}
+	if v >= (1 << 8) {
+		v >>= 8
+		r += 8
+	}
+	if v >= (1 << 4) {
+		v >>= 4
+		r += 4
+	}
+	if v >= (1 << 2) {
+		v >>= 2
+		r += 2
+	}
+	if v >= (1 << 1) {
+		r += 1
+	}
+	return r
 }
 
 // FlowStateToFeatures matches bpf/xdp_v2.c v2_flow_to_features() bit-for-bit using
@@ -44,6 +77,31 @@ func FlowStateToFeatures(fs FlowSampleState) [V2InDim]int8 {
 	}
 	byteFeat := int64(byteSh) - 40
 
+	synFeat := int64(-128)
+	rstFeat := int64(-128)
+	finFeat := int64(-128)
+	pshFeat := int64(-128)
+	synPsh := int64(0)
+	if fs.TCPCount > 0 {
+		tc := uint64(fs.TCPCount)
+		synFeat = int64((uint64(fs.SynCount)*255)/tc) - 128
+		rstFeat = int64((uint64(fs.RstCount)*255)/tc) - 128
+		finFeat = int64((uint64(fs.FinCount)*255)/tc) - 128
+		pshFeat = int64((uint64(fs.PshCount)*255)/tc) - 128
+		diff := int64(fs.SynCount) - int64(fs.PshCount)
+		if diff >= 0 {
+			synPsh = int64((uint64(diff) * 127) / tc)
+		} else {
+			synPsh = -int64((uint64(-diff) * 127) / tc)
+		}
+	}
+	smallFeat := int64(-128)
+	if fs.WindowPkts > 0 {
+		smallFeat = int64((uint64(fs.SmallPktCount)*255)/uint64(fs.WindowPkts)) - 128
+	}
+	logIATFeat := int64(120) - int64((fs.EwmaLogIAT*5)>>3)
+	iatDevFeat := int64((fs.EwmaIATDev*3)>>1) - 120
+
 	out[0] = v2ClampS8S64(rateFeat)
 	out[1] = v2ClampS8S64(lenFeat)
 	out[2] = v2ClampS8S64(scanFeat)
@@ -52,9 +110,14 @@ func FlowStateToFeatures(fs FlowSampleState) [V2InDim]int8 {
 	out[5] = v2ClampS8S64(icmpBias)
 	out[6] = v2ClampS8S64(byteFeat)
 	out[7] = v2ClampS8(int32(fs.UniquePortXor&0x7F) - 64)
-	for i := 0; i < 8; i++ {
-		out[8+i] = out[i]
-	}
+	out[8] = v2ClampS8S64(synFeat)
+	out[9] = v2ClampS8S64(rstFeat)
+	out[10] = v2ClampS8S64(finFeat)
+	out[11] = v2ClampS8S64(pshFeat)
+	out[12] = v2ClampS8S64(smallFeat)
+	out[13] = v2ClampS8S64(logIATFeat)
+	out[14] = v2ClampS8S64(iatDevFeat)
+	out[15] = v2ClampS8S64(synPsh)
 	for i := 0; i < 16; i++ {
 		l := fs.RecentLens[i]
 		t := fs.RecentIATs[i]
@@ -170,6 +233,31 @@ func generateFlowCalibratedDataset(seed int64, perClass int) []V2Sample {
 				fs.PortChanges = 1
 			}
 
+			fs.WindowPkts = uint32(fs.PktCount)
+			if baseLen <= 80 {
+				fs.SmallPktCount = fs.WindowPkts
+			}
+			fs.EwmaLogIAT = v2Ilog2U32(fs.EwmaIATUs) << 4
+			fs.EwmaIATDev = uint32(rng.Intn(18))
+			if fs.TCPCount > 0 {
+				switch cls {
+				case 2: // port_scan
+					fs.SynCount = fs.TCPCount
+				case 3: // exfil_tunnel
+					fs.SynCount = 1
+					fs.PshCount = (fs.TCPCount * 3) / 4
+				case 5: // c2_beacon
+					fs.SynCount = fs.TCPCount / 4
+					fs.PshCount = fs.TCPCount / 2
+					fs.FinCount = fs.TCPCount / 4
+				case 6: // lateral_smb
+					fs.SynCount = fs.TCPCount / 5
+					fs.PshCount = fs.TCPCount / 2
+				default:
+					fs.SynCount = 1
+					fs.PshCount = fs.TCPCount / 2
+				}
+			}
 			for i := 0; i < 16; i++ {
 				if uint64(i) < fs.PktCount {
 					lf := int32((clampI(float64(baseLen)+rng.NormFloat64()*20, 40, 1480))>>3) - 60

@@ -253,3 +253,80 @@ func TestExtractPcapNGParityWithClassicPcapAndIPv6(t *testing.T) {
 			repC.Samples[0].Features, repLE.Samples[0].Features, repBE.Samples[0].Features)
 	}
 }
+
+func buildEthIPv4TCPWithFlags(srcIP, dstIP net.IP, sport, dport uint16, flags byte, payloadLen int) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x02, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 0, 1, 0x08, 0x00})
+	ipTot := 20 + 20 + payloadLen
+	ip := make([]byte, 20)
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:4], uint16(ipTot))
+	ip[8] = 64
+	ip[9] = ipProtoTCP
+	copy(ip[12:16], srcIP.To4())
+	copy(ip[16:20], dstIP.To4())
+	buf.Write(ip)
+
+	tcp := make([]byte, 20+payloadLen)
+	binary.BigEndian.PutUint16(tcp[0:2], sport)
+	binary.BigEndian.PutUint16(tcp[2:4], dport)
+	tcp[12] = 5 << 4
+	tcp[13] = flags
+	buf.Write(tcp)
+	return buf.Bytes()
+}
+
+func TestExtractPcapIngressFilterTCPFlagsLogIATAndDecay(t *testing.T) {
+	var pcap bytes.Buffer
+	var ghdr [24]byte
+	binary.LittleEndian.PutUint32(ghdr[0:4], 0xa1b2c3d4)
+	binary.LittleEndian.PutUint16(ghdr[4:6], 2)
+	binary.LittleEndian.PutUint16(ghdr[6:8], 4)
+	binary.LittleEndian.PutUint32(ghdr[16:20], 65535)
+	binary.LittleEndian.PutUint32(ghdr[20:24], dltEthernet)
+	pcap.Write(ghdr[:])
+
+	atk := net.IPv4(10, 99, 42, 10)
+	tgt := net.IPv4(10, 99, 42, 20)
+
+	// Bidirectional capture: attacker sends SYN probes (10->20), target replies SYN-ACK/RST (20->10).
+	// Include a >60s jump to exercise periodic counter decay and multi-second log2 IAT.
+	tsSec := uint32(1700000000)
+	for i := 0; i < 8; i++ {
+		appendPcapRec(&pcap, binary.LittleEndian, tsSec, uint32(i*500), buildEthIPv4TCPWithFlags(atk, tgt, 40000+uint16(i), 8000+uint16(i), 0x02, 0))
+		appendPcapRec(&pcap, binary.LittleEndian, tsSec, uint32(i*500+100), buildEthIPv4TCPWithFlags(tgt, atk, 8000+uint16(i), 40000+uint16(i), 0x14, 0))
+	}
+	// Jump 65s later: triggers 60s half-life decay on attacker counters and bimodality in ewma_iat_dev.
+	appendPcapRec(&pcap, binary.LittleEndian, tsSec+65, 0, buildEthIPv4TCPWithFlags(atk, tgt, 41000, 443, 0x18, 200))
+
+	rep, err := ExtractPcap(bytes.NewReader(pcap.Bytes()), PcapExtractOptions{
+		Label:         AIAttackerClassAttacker,
+		IncludeSrcIPs: []string{atk.String()},
+		IncludeDstIPs: []string{tgt.String()},
+		MinPackets:    4,
+	})
+	if err != nil {
+		t.Fatalf("ExtractPcap ingress-only: %v", err)
+	}
+	if rep.FlowsTracked != 1 || rep.IPv4Packets != 9 || rep.SamplesEmitted != 1 {
+		t.Fatalf("expected strictly 1 attacker flow with 9 ingress packets, got %+v", rep)
+	}
+	feat := rep.Samples[0].Features
+	// f8=syn ratio (>0 since 4 decayed SYNs out of 5 TCP pkts), f11=psh ratio, f12=small pkt ratio, f14=bimodality (> -120), f15=syn-psh (>0).
+	if feat[8] <= 0 {
+		t.Fatalf("expected high TCP SYN-only ratio in f8, got %d", feat[8])
+	}
+	if feat[12] <= 0 {
+		t.Fatalf("expected high small-packet ratio in f12, got %d", feat[12])
+	}
+	if feat[14] <= -100 {
+		t.Fatalf("expected elevated IAT bimodality in f14 after 65s pause, got %d", feat[14])
+	}
+	if feat[15] <= 0 {
+		t.Fatalf("expected positive SYN-minus-PSH excess in f15, got %d", feat[15])
+	}
+	// Invalid filter IP must error cleanly.
+	if _, err := ExtractPcap(bytes.NewReader(pcap.Bytes()), PcapExtractOptions{IncludeDstIPs: []string{"not-an-ip"}}); err == nil {
+		t.Fatalf("expected error on invalid IncludeDstIPs")
+	}
+}

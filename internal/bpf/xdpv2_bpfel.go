@@ -25,11 +25,21 @@ type xdpv2V2FlowState struct {
 	PktCount      uint64
 	ByteCount     uint64
 	LastTsNs      uint64
+	LastDecayNs   uint64
+	VerdictTsNs   uint64
 	EwmaIatUs     uint32
 	EwmaLen       uint32
 	TcpCount      uint32
 	UdpCount      uint32
 	IcmpCount     uint32
+	SynCount      uint32
+	RstCount      uint32
+	FinCount      uint32
+	PshCount      uint32
+	SmallPktCount uint32
+	WindowPkts    uint32
+	EwmaLogIat    uint32
+	EwmaIatDev    uint32
 	UniquePortXor uint32
 	LastDport     uint16
 	PortChanges   uint16

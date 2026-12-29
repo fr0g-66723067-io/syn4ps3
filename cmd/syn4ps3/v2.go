@@ -164,6 +164,8 @@ func cmdV2Train(args []string) error {
 	attackPcap := fs.String("attack-pcap", "", "comma-separated AI attacker .pcap/.pcapng file(s) (with --data-type ai_attacker)")
 	benignPcap := fs.String("benign-pcap", "", "optional comma-separated benign baseline .pcap/.pcapng file(s) (with --data-type ai_attacker)")
 	attackIPs := fs.String("attack-ips", "", "optional comma-separated attacker source IP(s) inside --attack-pcap (other IPs labeled benign_web)")
+	onlySrcIPs := fs.String("only-src-ips", "", "optional comma-separated source IP filter for --attack-pcap (excludes server replies on bidirectional captures)")
+	onlyDstIPs := fs.String("only-dst-ips", "", "optional comma-separated destination IP filter for --attack-pcap and --benign-pcap (target ingress filter)")
 	stride := fs.Uint64("stride", 4, "PCAP extraction packet stride per flow (with --data-type ai_attacker)")
 	minPkts := fs.Uint64("min-packets", 4, "PCAP extraction minimum packets per flow (with --data-type ai_attacker)")
 	includeSyn5 := fs.Bool("include-syn5", false, "include UDP/9998 SYN5 packets during PCAP extraction")
@@ -221,6 +223,8 @@ func cmdV2Train(args []string) error {
 			AttackPcapPaths:     parseCommaPaths(*attackPcap),
 			BenignPcapPaths:     parseCommaPaths(*benignPcap),
 			AttackSrcIPs:        parseCommaPaths(*attackIPs),
+			OnlySrcIPs:          parseCommaPaths(*onlySrcIPs),
+			OnlyDstIPs:          parseCommaPaths(*onlyDstIPs),
 			DatasetPath:         *datasetPath,
 			DatasetFormat:       *format,
 			DatasetScale:        effScale,
@@ -235,8 +239,8 @@ func cmdV2Train(args []string) error {
 		}, *outWeights, *outSamples, *outDataset, *outScaler, *asJSON)
 	}
 
-	if *attackPcap != "" || *benignPcap != "" || *attackIPs != "" || *includeOtherAttacks || *outDataset != "" {
-		return errUsage("--attack-pcap, --benign-pcap, --attack-ips, --include-other-attacks, and --out-dataset require --data-type ai_attacker (or v2-train-ai-attacker)")
+	if *attackPcap != "" || *benignPcap != "" || *attackIPs != "" || *onlySrcIPs != "" || *onlyDstIPs != "" || *includeOtherAttacks || *outDataset != "" {
+		return errUsage("--attack-pcap, --benign-pcap, --attack-ips, --only-src-ips, --only-dst-ips, --include-other-attacks, and --out-dataset require --data-type ai_attacker (or v2-train-ai-attacker)")
 	}
 	if *outScaler != "" && *datasetPath == "" {
 		return errUsage("--out-scaler requires --dataset")
@@ -297,6 +301,8 @@ func cmdV2TrainAIAttacker(args []string) error {
 	attackPcap := fs.String("attack-pcap", "", "comma-separated AI attacker .pcap/.pcapng capture file(s)")
 	benignPcap := fs.String("benign-pcap", "", "optional comma-separated benign baseline .pcap/.pcapng file(s)")
 	attackIPs := fs.String("attack-ips", "", "optional comma-separated attacker source IP(s) inside --attack-pcap (other IPs labeled benign_web)")
+	onlySrcIPs := fs.String("only-src-ips", "", "optional comma-separated source IP filter for --attack-pcap (excludes server replies on bidirectional captures)")
+	onlyDstIPs := fs.String("only-dst-ips", "", "optional comma-separated destination IP filter for --attack-pcap and --benign-pcap (target ingress filter)")
 	datasetPath := fs.String("dataset", "", "optional pre-extracted labeled dataset (CSV/JSON/JSONL, 64 features)")
 	format := fs.String("format", nn.DatasetFormatAuto, "dataset format: auto, json, jsonl, or csv")
 	scale := fs.String("scale", nn.ScaleNone, "dataset feature scaling mode: none, auto, maxabs, minmax, or zscore")
@@ -350,6 +356,8 @@ func cmdV2TrainAIAttacker(args []string) error {
 		AttackPcapPaths:     parseCommaPaths(*attackPcap),
 		BenignPcapPaths:     parseCommaPaths(*benignPcap),
 		AttackSrcIPs:        parseCommaPaths(*attackIPs),
+		OnlySrcIPs:          parseCommaPaths(*onlySrcIPs),
+		OnlyDstIPs:          parseCommaPaths(*onlyDstIPs),
 		DatasetPath:         *datasetPath,
 		DatasetFormat:       *format,
 		DatasetScale:        *scale,

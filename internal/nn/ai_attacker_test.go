@@ -308,4 +308,63 @@ func TestTrainV2AIAttackerFromPcapMixedAndDataset(t *testing.T) {
 	if rep4.DatasetStats.SyntheticBenign == 0 || rep4.AttackRecall < 0.90 {
 		t.Fatalf("atk CSV training failed: stats=%+v recall=%.2f%%", rep4.DatasetStats, rep4.AttackRecall*100)
 	}
+
+	// 5. Verify per-file balanced timeline sampling and bidirectional ingress-only filtering.
+	sSmall := make([]V2Sample, 20)
+	sLarge := make([]V2Sample, 500)
+	for i := range sSmall {
+		sSmall[i] = V2Sample{Label: 1}
+		sSmall[i].Features[0] = 11
+	}
+	for i := range sLarge {
+		sLarge[i] = V2Sample{Label: 1}
+		sLarge[i].Features[0] = 22
+	}
+	kept, rem := sampleFlowTimelineMulti([][]V2Sample{sLarge, sSmall}, 100)
+	if len(kept) != 100 || len(rem) == 0 {
+		t.Fatalf("sampleFlowTimelineMulti: got kept=%d rem=%d want kept=100 rem>0", len(kept), len(rem))
+	}
+	smallKept := 0
+	for _, s := range kept {
+		if s.Features[0] == 11 {
+			smallKept++
+		}
+	}
+	if smallKept != 20 {
+		t.Fatalf("small capture should retain all 20 rows under water-fill quota, got %d", smallKept)
+	}
+
+	// Build a bidirectional capture where target replies (10.99.42.20 -> 10.99.42.10) exist,
+	// and prove OnlySrcIPs + OnlyDstIPs excludes target replies instead of labeling them benign!
+	bidirPcap := filepath.Join(tmp, "bidir.pcap")
+	var biBuf bytes.Buffer
+	var gh [24]byte
+	binary.LittleEndian.PutUint32(gh[0:4], 0xa1b2c3d4)
+	binary.LittleEndian.PutUint16(gh[4:6], 2)
+	binary.LittleEndian.PutUint16(gh[6:8], 4)
+	binary.LittleEndian.PutUint32(gh[16:20], 65535)
+	binary.LittleEndian.PutUint32(gh[20:24], dltEthernet)
+	biBuf.Write(gh[:])
+	tgtIP := net.IPv4(10, 99, 42, 20)
+	for i := 0; i < 40; i++ {
+		appendPcapRec(&biBuf, binary.LittleEndian, 1700000000, uint32(i*400), buildEthIPv4TCP(atkIP, tgtIP, uint16(40000+i), uint16(8000+i), 20))
+		appendPcapRec(&biBuf, binary.LittleEndian, 1700000000, uint32(i*400+100), buildEthIPv4TCP(tgtIP, atkIP, uint16(8000+i), uint16(40000+i), 40))
+	}
+	if err := os.WriteFile(bidirPcap, biBuf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, biStats, err := BuildAIAttackerDataset(AIAttackerTrainOptions{
+		AttackPcapPaths: []string{bidirPcap},
+		OnlySrcIPs:      []string{atkIP.String()},
+		OnlyDstIPs:      []string{tgtIP.String()},
+		EvalStride:      4,
+		MinPackets:      4,
+		SyntheticBenign: 20,
+	})
+	if err != nil {
+		t.Fatalf("BuildAIAttackerDataset(bidir ingress-only): %v", err)
+	}
+	if biStats.BenignPcapExtracted != 0 || biStats.AttackPcapExtracted != 10 {
+		t.Fatalf("expected 10 attack samples and 0 leaked server-reply benign samples, got %+v", biStats)
+	}
 }
