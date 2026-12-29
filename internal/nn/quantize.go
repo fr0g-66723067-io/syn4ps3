@@ -575,11 +575,53 @@ func QuantizeV2(fw FloatV2Weights, calib []V2Sample) (QuantizeV2Report, error) {
 		}
 		if maxRaw3 > 0 {
 			const targetOutPeak = 112.0
+			var baseShift uint32
 			if float64(maxRaw3) <= targetOutPeak {
-				qm.Shift3 = 0
+				baseShift = 0
 			} else {
-				qm.Shift3 = clampShift(int(math.Ceil(math.Log2(float64(maxRaw3) / targetOutPeak))))
+				baseShift = clampShift(int(math.Ceil(math.Log2(float64(maxRaw3) / targetOutPeak))))
 			}
+			// Evaluate candidate shifts in [max(0, baseShift-2)..baseShift] so extreme tail
+			// outliers on one class do not over-shift other classes into a low-confidence band,
+			// while keeping winning logits below +127 saturation (preserving OP_WEIGHT_DELTA headroom).
+			loShift := uint32(0)
+			if baseShift > 2 {
+				loShift = baseShift - 2
+			}
+			type candScore struct {
+				shift  uint32
+				ok     int
+				satCnt int
+			}
+			scores := make([]candScore, 0, baseShift-loShift+1)
+			bestOK := -1
+			for cand := loShift; cand <= baseShift; cand++ {
+				qm.Shift3 = cand
+				okCnt, satCnt := 0, 0
+				for _, s := range calib {
+					ql, predQ, _ := qm.Forward(s.Features, luts)
+					if int(predQ) == s.Label {
+						okCnt++
+					}
+					if ql[predQ] >= 127 {
+						satCnt++
+					}
+				}
+				scores = append(scores, candScore{shift: cand, ok: okCnt, satCnt: satCnt})
+				if okCnt > bestOK {
+					bestOK = okCnt
+				}
+			}
+			minOK := bestOK - len(calib)/1000 // allow <= 0.1% accuracy tolerance for wider Softmax margin
+			maxSat := len(calib) / 50         // allow <= 2% tail saturation at +127
+			chosen := baseShift
+			for _, sc := range scores {
+				if sc.ok >= minOK && sc.satCnt <= maxSat {
+					chosen = sc.shift
+					break
+				}
+			}
+			qm.Shift3 = chosen
 			sYEff = (sW3 * sH2Eff) / float64(uint64(1)<<qm.Shift3)
 		}
 	}

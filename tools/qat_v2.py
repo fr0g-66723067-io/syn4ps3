@@ -64,6 +64,10 @@ class QATLinear(nn.Linear):
         return F.linear(x, w, self.bias)
 
 
+def fake_quant_fixed_scale(x: torch.Tensor, step: float) -> torch.Tensor:
+    return _SymInt8STE.apply(x, torch.tensor(step, dtype=x.dtype, device=x.device))
+
+
 class Syn4ps3V2QATMLP(nn.Module):
     """Quantization-Aware 64->32->16->8 MLP matching bpf/v2_core.h semantics."""
 
@@ -83,16 +87,22 @@ class Syn4ps3V2QATMLP(nn.Module):
         if self.qat:
             # Inputs arrive in XDP as int8 / 127.0
             x = torch.clamp(torch.round(x * 127.0), -128.0, 127.0) / 127.0
-        h1 = self._act(self.fc1(x))
+        z1 = self.fc1(x)
+        if self.qat and self.use_gelu:
+            # Match bpf/v2_core.h fixed GELU LUT scale 32.0 ([-127/32, +127/32] = [-3.97, +3.97])
+            z1 = fake_quant_fixed_scale(z1, 1.0 / 32.0)
+        h1 = self._act(z1)
         if self.qat:
-            h1 = fake_quant_sym_int8(h1)
-        h2_pre = self.fc2(h1)
+            h1 = fake_quant_fixed_scale(h1, 1.0 / 32.0) if self.use_gelu else fake_quant_sym_int8(h1)
+        z2 = self.fc2(h1)
+        if self.qat and self.use_gelu:
+            z2 = fake_quant_fixed_scale(z2, 1.0 / 32.0)
+        h2 = self._act(z2)
         if self.use_residual:
             res = 0.5 * (h1[:, 0::2] + h1[:, 1::2])
-            h2_pre = h2_pre + res
-        h2 = self._act(h2_pre)
+            h2 = h2 + res
         if self.qat:
-            h2 = fake_quant_sym_int8(h2)
+            h2 = fake_quant_fixed_scale(h2, 1.0 / 32.0) if self.use_gelu else fake_quant_sym_int8(h2)
         return self.fc3(h2)
 
 

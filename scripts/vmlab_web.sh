@@ -216,6 +216,56 @@ cmd_capture_benign() {
   echo "[vmlab-web] All benign captures written to ${CAPTURES_DIR}"
 }
 
+cmd_capture_benign_parallel() {
+  local duration="${BENIGN_CAPTURE_DURATION:-120}"
+  local session="${BENIGN_CAPTURE_SESSION:-session03}"
+  mkdir -p "${CAPTURES_DIR}"
+
+  ssh_source "sudo bash -c 'for ip in 10.99.42.11 10.99.42.12 10.99.42.13 10.99.42.14 10.99.42.15; do ip addr replace \"\${ip}/24\" dev eth-lab; done'"
+
+  echo "[vmlab-web] Starting 6 parallel per-IP ingress tcpdump captures on target (${duration}s, session=${session})..."
+  ssh_target "sudo bash -s" <<REMOTE_START
+set -euo pipefail
+rm -f /tmp/tcpdump_*.pid /tmp/*__${session}.pcap
+declare -A PROF_IPS=(
+  [browser_h2]=10.99.42.10
+  [api_burst]=10.99.42.11
+  [multi_service]=10.99.42.12
+  [nat_pool]=10.99.42.13
+  [hard_negatives]=10.99.42.14
+  [sse_keepalive]=10.99.42.15
+)
+for prof in "\${!PROF_IPS[@]}"; do
+  sip="\${PROF_IPS[\$prof]}"
+  nohup tcpdump -i eth-lab -s 0 -n -w "/tmp/\${prof}__${session}.pcap" "src host \${sip} and dst host ${VM_TARGET_IP}" >/dev/null 2>&1 &
+  echo \$! > "/tmp/tcpdump_\${prof}.pid"
+done
+REMOTE_START
+
+  sleep 1
+  echo "[vmlab-web] Running all 6 benign profiles concurrently on source (${duration}s)..."
+  ssh_source "python3 /opt/syn4ps3-gen/benign_traffic_gen.py --target ${VM_TARGET_IP} --profiles all --duration ${duration}"
+  sleep 1
+
+  ssh_target "sudo bash -s" <<REMOTE_STOP
+set -euo pipefail
+for pf in /tmp/tcpdump_*.pid; do
+  [[ -f "\$pf" ]] || continue
+  kill -INT "\$(cat "\$pf")" 2>/dev/null || true
+done
+sleep 1
+rm -f /tmp/tcpdump_*.pid
+chmod 0644 /tmp/*__${session}.pcap
+REMOTE_STOP
+
+  for prof in browser_h2 api_burst multi_service nat_pool hard_negatives sse_keepalive; do
+    scp_from_target "/tmp/${prof}__${session}.pcap" "${CAPTURES_DIR}/${prof}__${session}.pcap"
+    ls -lh "${CAPTURES_DIR}/${prof}__${session}.pcap"
+  done
+  ssh_target "sudo rm -f /tmp/*__${session}.pcap"
+  echo "[vmlab-web] Parallel capture session=${session} complete -> ${CAPTURES_DIR}"
+}
+
 case "${1:-}" in
   up)
     "${VMLAB}" up
@@ -245,8 +295,11 @@ case "${1:-}" in
   capture-benign)
     cmd_capture_benign
     ;;
+  capture-benign-parallel)
+    cmd_capture_benign_parallel
+    ;;
   *)
-    echo "usage: $0 {up|provision|capture-benign|status|down|clean|isolate|expose|ssh <source|target> [cmd...]}" >&2
+    echo "usage: $0 {up|provision|capture-benign|capture-benign-parallel|status|down|clean|isolate|expose|ssh <source|target> [cmd...]}" >&2
     exit 2
     ;;
 esac
