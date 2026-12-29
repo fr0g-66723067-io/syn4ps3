@@ -233,6 +233,39 @@ func TestQuantizeV1AndV2ExternalWeights(t *testing.T) {
 	if _, err := QuantizeV2(fw2, nil); err != nil {
 		t.Fatalf("QuantizeV2(no calib): %v", err)
 	}
+
+	// Regression guard: when float activations exceed the int8 GELU LUT range, QuantizeV2
+	// must calibrate shift3 from actual quantized Layer-3 accumulators so Softmax confidence
+	// is not crushed by over-shifting.
+	fwLarge := fw2
+	for h := 0; h < V2H1Dim; h++ {
+		for i := 0; i < V2InDim; i++ {
+			fwLarge.W1[h][i] *= 8.0
+		}
+		fwLarge.B1[h] *= 8.0
+	}
+	for j := 0; j < V2H2Dim; j++ {
+		for i := 0; i < V2H1Dim; i++ {
+			fwLarge.W2[j][i] *= 4.0
+		}
+		fwLarge.B2[j] *= 4.0
+	}
+	repLarge, err := QuantizeV2(fwLarge, calib2)
+	if err != nil {
+		t.Fatalf("QuantizeV2(large float act): %v", err)
+	}
+	luts := DefaultV2LUTs()
+	var maxConf uint8
+	for _, s := range calib2 {
+		_, _, conf := repLarge.Model.Forward(s.Features, luts)
+		if conf > maxConf {
+			maxConf = conf
+		}
+	}
+	if maxConf < 180 {
+		t.Fatalf("QuantizeV2 over-shifted output logits: shift3=%d maxConf=%d (want >=180)",
+			repLarge.Model.Shift3, maxConf)
+	}
 }
 
 func TestBYODatasetMaxBytesAndStreamingPaths(t *testing.T) {
