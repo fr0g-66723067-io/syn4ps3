@@ -129,6 +129,12 @@ type AIAttackerTrainOptions struct {
 	// AttackSrcIPs optionally restricts which source IPs inside AttackPcapPaths are labeled
 	// ai_attacker (1); all other flows in AttackPcapPaths are labeled benign_web (0).
 	AttackSrcIPs []string
+	// OnlySrcIPs optionally drops packets whose source IP is not in this list while reading
+	// AttackPcapPaths (use on bidirectional captures so target server replies are excluded).
+	OnlySrcIPs []string
+	// OnlyDstIPs optionally drops packets whose destination IP is not in this list while
+	// reading AttackPcapPaths and BenignPcapPaths (e.g. target ingress IP 10.99.42.20).
+	OnlyDstIPs []string
 
 	// DatasetPath optionally loads a pre-extracted CSV/JSON/JSONL dataset using
 	// AIAttackerClassNames (can be used alone or alongside PCAP inputs).
@@ -301,6 +307,21 @@ func GenerateBenignFlowDataset(seed int64, count int) []V2Sample {
 			}
 		}
 
+		fs.WindowPkts = uint32(fs.PktCount)
+		if baseLen <= 80 {
+			fs.SmallPktCount = fs.WindowPkts
+		} else {
+			// Realistic ACK/keepalive small packets in normal HTTP/HTTPS sessions (~15-35%).
+			fs.SmallPktCount = uint32(clampRound(float64(fs.WindowPkts)*(0.15+rng.Float64()*0.20), 0, int(fs.WindowPkts)))
+		}
+		fs.EwmaLogIAT = v2Ilog2U32(fs.EwmaIATUs) << 4
+		fs.EwmaIATDev = uint32(clampRound(8+rng.Float64()*20, 0, 40))
+		if fs.TCPCount > 0 {
+			fs.SynCount = uint32(clampRound(1+rng.Float64()*2, 1, int(fs.TCPCount)))
+			fs.FinCount = uint32(clampRound(float64(fs.SynCount), 0, int(fs.TCPCount)))
+			fs.PshCount = uint32(clampRound(float64(fs.TCPCount)*(0.35+rng.Float64()*0.35), 1, int(fs.TCPCount)))
+		}
+
 		fillFlowHistory(rng, &fs, baseLen, lenJitter, baseIAT, iatJitter)
 		samples = append(samples, V2Sample{
 			Features: FlowStateToFeatures(fs),
@@ -364,6 +385,23 @@ func generateAIAttackerSyntheticSamples(seed int64, count int) []V2Sample {
 			fs.TCPCount = uint32(pkts)
 			fs.PortChanges = uint16(clampRound(24+rng.Float64()*400, 20, 600))
 			fs.UniquePortXor = uint32(rng.Intn(65535))
+		}
+
+		fs.WindowPkts = uint32(fs.PktCount)
+		fs.SmallPktCount = uint32(clampRound(float64(fs.WindowPkts)*(0.60+rng.Float64()*0.35), 1, int(fs.WindowPkts)))
+		fs.EwmaLogIAT = v2Ilog2U32(fs.EwmaIATUs) << 4
+		fs.EwmaIATDev = uint32(clampRound(45+rng.Float64()*75, 25, 140))
+		if fs.TCPCount > 0 {
+			if n%3 == 0 {
+				fs.SynCount = uint32(clampRound(float64(fs.TCPCount)*(0.50+rng.Float64()*0.45), 1, int(fs.TCPCount)))
+				fs.RstCount = uint32(clampRound(float64(fs.TCPCount)*0.10, 0, int(fs.TCPCount)))
+				fs.PshCount = uint32(clampRound(float64(fs.TCPCount)*0.10, 0, int(fs.TCPCount)))
+			} else {
+				fs.SynCount = uint32(clampRound(float64(fs.TCPCount)*(0.25+rng.Float64()*0.35), 1, int(fs.TCPCount)))
+				fs.FinCount = uint32(clampRound(float64(fs.TCPCount)*(0.15+rng.Float64()*0.20), 0, int(fs.TCPCount)))
+				fs.RstCount = uint32(clampRound(float64(fs.TCPCount)*(0.05+rng.Float64()*0.15), 0, int(fs.TCPCount)))
+				fs.PshCount = uint32(clampRound(float64(fs.TCPCount)*(0.10+rng.Float64()*0.20), 0, int(fs.TCPCount)))
+			}
 		}
 
 		// Populate bimodal recent history: fast burst packets with occasional LLM pause spikes.
@@ -491,6 +529,102 @@ func sampleFlowTimeline(samples []V2Sample, maxSamples int) (kept []V2Sample, re
 	return kept, remainder
 }
 
+// sampleFlowTimelineMulti balances a total sample budget fairly across multiple
+// independent capture slices so early ramp-up packets from every file/framework are
+// preserved rather than letting the first file consume the entire early quota.
+func sampleFlowTimelineMulti(slices [][]V2Sample, maxSamples int) (kept []V2Sample, remainder []V2Sample) {
+	nonEmpty := make([][]V2Sample, 0, len(slices))
+	total := 0
+	for _, s := range slices {
+		if len(s) > 0 {
+			nonEmpty = append(nonEmpty, s)
+			total += len(s)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return nil, nil
+	}
+	if maxSamples <= 0 || total <= maxSamples {
+		kept = make([]V2Sample, 0, total)
+		for _, s := range nonEmpty {
+			kept = append(kept, s...)
+		}
+		return kept, nil
+	}
+	if len(nonEmpty) == 1 {
+		return sampleFlowTimeline(nonEmpty[0], maxSamples)
+	}
+
+	// Iteratively water-fill quotas across files so small captures keep all rows and
+	// large captures share the remaining budget evenly.
+	quotas := make([]int, len(nonEmpty))
+	done := make([]bool, len(nonEmpty))
+	remainingBudget := maxSamples
+	active := len(nonEmpty)
+	for remainingBudget > 0 && active > 0 {
+		share := remainingBudget / active
+		if share == 0 {
+			share = 1
+		}
+		progressed := false
+		for i, s := range nonEmpty {
+			if done[i] || remainingBudget <= 0 {
+				continue
+			}
+			avail := len(s) - quotas[i]
+			grant := share
+			if grant > avail {
+				grant = avail
+			}
+			if grant > remainingBudget {
+				grant = remainingBudget
+			}
+			quotas[i] += grant
+			remainingBudget -= grant
+			if grant > 0 {
+				progressed = true
+			}
+			if quotas[i] >= len(s) {
+				done[i] = true
+				active--
+			}
+		}
+		if !progressed {
+			break
+		}
+	}
+
+	const maxRemainderEval = 4096
+	perFileRemCap := maxRemainderEval / len(nonEmpty)
+	if perFileRemCap < 1 {
+		perFileRemCap = 1
+	}
+	kept = make([]V2Sample, 0, maxSamples)
+	for i, s := range nonEmpty {
+		if quotas[i] <= 0 {
+			continue
+		}
+		k, r := sampleFlowTimeline(s, quotas[i])
+		kept = append(kept, k...)
+		if len(r) > perFileRemCap {
+			step := len(r) / perFileRemCap
+			if step < 1 {
+				step = 1
+			}
+			for j := 0; j < len(r) && len(remainder) < maxRemainderEval; j += step {
+				remainder = append(remainder, r[j])
+			}
+		} else if len(r) > 0 && len(remainder) < maxRemainderEval {
+			room := maxRemainderEval - len(remainder)
+			if len(r) > room {
+				r = r[:room]
+			}
+			remainder = append(remainder, r...)
+		}
+	}
+	return kept, remainder
+}
+
 // BuildAIAttackerDataset builds a balanced, flow-calibrated v2 dataset for defensive
 // ai_attacker blocking from PCAP/PCAPNG captures, pre-extracted datasets, and/or synthetic flows.
 func BuildAIAttackerDataset(opts AIAttackerTrainOptions) ([]V2Sample, AIAttackerDatasetStats, error) {
@@ -531,24 +665,28 @@ func BuildAIAttackerDataset(opts AIAttackerTrainOptions) ([]V2Sample, AIAttacker
 	}
 
 	var (
-		stats          AIAttackerDatasetStats
-		pcapAttack     []V2Sample
-		pcapBenign     []V2Sample
-		datasetBuckets [V2OutDim][]V2Sample
+		stats            AIAttackerDatasetStats
+		pcapAttackSlices [][]V2Sample
+		pcapBenignSlices [][]V2Sample
+		pcapAttackTotal  int
+		pcapBenignTotal  int
+		datasetBuckets   [V2OutDim][]V2Sample
 	)
 
-	// 1. Extract attacker PCAP/PCAPNG captures.
+	// 1. Extract attacker PCAP/PCAPNG captures (with optional ingress-only IP filters).
 	for _, p := range opts.AttackPcapPaths {
 		p = strings.TrimSpace(p)
 		if p == "" {
 			continue
 		}
 		pOpts := PcapExtractOptions{
-			Label:       AIAttackerClassAttacker,
-			EvalStride:  stride,
-			MinPackets:  minPkts,
-			IncludeSyn5: opts.IncludeSyn5,
-			MaxBytes:    opts.PcapMaxBytes,
+			Label:         AIAttackerClassAttacker,
+			IncludeSrcIPs: opts.OnlySrcIPs,
+			IncludeDstIPs: opts.OnlyDstIPs,
+			EvalStride:    stride,
+			MinPackets:    minPkts,
+			IncludeSyn5:   opts.IncludeSyn5,
+			MaxBytes:      opts.PcapMaxBytes,
 		}
 		if len(attackIPMap) > 0 {
 			// Mixed capture: only AttackSrcIPs are ai_attacker (1); all others are benign_web (0).
@@ -563,16 +701,25 @@ func BuildAIAttackerDataset(opts AIAttackerTrainOptions) ([]V2Sample, AIAttacker
 			return nil, stats, fmt.Errorf("attack pcap %s emitted 0 flow samples (packets_read=%d flows=%d min_packets=%d)",
 				p, rep.PacketsRead, rep.FlowsTracked, minPkts)
 		}
+		var fileAtk, fileBen []V2Sample
 		for _, s := range rep.Samples {
 			if s.Label == AIAttackerClassAttacker {
-				pcapAttack = append(pcapAttack, s)
+				fileAtk = append(fileAtk, s)
 			} else {
-				pcapBenign = append(pcapBenign, s)
+				fileBen = append(fileBen, s)
 			}
 		}
+		if len(fileAtk) > 0 {
+			pcapAttackSlices = append(pcapAttackSlices, fileAtk)
+			pcapAttackTotal += len(fileAtk)
+		}
+		if len(fileBen) > 0 {
+			pcapBenignSlices = append(pcapBenignSlices, fileBen)
+			pcapBenignTotal += len(fileBen)
+		}
 	}
-	if len(opts.AttackPcapPaths) > 0 && len(pcapAttack) == 0 {
-		return nil, stats, fmt.Errorf("attack pcaps matched 0 ai_attacker flow samples (check --attack-ips)")
+	if len(opts.AttackPcapPaths) > 0 && pcapAttackTotal == 0 {
+		return nil, stats, fmt.Errorf("attack pcaps matched 0 ai_attacker flow samples (check --attack-ips / --only-src-ips / --only-dst-ips)")
 	}
 
 	// 2. Extract optional benign baseline PCAP/PCAPNG captures.
@@ -582,11 +729,12 @@ func BuildAIAttackerDataset(opts AIAttackerTrainOptions) ([]V2Sample, AIAttacker
 			continue
 		}
 		rep, err := ExtractPcapFile(p, PcapExtractOptions{
-			Label:       AIAttackerClassBenign,
-			EvalStride:  stride,
-			MinPackets:  minPkts,
-			IncludeSyn5: opts.IncludeSyn5,
-			MaxBytes:    opts.PcapMaxBytes,
+			Label:         AIAttackerClassBenign,
+			IncludeDstIPs: opts.OnlyDstIPs,
+			EvalStride:    stride,
+			MinPackets:    minPkts,
+			IncludeSyn5:   opts.IncludeSyn5,
+			MaxBytes:      opts.PcapMaxBytes,
 		})
 		if err != nil {
 			return nil, stats, fmt.Errorf("extract benign pcap %s: %w", p, err)
@@ -595,7 +743,8 @@ func BuildAIAttackerDataset(opts AIAttackerTrainOptions) ([]V2Sample, AIAttacker
 			return nil, stats, fmt.Errorf("benign pcap %s emitted 0 flow samples (packets_read=%d flows=%d min_packets=%d)",
 				p, rep.PacketsRead, rep.FlowsTracked, minPkts)
 		}
-		pcapBenign = append(pcapBenign, rep.Samples...)
+		pcapBenignSlices = append(pcapBenignSlices, rep.Samples)
+		pcapBenignTotal += len(rep.Samples)
 	}
 
 	// 3. Load optional pre-extracted CSV/JSON/JSONL dataset using AIAttackerClassNames.
@@ -620,7 +769,7 @@ func BuildAIAttackerDataset(opts AIAttackerTrainOptions) ([]V2Sample, AIAttacker
 			datasetBuckets[s.Label] = append(datasetBuckets[s.Label], s)
 		}
 		// Guard against accidentally training on a single-class label-0 CSV without any attack rows.
-		if len(pcapAttack) == 0 && len(datasetBuckets[AIAttackerClassAttacker]) == 0 {
+		if pcapAttackTotal == 0 && len(datasetBuckets[AIAttackerClassAttacker]) == 0 {
 			otherAttacks := 0
 			for c := 2; c < V2OutDim; c++ {
 				otherAttacks += len(datasetBuckets[c])
@@ -632,15 +781,15 @@ func BuildAIAttackerDataset(opts AIAttackerTrainOptions) ([]V2Sample, AIAttacker
 		}
 	}
 
-	stats.AttackPcapExtracted = len(pcapAttack)
-	stats.BenignPcapExtracted = len(pcapBenign)
+	stats.AttackPcapExtracted = pcapAttackTotal
+	stats.BenignPcapExtracted = pcapBenignTotal
 
-	// 4. Apply early-preserving timeline sampling to real PCAP & dataset slices.
-	keptAttack, attackRemainder := sampleFlowTimeline(pcapAttack, maxPerSide)
+	// 4. Apply per-file balanced early-preserving timeline sampling to real PCAP & dataset slices.
+	keptAttack, attackRemainder := sampleFlowTimelineMulti(pcapAttackSlices, maxPerSide)
 	stats.AttackPcapKept = len(keptAttack)
 	stats.FullAttackEvalPool = attackRemainder
 
-	keptBenign, _ := sampleFlowTimeline(pcapBenign, maxPerSide)
+	keptBenign, _ := sampleFlowTimelineMulti(pcapBenignSlices, maxPerSide)
 	stats.BenignPcapKept = len(keptBenign)
 
 	var combined [V2OutDim][]V2Sample

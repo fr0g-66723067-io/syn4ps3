@@ -116,6 +116,8 @@ func cmdV2ExtractPcap(args []string) error {
 	dataType := fs.String("data-type", nn.DatasetTypeNetwork, "label taxonomy: network or ai_attacker")
 	labelStr := fs.String("label", "0", "default v2 class label (0..7 or class name, e.g. benign_web, ai_attacker, burst_ddos, port_scan)")
 	ipLabelsStr := fs.String("ip-labels", "", "optional comma-separated per-source-IP overrides (e.g. 10.0.0.5=benign_web,10.0.0.6=ai_attacker)")
+	onlySrcIPs := fs.String("only-src-ips", "", "optional comma-separated source IPv4/IPv6 allowlist (drop packets from other sources, e.g. ingress-only filtering)")
+	onlyDstIPs := fs.String("only-dst-ips", "", "optional comma-separated destination IPv4/IPv6 allowlist (drop packets to other destinations, e.g. target IP)")
 	stride := fs.Uint64("stride", 0, "emit a sample every N packets per flow (0 = one final snapshot per flow)")
 	minPkts := fs.Uint64("min-packets", 4, "minimum packets per flow before emitting samples")
 	maxSamples := fs.Int("max-samples", 0, "optional cap on emitted samples (0 = unlimited)")
@@ -168,13 +170,15 @@ func cmdV2ExtractPcap(args []string) error {
 	}
 
 	rep, err := nn.ExtractPcapFile(*inPath, nn.PcapExtractOptions{
-		Label:        defaultLabel,
-		LabelBySrcIP: ipLabels,
-		EvalStride:   *stride,
-		MinPackets:   *minPkts,
-		MaxSamples:   *maxSamples,
-		IncludeSyn5:  *includeSyn5,
-		MaxBytes:     pcapMax,
+		Label:         defaultLabel,
+		LabelBySrcIP:  ipLabels,
+		IncludeSrcIPs: parseCommaPaths(*onlySrcIPs),
+		IncludeDstIPs: parseCommaPaths(*onlyDstIPs),
+		EvalStride:    *stride,
+		MinPackets:    *minPkts,
+		MaxSamples:    *maxSamples,
+		IncludeSyn5:   *includeSyn5,
+		MaxBytes:      pcapMax,
 	})
 	if err != nil {
 		return err

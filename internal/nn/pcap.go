@@ -37,6 +37,8 @@ const (
 	ipProtoTCP    = 6
 	ipProtoUDP    = 17
 	ipProtoICMPv6 = 58
+
+	v2FlowDecayNS uint64 = 60 * 1_000_000_000
 )
 
 // PcapExtractOptions configures offline extraction of 64-D v2 flow features from classic
@@ -47,6 +49,12 @@ type PcapExtractOptions struct {
 	Label int
 	// LabelBySrcIP optionally overrides the class index for specific IPv4/IPv6 source addresses.
 	LabelBySrcIP map[string]int
+	// IncludeSrcIPs optionally restricts ingestion strictly to packets whose source IP matches
+	// one of these IPv4/IPv6 addresses (e.g. ingress-only attacker filtering on bidirectional pcaps).
+	IncludeSrcIPs []string
+	// IncludeDstIPs optionally restricts ingestion strictly to packets whose destination IP matches
+	// one of these IPv4/IPv6 addresses (e.g. target-ingress filtering: dst host 10.99.42.20).
+	IncludeDstIPs []string
 	// EvalStride emits a sample every EvalStride packets per flow once pkt_count >= MinPackets,
 	// mirroring XDP's eval_stride. When 0, emits one final snapshot per flow after EOF.
 	EvalStride uint64
@@ -73,20 +81,48 @@ type PcapExtractReport struct {
 }
 
 type liveFlowTracker struct {
-	key      [16]byte
-	isV6     bool
-	lastTSNS uint64
-	lastPort uint16
-	histIdx  uint8
-	state    FlowSampleState
+	key         [16]byte
+	isV6        bool
+	lastTSNS    uint64
+	lastDecayNS uint64
+	lastPort    uint16
+	histIdx     uint8
+	state       FlowSampleState
 }
 
 type pcapFlowExtractor struct {
 	opts      PcapExtractOptions
 	minPkts   uint64
+	srcFilter map[[16]byte]bool
+	dstFilter map[[16]byte]bool
 	rep       PcapExtractReport
 	flows     map[[16]byte]*liveFlowTracker
 	flowOrder [][16]byte
+}
+
+func ipSliceToFilterSet(ips []string) (map[[16]byte]bool, error) {
+	if len(ips) == 0 {
+		return nil, nil
+	}
+	out := make(map[[16]byte]bool, len(ips))
+	for _, raw := range ips {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		parsed := net.ParseIP(s)
+		if parsed == nil {
+			return nil, fmt.Errorf("invalid IP filter %q", raw)
+		}
+		var k [16]byte
+		if v4 := parsed.To4(); v4 != nil {
+			copy(k[:4], v4)
+		} else {
+			copy(k[:16], parsed.To16())
+		}
+		out[k] = true
+	}
+	return out, nil
 }
 
 func newPcapFlowExtractor(opts PcapExtractOptions) *pcapFlowExtractor {
@@ -94,10 +130,14 @@ func newPcapFlowExtractor(opts PcapExtractOptions) *pcapFlowExtractor {
 	if minPkts == 0 {
 		minPkts = 1
 	}
+	srcF, _ := ipSliceToFilterSet(opts.IncludeSrcIPs)
+	dstF, _ := ipSliceToFilterSet(opts.IncludeDstIPs)
 	return &pcapFlowExtractor{
-		opts:    opts,
-		minPkts: minPkts,
-		flows:   make(map[[16]byte]*liveFlowTracker),
+		opts:      opts,
+		minPkts:   minPkts,
+		srcFilter: srcF,
+		dstFilter: dstF,
+		flows:     make(map[[16]byte]*liveFlowTracker),
 	}
 }
 
@@ -123,10 +163,11 @@ func (e *pcapFlowExtractor) ingestPacket(linkType uint32, tsNS uint64, pkt []byt
 		return
 	}
 
-	var srcKey [16]byte
+	var srcKey, dstKey [16]byte
 	var totLen uint32
 	var proto byte
 	var dport uint16
+	var tcpFlags byte
 
 	if !isV6 {
 		if len(l3) < 20 || (l3[0]>>4) != 4 {
@@ -142,16 +183,26 @@ func (e *pcapFlowExtractor) ingestPacket(linkType uint32, tsNS uint64, pkt []byt
 		}
 		proto = l3[9]
 		fragOff := binary.BigEndian.Uint16(l3[6:8]) & 0x1FFF
-		if fragOff == 0 && len(l3) >= ihl+4 {
-			if proto == ipProtoUDP || proto == ipProtoTCP {
+		if fragOff == 0 {
+			if proto == ipProtoUDP && len(l3) >= ihl+8 {
 				dport = binary.BigEndian.Uint16(l3[ihl+2 : ihl+4])
+			} else if proto == ipProtoTCP && len(l3) >= ihl+20 {
+				dport = binary.BigEndian.Uint16(l3[ihl+2 : ihl+4])
+				tcpFlags = l3[ihl+13]
 			}
 		}
 		if !e.opts.IncludeSyn5 && proto == ipProtoUDP && dport == 9998 {
 			return
 		}
-		e.rep.IPv4Packets++
 		copy(srcKey[:4], l3[12:16])
+		copy(dstKey[:4], l3[16:20])
+		if len(e.srcFilter) > 0 && !e.srcFilter[srcKey] {
+			return
+		}
+		if len(e.dstFilter) > 0 && !e.dstFilter[dstKey] {
+			return
+		}
+		e.rep.IPv4Packets++
 	} else {
 		if len(l3) < 40 || (l3[0]>>4) != 6 {
 			return
@@ -162,17 +213,27 @@ func (e *pcapFlowExtractor) ingestPacket(linkType uint32, tsNS uint64, pkt []byt
 			totLen = uint32(len(l3))
 		}
 		proto = l3[6]
-		if len(l3) >= 44 && (proto == ipProtoUDP || proto == ipProtoTCP) {
+		if proto == ipProtoUDP && len(l3) >= 48 {
 			dport = binary.BigEndian.Uint16(l3[42:44])
+		} else if proto == ipProtoTCP && len(l3) >= 60 {
+			dport = binary.BigEndian.Uint16(l3[42:44])
+			tcpFlags = l3[40+13]
 		}
 		if !e.opts.IncludeSyn5 && proto == ipProtoUDP && dport == 9998 {
 			return
 		}
-		e.rep.IPv6Packets++
 		copy(srcKey[:16], l3[8:24])
+		copy(dstKey[:16], l3[24:40])
+		if len(e.srcFilter) > 0 && !e.srcFilter[srcKey] {
+			return
+		}
+		if len(e.dstFilter) > 0 && !e.dstFilter[dstKey] {
+			return
+		}
+		e.rep.IPv6Packets++
 	}
 
-	// Exact len_feat calculation matching bpf/xdp_v2.c:632-636.
+	// Exact len_feat calculation matching bpf/xdp_v2.c.
 	lenFeat := int32(totLen>>3) - 60
 	if lenFeat < -120 {
 		lenFeat = -120
@@ -183,23 +244,41 @@ func (e *pcapFlowExtractor) ingestPacket(linkType uint32, tsNS uint64, pkt []byt
 	tr, exists := e.flows[srcKey]
 	if !exists {
 		tr = &liveFlowTracker{
-			key:      srcKey,
-			isV6:     isV6,
-			lastTSNS: tsNS,
-			lastPort: dport,
-			histIdx:  1,
+			key:         srcKey,
+			isV6:        isV6,
+			lastTSNS:    tsNS,
+			lastDecayNS: tsNS,
+			lastPort:    dport,
+			histIdx:     1,
 			state: FlowSampleState{
-				PktCount:  1,
-				ByteCount: uint64(totLen),
-				EwmaLen:   totLen,
-				EwmaIATUs: 10000,
+				PktCount:   1,
+				ByteCount:  uint64(totLen),
+				EwmaLen:    totLen,
+				EwmaIATUs:  10000,
+				EwmaLogIAT: 13 << 4,
+				WindowPkts: 1,
 			},
+		}
+		if totLen <= 80 {
+			tr.state.SmallPktCount = 1
 		}
 		tr.state.RecentLens[0] = int8(lenFeat)
 		tr.state.RecentIATs[0] = 0
 		switch proto {
 		case ipProtoTCP:
 			tr.state.TCPCount = 1
+			if (tcpFlags & 0x12) == 0x02 {
+				tr.state.SynCount = 1
+			}
+			if (tcpFlags & 0x04) != 0 {
+				tr.state.RstCount = 1
+			}
+			if (tcpFlags & 0x01) != 0 {
+				tr.state.FinCount = 1
+			}
+			if (tcpFlags & 0x08) != 0 {
+				tr.state.PshCount = 1
+			}
 		case ipProtoUDP:
 			tr.state.UDPCount = 1
 		case ipProtoICMP, ipProtoICMPv6:
@@ -208,22 +287,67 @@ func (e *pcapFlowExtractor) ingestPacket(linkType uint32, tsNS uint64, pkt []byt
 		e.flows[srcKey] = tr
 		e.flowOrder = append(e.flowOrder, srcKey)
 	} else {
-		var deltaUs uint64
-		if tsNS > tr.lastTSNS {
-			deltaUs = (tsNS - tr.lastTSNS) / 1000
+		if tr.lastDecayNS != 0 && tsNS >= tr.lastDecayNS+v2FlowDecayNS {
+			tr.state.PortChanges >>= 1
+			tr.state.TCPCount >>= 1
+			tr.state.UDPCount >>= 1
+			tr.state.ICMPCount >>= 1
+			tr.state.SynCount >>= 1
+			tr.state.RstCount >>= 1
+			tr.state.FinCount >>= 1
+			tr.state.PshCount >>= 1
+			tr.state.SmallPktCount >>= 1
+			tr.state.WindowPkts >>= 1
+			tr.lastDecayNS = tsNS
 		}
+
+		var deltaUsRaw uint64
+		if tsNS > tr.lastTSNS {
+			deltaUsRaw = (tsNS - tr.lastTSNS) / 1000
+		}
+		deltaUs := deltaUsRaw
 		if deltaUs > 1_000_000 {
 			deltaUs = 1_000_000
 		}
+		deltaUsLog := deltaUsRaw
+		if deltaUsLog > 32_000_000 {
+			deltaUsLog = 32_000_000
+		}
 		tr.state.PktCount++
+		tr.state.WindowPkts++
 		tr.state.ByteCount += uint64(totLen)
+		if totLen <= 80 {
+			tr.state.SmallPktCount++
+		}
 		tr.lastTSNS = tsNS
 		tr.state.EwmaLen = (tr.state.EwmaLen*7 + totLen) >> 3
 		tr.state.EwmaIATUs = (tr.state.EwmaIATUs*7 + uint32(deltaUs)) >> 3
 
+		logQ4 := v2Ilog2U32(uint32(deltaUsLog)) << 4
+		var devQ4 uint32
+		if logQ4 > tr.state.EwmaLogIAT {
+			devQ4 = logQ4 - tr.state.EwmaLogIAT
+		} else {
+			devQ4 = tr.state.EwmaLogIAT - logQ4
+		}
+		tr.state.EwmaLogIAT = (tr.state.EwmaLogIAT*7 + logQ4) >> 3
+		tr.state.EwmaIATDev = (tr.state.EwmaIATDev*7 + devQ4) >> 3
+
 		switch proto {
 		case ipProtoTCP:
 			tr.state.TCPCount++
+			if (tcpFlags & 0x12) == 0x02 {
+				tr.state.SynCount++
+			}
+			if (tcpFlags & 0x04) != 0 {
+				tr.state.RstCount++
+			}
+			if (tcpFlags & 0x01) != 0 {
+				tr.state.FinCount++
+			}
+			if (tcpFlags & 0x08) != 0 {
+				tr.state.PshCount++
+			}
 		case ipProtoUDP:
 			tr.state.UDPCount++
 		case ipProtoICMP, ipProtoICMPv6:
@@ -316,6 +440,12 @@ func ExtractPcap(r io.Reader, opts PcapExtractOptions) (PcapExtractReport, error
 		if lbl < 0 || lbl >= V2OutDim {
 			return PcapExtractReport{}, fmt.Errorf("ip label %q=%d out of range [0..%d]", ipStr, lbl, V2OutDim-1)
 		}
+	}
+	if _, err := ipSliceToFilterSet(opts.IncludeSrcIPs); err != nil {
+		return PcapExtractReport{}, fmt.Errorf("include_src_ips: %w", err)
+	}
+	if _, err := ipSliceToFilterSet(opts.IncludeDstIPs); err != nil {
+		return PcapExtractReport{}, fmt.Errorf("include_dst_ips: %w", err)
 	}
 
 	var first4 [4]byte

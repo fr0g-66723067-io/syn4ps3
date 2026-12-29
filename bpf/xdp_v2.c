@@ -41,16 +41,30 @@ enum v2_stat_idx {
 
 /* struct v2_plugin_cfg and struct v2_model_ctrl are shared via v2_core.h */
 
+/* Periodic flow counter half-life decay and cached inline DROP verdict TTL (60s). */
+#define V2_FLOW_DECAY_NS  (60ULL * 1000000000ULL)
+#define V2_VERDICT_TTL_NS (60ULL * 1000000000ULL)
+
 /* Per-flow temporal state + cached autonomous ML verdict. */
 struct v2_flow_state {
     __u64 pkt_count;
     __u64 byte_count;
     __u64 last_ts_ns;
+    __u64 last_decay_ns;
+    __u64 verdict_ts_ns;
     __u32 ewma_iat_us;
     __u32 ewma_len;
     __u32 tcp_count;
     __u32 udp_count;
     __u32 icmp_count;
+    __u32 syn_count;       /* TCP SYN-only (SYN=1, ACK=0) */
+    __u32 rst_count;       /* TCP RST */
+    __u32 fin_count;       /* TCP FIN */
+    __u32 psh_count;       /* TCP PSH */
+    __u32 small_pkt_count; /* packets with pkt_len <= 80 */
+    __u32 window_pkts;     /* decayed packet denominator matching small_pkt_count */
+    __u32 ewma_log_iat;    /* Q4 fixed-point EWMA of ilog2(delta_us) over [0..32s] */
+    __u32 ewma_iat_dev;    /* Q4 fixed-point EWMA of |log_iat - ewma_log_iat| (bimodality) */
     __u32 unique_port_xor;
     __u16 last_dport;
     __u16 port_changes;
@@ -816,6 +830,17 @@ static __always_inline int v2_is_allowlisted_v6(const struct in6_addr *ip6) {
     return (v && *v != 0) ? 1 : 0;
 }
 
+/* Integer floor(log2(v)) for v > 0 (0 -> 0); 5 branch steps, verifier-safe. */
+static __always_inline __u32 v2_ilog2_u32(__u32 v) {
+    __u32 r = 0;
+    if (v >= (1U << 16)) { v >>= 16; r += 16; }
+    if (v >= (1U << 8))  { v >>= 8;  r += 8;  }
+    if (v >= (1U << 4))  { v >>= 4;  r += 4;  }
+    if (v >= (1U << 2))  { v >>= 2;  r += 2;  }
+    if (v >= (1U << 1))  { r += 1; }
+    return r;
+}
+
 static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md *ctx,
                                                                    const struct ipv6hdr *ip6,
                                                                    const struct v2_flow_key *fkey) {
@@ -826,6 +851,7 @@ static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md
     if (pkt_len > max_len)
         pkt_len = (__u32)max_len;
     __u16 dport = 0;
+    __u8 tcp_flags = 0;
     const __u8 *l4 = (const __u8 *)(ip6 + 1);
     if (ip6->nexthdr == IPPROTO_UDP) {
         const struct udphdr *u = (const void *)l4;
@@ -833,8 +859,10 @@ static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md
             dport = bpf_ntohs(u->dest);
     } else if (ip6->nexthdr == IPPROTO_TCP) {
         const struct tcphdr *t = (const void *)l4;
-        if ((const void *)(t + 1) <= data_end)
+        if ((const void *)(t + 1) <= data_end) {
             dport = bpf_ntohs(t->dest);
+            tcp_flags = ((const __u8 *)t)[13];
+        }
     }
 
     __s32 len_feat = (__s32)(pkt_len >> 3) - 60;
@@ -846,22 +874,37 @@ static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md
     struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, fkey);
     if (!fs) {
         struct v2_flow_state init = {};
-        init.pkt_count      = 1;
-        init.byte_count     = pkt_len;
-        init.last_ts_ns     = now;
-        init.ewma_len       = pkt_len;
-        init.ewma_iat_us    = 10000;
-        init.last_dport     = dport;
-        init.hist_idx       = 1;
-        init.verdict        = V2_VERDICT_ALLOW;
-        init.recent_lens[0] = (__s8)len_feat;
-        init.recent_iats[0] = 0;
-        if (ip6->nexthdr == IPPROTO_TCP)
+        init.pkt_count       = 1;
+        init.byte_count      = pkt_len;
+        init.last_ts_ns      = now;
+        init.last_decay_ns   = now;
+        init.ewma_len        = pkt_len;
+        init.ewma_iat_us     = 10000;
+        init.ewma_log_iat    = 13U << 4; /* ilog2(10000us) in Q4 */
+        init.ewma_iat_dev    = 0;
+        init.window_pkts     = 1;
+        if (pkt_len <= 80U)
+            init.small_pkt_count = 1;
+        init.last_dport      = dport;
+        init.hist_idx        = 1;
+        init.verdict         = V2_VERDICT_ALLOW;
+        init.recent_lens[0]  = (__s8)len_feat;
+        init.recent_iats[0]  = 0;
+        if (ip6->nexthdr == IPPROTO_TCP) {
             init.tcp_count = 1;
-        else if (ip6->nexthdr == IPPROTO_UDP)
+            if ((tcp_flags & 0x12U) == 0x02U)
+                init.syn_count = 1;
+            if (tcp_flags & 0x04U)
+                init.rst_count = 1;
+            if (tcp_flags & 0x01U)
+                init.fin_count = 1;
+            if (tcp_flags & 0x08U)
+                init.psh_count = 1;
+        } else if (ip6->nexthdr == IPPROTO_UDP) {
             init.udp_count = 1;
-        else if (ip6->nexthdr == IPPROTO_ICMPV6)
+        } else if (ip6->nexthdr == IPPROTO_ICMPV6) {
             init.icmp_count = 1;
+        }
         if (bpf_map_update_elem(&v2_flow_map, fkey, &init, BPF_ANY) < 0) {
             v2_inc_stat(V2_STAT_FLOW_ERR);
             return (void *)0;
@@ -870,22 +913,53 @@ static __always_inline struct v2_flow_state *v2_track_live_flow_v6(struct xdp_md
         return bpf_map_lookup_elem(&v2_flow_map, fkey);
     }
 
-    __u64 delta_us = (now > fs->last_ts_ns) ? ((now - fs->last_ts_ns) / 1000ULL) : 0;
-    if (delta_us > 1000000ULL)
-        delta_us = 1000000ULL;
+    if (fs->last_decay_ns != 0 && now >= fs->last_decay_ns + V2_FLOW_DECAY_NS) {
+        fs->port_changes    >>= 1;
+        fs->tcp_count       >>= 1;
+        fs->udp_count       >>= 1;
+        fs->icmp_count      >>= 1;
+        fs->syn_count       >>= 1;
+        fs->rst_count       >>= 1;
+        fs->fin_count       >>= 1;
+        fs->psh_count       >>= 1;
+        fs->small_pkt_count >>= 1;
+        fs->window_pkts     >>= 1;
+        fs->last_decay_ns     = now;
+    }
+
+    __u64 delta_us_raw = (now > fs->last_ts_ns) ? ((now - fs->last_ts_ns) / 1000ULL) : 0;
+    __u64 delta_us     = delta_us_raw > 1000000ULL ? 1000000ULL : delta_us_raw;
+    __u64 delta_us_log = delta_us_raw > 32000000ULL ? 32000000ULL : delta_us_raw;
 
     fs->pkt_count++;
+    fs->window_pkts++;
     fs->byte_count += pkt_len;
+    if (pkt_len <= 80U)
+        fs->small_pkt_count++;
     fs->last_ts_ns  = now;
     fs->ewma_len    = (fs->ewma_len * 7U + pkt_len) >> 3;
     fs->ewma_iat_us = (fs->ewma_iat_us * 7U + (__u32)delta_us) >> 3;
 
-    if (ip6->nexthdr == IPPROTO_TCP)
+    __u32 log_q4 = v2_ilog2_u32((__u32)delta_us_log) << 4;
+    __u32 dev_q4 = (log_q4 > fs->ewma_log_iat) ? (log_q4 - fs->ewma_log_iat) : (fs->ewma_log_iat - log_q4);
+    fs->ewma_log_iat = (fs->ewma_log_iat * 7U + log_q4) >> 3;
+    fs->ewma_iat_dev = (fs->ewma_iat_dev * 7U + dev_q4) >> 3;
+
+    if (ip6->nexthdr == IPPROTO_TCP) {
         fs->tcp_count++;
-    else if (ip6->nexthdr == IPPROTO_UDP)
+        if ((tcp_flags & 0x12U) == 0x02U)
+            fs->syn_count++;
+        if (tcp_flags & 0x04U)
+            fs->rst_count++;
+        if (tcp_flags & 0x01U)
+            fs->fin_count++;
+        if (tcp_flags & 0x08U)
+            fs->psh_count++;
+    } else if (ip6->nexthdr == IPPROTO_UDP) {
         fs->udp_count++;
-    else if (ip6->nexthdr == IPPROTO_ICMPV6)
+    } else if (ip6->nexthdr == IPPROTO_ICMPV6) {
         fs->icmp_count++;
+    }
 
     if (dport != 0 && dport != fs->last_dport) {
         if (fs->port_changes < 0xFFFFU)
@@ -920,9 +994,10 @@ static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *c
     __u64 max_len  = (__u64)((const __u8 *)data_end - (const __u8 *)ip);
     if (pkt_len > max_len)
         pkt_len = (__u32)max_len;
-    __u16 dport    = 0;
+    __u16 dport     = 0;
+    __u8  tcp_flags = 0;
 
-    /* Only parse L4 ports on initial (non-offset) IPv4 fragments. */
+    /* Only parse L4 ports/flags on initial (non-offset) IPv4 fragments. */
     if ((ip->frag_off & bpf_htons(0x1FFF)) == 0) {
         const __u8 *l4 = (const __u8 *)ip + (ip_hdr_len & 0x3CU);
         if (ip->protocol == IPPROTO_UDP) {
@@ -931,8 +1006,10 @@ static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *c
                 dport = bpf_ntohs(u->dest);
         } else if (ip->protocol == IPPROTO_TCP) {
             const struct tcphdr *t = (const void *)l4;
-            if ((const void *)(t + 1) <= data_end)
+            if ((const void *)(t + 1) <= data_end) {
                 dport = bpf_ntohs(t->dest);
+                tcp_flags = ((const __u8 *)t)[13];
+            }
         }
     }
 
@@ -947,22 +1024,37 @@ static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *c
     struct v2_flow_state *fs = bpf_map_lookup_elem(&v2_flow_map, &fkey);
     if (!fs) {
         struct v2_flow_state init = {};
-        init.pkt_count      = 1;
-        init.byte_count     = pkt_len;
-        init.last_ts_ns     = now;
-        init.ewma_len       = pkt_len;
-        init.ewma_iat_us    = 10000;
-        init.last_dport     = dport;
-        init.hist_idx       = 1;
-        init.verdict        = V2_VERDICT_ALLOW;
-        init.recent_lens[0] = (__s8)len_feat;
-        init.recent_iats[0] = 0;
-        if (ip->protocol == IPPROTO_TCP)
+        init.pkt_count       = 1;
+        init.byte_count      = pkt_len;
+        init.last_ts_ns      = now;
+        init.last_decay_ns   = now;
+        init.ewma_len        = pkt_len;
+        init.ewma_iat_us     = 10000;
+        init.ewma_log_iat    = 13U << 4; /* ilog2(10000us) in Q4 */
+        init.ewma_iat_dev    = 0;
+        init.window_pkts     = 1;
+        if (pkt_len <= 80U)
+            init.small_pkt_count = 1;
+        init.last_dport      = dport;
+        init.hist_idx        = 1;
+        init.verdict         = V2_VERDICT_ALLOW;
+        init.recent_lens[0]  = (__s8)len_feat;
+        init.recent_iats[0]  = 0;
+        if (ip->protocol == IPPROTO_TCP) {
             init.tcp_count = 1;
-        else if (ip->protocol == IPPROTO_UDP)
+            if ((tcp_flags & 0x12U) == 0x02U)
+                init.syn_count = 1;
+            if (tcp_flags & 0x04U)
+                init.rst_count = 1;
+            if (tcp_flags & 0x01U)
+                init.fin_count = 1;
+            if (tcp_flags & 0x08U)
+                init.psh_count = 1;
+        } else if (ip->protocol == IPPROTO_UDP) {
             init.udp_count = 1;
-        else if (ip->protocol == IPPROTO_ICMP)
+        } else if (ip->protocol == IPPROTO_ICMP) {
             init.icmp_count = 1;
+        }
         if (bpf_map_update_elem(&v2_flow_map, &fkey, &init, BPF_ANY) < 0) {
             v2_inc_stat(V2_STAT_FLOW_ERR);
             return (void *)0;
@@ -971,22 +1063,53 @@ static __always_inline struct v2_flow_state *v2_track_live_flow(struct xdp_md *c
         return bpf_map_lookup_elem(&v2_flow_map, &fkey);
     }
 
-    __u64 delta_us = (now > fs->last_ts_ns) ? ((now - fs->last_ts_ns) / 1000ULL) : 0;
-    if (delta_us > 1000000ULL)
-        delta_us = 1000000ULL;
+    if (fs->last_decay_ns != 0 && now >= fs->last_decay_ns + V2_FLOW_DECAY_NS) {
+        fs->port_changes    >>= 1;
+        fs->tcp_count       >>= 1;
+        fs->udp_count       >>= 1;
+        fs->icmp_count      >>= 1;
+        fs->syn_count       >>= 1;
+        fs->rst_count       >>= 1;
+        fs->fin_count       >>= 1;
+        fs->psh_count       >>= 1;
+        fs->small_pkt_count >>= 1;
+        fs->window_pkts     >>= 1;
+        fs->last_decay_ns     = now;
+    }
+
+    __u64 delta_us_raw = (now > fs->last_ts_ns) ? ((now - fs->last_ts_ns) / 1000ULL) : 0;
+    __u64 delta_us     = delta_us_raw > 1000000ULL ? 1000000ULL : delta_us_raw;
+    __u64 delta_us_log = delta_us_raw > 32000000ULL ? 32000000ULL : delta_us_raw;
 
     fs->pkt_count++;
+    fs->window_pkts++;
     fs->byte_count += pkt_len;
+    if (pkt_len <= 80U)
+        fs->small_pkt_count++;
     fs->last_ts_ns  = now;
     fs->ewma_len    = (fs->ewma_len * 7U + pkt_len) >> 3;
     fs->ewma_iat_us = (fs->ewma_iat_us * 7U + (__u32)delta_us) >> 3;
 
-    if (ip->protocol == IPPROTO_TCP)
+    __u32 log_q4 = v2_ilog2_u32((__u32)delta_us_log) << 4;
+    __u32 dev_q4 = (log_q4 > fs->ewma_log_iat) ? (log_q4 - fs->ewma_log_iat) : (fs->ewma_log_iat - log_q4);
+    fs->ewma_log_iat = (fs->ewma_log_iat * 7U + log_q4) >> 3;
+    fs->ewma_iat_dev = (fs->ewma_iat_dev * 7U + dev_q4) >> 3;
+
+    if (ip->protocol == IPPROTO_TCP) {
         fs->tcp_count++;
-    else if (ip->protocol == IPPROTO_UDP)
+        if ((tcp_flags & 0x12U) == 0x02U)
+            fs->syn_count++;
+        if (tcp_flags & 0x04U)
+            fs->rst_count++;
+        if (tcp_flags & 0x01U)
+            fs->fin_count++;
+        if (tcp_flags & 0x08U)
+            fs->psh_count++;
+    } else if (ip->protocol == IPPROTO_UDP) {
         fs->udp_count++;
-    else if (ip->protocol == IPPROTO_ICMP)
+    } else if (ip->protocol == IPPROTO_ICMP) {
         fs->icmp_count++;
+    }
 
     if (dport != 0 && dport != fs->last_dport) {
         if (fs->port_changes < 0xFFFFU)
@@ -1026,6 +1149,30 @@ static __always_inline void v2_flow_to_features(const struct v2_flow_state *fs,
         byte_sh = 1024ULL;
     __s64 byte_feat = (__s64)byte_sh - 40LL;
 
+    __s64 syn_feat = -128LL;
+    __s64 rst_feat = -128LL;
+    __s64 fin_feat = -128LL;
+    __s64 psh_feat = -128LL;
+    __s64 syn_psh  = 0LL;
+    if (fs->tcp_count > 0) {
+        __u64 tc = (__u64)fs->tcp_count;
+        syn_feat = (__s64)(((__u64)fs->syn_count * 255ULL) / tc) - 128LL;
+        rst_feat = (__s64)(((__u64)fs->rst_count * 255ULL) / tc) - 128LL;
+        fin_feat = (__s64)(((__u64)fs->fin_count * 255ULL) / tc) - 128LL;
+        psh_feat = (__s64)(((__u64)fs->psh_count * 255ULL) / tc) - 128LL;
+        __s64 diff = (__s64)fs->syn_count - (__s64)fs->psh_count;
+        if (diff >= 0)
+            syn_psh = (__s64)(((__u64)diff * 127ULL) / tc);
+        else
+            syn_psh = -(__s64)(((__u64)(-diff) * 127ULL) / tc);
+    }
+    __s64 small_feat = -128LL;
+    if (fs->window_pkts > 0) {
+        small_feat = (__s64)(((__u64)fs->small_pkt_count * 255ULL) / (__u64)fs->window_pkts) - 128LL;
+    }
+    __s64 log_iat_feat = 120LL - (__s64)((fs->ewma_log_iat * 5U) >> 3);
+    __s64 iat_dev_feat = (__s64)((fs->ewma_iat_dev * 3U) >> 1) - 120LL;
+
     out_feat[0]  = v2_clamp_s8_s64(rate_feat);
     out_feat[1]  = v2_clamp_s8_s64(len_feat);
     out_feat[2]  = v2_clamp_s8_s64(scan_feat);
@@ -1034,14 +1181,14 @@ static __always_inline void v2_flow_to_features(const struct v2_flow_state *fs,
     out_feat[5]  = v2_clamp_s8_s64(icmp_bias);
     out_feat[6]  = v2_clamp_s8_s64(byte_feat);
     out_feat[7]  = v2_clamp_s8((__s32)(fs->unique_port_xor & 0x7FU) - 64);
-    out_feat[8]  = out_feat[0];
-    out_feat[9]  = out_feat[1];
-    out_feat[10] = out_feat[2];
-    out_feat[11] = out_feat[3];
-    out_feat[12] = out_feat[4];
-    out_feat[13] = out_feat[5];
-    out_feat[14] = out_feat[6];
-    out_feat[15] = out_feat[7];
+    out_feat[8]  = v2_clamp_s8_s64(syn_feat);
+    out_feat[9]  = v2_clamp_s8_s64(rst_feat);
+    out_feat[10] = v2_clamp_s8_s64(fin_feat);
+    out_feat[11] = v2_clamp_s8_s64(psh_feat);
+    out_feat[12] = v2_clamp_s8_s64(small_feat);
+    out_feat[13] = v2_clamp_s8_s64(log_iat_feat);
+    out_feat[14] = v2_clamp_s8_s64(iat_dev_feat);
+    out_feat[15] = v2_clamp_s8_s64(syn_psh);
 
 #pragma unroll
     for (int i = 0; i < 16; i++) {
@@ -1303,8 +1450,14 @@ int xdp_v2_entry(struct xdp_md *ctx) {
                 }
             }
             if (fs->verdict == V2_VERDICT_DROP) {
-                v2_inc_stat(V2_STAT_INLINE_DROP);
-                return XDP_DROP;
+                if (fs->verdict_ts_ns != 0 &&
+                    bpf_ktime_get_ns() >= fs->verdict_ts_ns + V2_VERDICT_TTL_NS) {
+                    fs->verdict       = V2_VERDICT_ALLOW;
+                    fs->verdict_ts_ns = 0;
+                } else {
+                    v2_inc_stat(V2_STAT_INLINE_DROP);
+                    return XDP_DROP;
+                }
             }
             v2_inc_stat(V2_STAT_INLINE_ALLOW);
             return XDP_PASS;
@@ -1568,10 +1721,16 @@ int xdp_v2_entry(struct xdp_md *ctx) {
             }
         }
 
-        /* Fast-path cached autonomous verdict between re-classification strides */
+        /* Fast-path cached autonomous verdict between re-classification strides (with 60s TTL) */
         if (fs->verdict == V2_VERDICT_DROP) {
-            v2_inc_stat(V2_STAT_INLINE_DROP);
-            return XDP_DROP;
+            if (fs->verdict_ts_ns != 0 &&
+                bpf_ktime_get_ns() >= fs->verdict_ts_ns + V2_VERDICT_TTL_NS) {
+                fs->verdict       = V2_VERDICT_ALLOW;
+                fs->verdict_ts_ns = 0;
+            } else {
+                v2_inc_stat(V2_STAT_INLINE_DROP);
+                return XDP_DROP;
+            }
         }
         v2_inc_stat(V2_STAT_INLINE_ALLOW);
         return XDP_PASS;
@@ -2090,9 +2249,10 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
 
         if ((pmask & (1U << pred)) && conf >= cth) {
             if (fs) {
-                fs->verdict   = V2_VERDICT_DROP;
-                fs->last_pred = pred;
-                fs->last_conf = conf;
+                fs->verdict       = V2_VERDICT_DROP;
+                fs->verdict_ts_ns = bpf_ktime_get_ns();
+                fs->last_pred     = pred;
+                fs->last_conf     = conf;
             }
             v2_inc_stat(V2_STAT_INLINE_DROP);
             v2_emit_event(fip, 0, sc->seq, V2_ACT_INLINE_DROP, sc->opcode,
@@ -2100,9 +2260,10 @@ int xdp_v2_layer3(struct xdp_md *ctx) {
             return XDP_DROP;
         }
         if (fs) {
-            fs->verdict   = V2_VERDICT_ALLOW;
-            fs->last_pred = pred;
-            fs->last_conf = conf;
+            fs->verdict       = V2_VERDICT_ALLOW;
+            fs->verdict_ts_ns = 0;
+            fs->last_pred     = pred;
+            fs->last_conf     = conf;
         }
         v2_inc_stat(V2_STAT_INLINE_ALLOW);
         v2_emit_event(fip, 0, sc->seq, V2_ACT_INLINE_ALLOW, sc->opcode,

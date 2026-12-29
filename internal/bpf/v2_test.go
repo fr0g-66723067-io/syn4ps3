@@ -1227,3 +1227,111 @@ func TestXDPV2CollisionFreeIPv6FlowKeyAndReset(t *testing.T) {
 		t.Fatalf("expected ip6B intact after resetting ip6A, got pkts=%d", pktsB)
 	}
 }
+
+func buildEthIPv4TCPPacket(srcMAC, dstMAC [6]byte, srcIP, dstIP net.IP, sport, dport uint16, flags byte, payload []byte) []byte {
+	ipTot := 20 + 20 + len(payload)
+	buf := make([]byte, 14+ipTot)
+	copy(buf[0:6], dstMAC[:])
+	copy(buf[6:12], srcMAC[:])
+	binary.BigEndian.PutUint16(buf[12:14], 0x0800)
+
+	ip := buf[14:34]
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:4], uint16(ipTot))
+	ip[8] = 64
+	ip[9] = 6 // TCP
+	copy(ip[12:16], srcIP.To4())
+	copy(ip[16:20], dstIP.To4())
+	binary.BigEndian.PutUint16(ip[10:12], checksum16(ip))
+
+	tcp := buf[34 : 54+len(payload)]
+	binary.BigEndian.PutUint16(tcp[0:2], sport)
+	binary.BigEndian.PutUint16(tcp[2:4], dport)
+	tcp[12] = 5 << 4
+	tcp[13] = flags
+	copy(tcp[20:], payload)
+	return buf
+}
+
+func TestXDPV2FlowTCPFlagsAndVerdictTTL(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("requires root/CAP_BPF for BPF_PROG_TEST_RUN")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatalf("RemoveMemlock: %v", err)
+	}
+	var objs xdpv2Objects
+	if err := loadXdpv2Objects(&objs, nil); err != nil {
+		t.Fatalf("loadXdpv2Objects: %v", err)
+	}
+	defer objs.Close()
+
+	z := uint32(0)
+	ctrl := xdpv2V2ModelCtrl{ActiveSlot: 0, InlineEnforce: 1, EvalStride: 32, ConfThreshold: 80}
+	if err := objs.V2CtrlMap.Update(&z, &ctrl, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+
+	sm := [6]byte{0x02, 0, 0, 0, 0, 1}
+	dm := [6]byte{0x02, 0, 0, 0, 0, 2}
+	sip := net.IPv4(10, 99, 42, 10)
+	dip := net.IPv4(10, 99, 42, 20)
+	const (
+		xdpDrop = 1
+		xdpPass = 2
+	)
+
+	// Send 3 SYN-only (small <=80B), 1 PSH+ACK (200B payload), 1 RST, 1 FIN.
+	pkts := [][]byte{
+		buildEthIPv4TCPPacket(sm, dm, sip, dip, 40001, 80, 0x02, nil),
+		buildEthIPv4TCPPacket(sm, dm, sip, dip, 40002, 443, 0x02, nil),
+		buildEthIPv4TCPPacket(sm, dm, sip, dip, 40003, 8080, 0x02, nil),
+		buildEthIPv4TCPPacket(sm, dm, sip, dip, 40004, 443, 0x18, make([]byte, 200)),
+		buildEthIPv4TCPPacket(sm, dm, sip, dip, 40005, 443, 0x04, nil),
+		buildEthIPv4TCPPacket(sm, dm, sip, dip, 40006, 443, 0x01, nil),
+	}
+	for i, p := range pkts {
+		if ret, _, err := objs.XdpV2Entry.Test(p); err != nil || ret != xdpPass {
+			t.Fatalf("tcp pkt %d failed: ret=%d err=%v", i, ret, err)
+		}
+	}
+
+	var fkey xdpv2V2FlowKey
+	fkey.Family = 2
+	copy(fkey.Addr[:4], sip.To4())
+	var fs xdpv2V2FlowState
+	if err := objs.V2FlowMap.Lookup(&fkey, &fs); err != nil {
+		t.Fatalf("V2FlowMap lookup: %v", err)
+	}
+	if fs.TcpCount != 6 || fs.SynCount != 3 || fs.PshCount != 1 || fs.RstCount != 1 || fs.FinCount != 1 || fs.SmallPktCount != 5 || fs.WindowPkts != 6 {
+		t.Fatalf("unexpected TCP flag/small counters in kernel v2_flow_state: %+v", fs)
+	}
+
+	// Verify 60s verdict TTL: stamp an expired VerdictTsNs (1ns) with Verdict=DROP -> must auto-clear and XDP_PASS!
+	fs.Verdict = 1
+	fs.VerdictTsNs = 1
+	if err := objs.V2FlowMap.Update(&fkey, &fs, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	ret, _, err := objs.XdpV2Entry.Test(buildEthIPv4TCPPacket(sm, dm, sip, dip, 40007, 443, 0x10, nil))
+	if err != nil || ret != xdpPass {
+		t.Fatalf("expected expired DROP verdict TTL to auto-clear and XDP_PASS, got ret=%d err=%v", ret, err)
+	}
+	if err := objs.V2FlowMap.Lookup(&fkey, &fs); err != nil {
+		t.Fatal(err)
+	}
+	if fs.Verdict != 0 || fs.VerdictTsNs != 0 {
+		t.Fatalf("expected verdict cleared after TTL expiry, got verdict=%d ts=%d", fs.Verdict, fs.VerdictTsNs)
+	}
+
+	// Verify non-expired VerdictTsNs (far future) stays XDP_DROP.
+	fs.Verdict = 1
+	fs.VerdictTsNs = ^uint64(0) - 100_000_000_000
+	if err := objs.V2FlowMap.Update(&fkey, &fs, ebpf.UpdateAny); err != nil {
+		t.Fatal(err)
+	}
+	ret, _, err = objs.XdpV2Entry.Test(buildEthIPv4TCPPacket(sm, dm, sip, dip, 40008, 443, 0x10, nil))
+	if err != nil || ret != xdpDrop {
+		t.Fatalf("expected active DROP verdict within TTL to XDP_DROP, got ret=%d err=%v", ret, err)
+	}
+}

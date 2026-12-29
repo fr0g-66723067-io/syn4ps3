@@ -96,15 +96,19 @@ class Syn4ps3V2QATMLP(nn.Module):
         return self.fc3(h2)
 
 
-def load_csv_dataset(path: str) -> Tuple[np.ndarray, np.ndarray, List[str]]:
+def load_csv_dataset(
+    path: str,
+) -> Tuple[np.ndarray, np.ndarray, List[str], List[str], List[str]]:
     rows_x: List[List[float]] = []
     raw_labels: List[str] = []
+    groups: List[str] = []
+    runs: List[str] = []
     with open(path, "r", encoding="utf-8") as fh:
         reader = csv.reader(fh)
         for row_idx, row in enumerate(reader):
             if not row or row[0].strip().startswith("#"):
                 continue
-            if len(row) != 65:
+            if len(row) < 65:
                 continue
             if row_idx == 0:
                 try:
@@ -113,6 +117,8 @@ def load_csv_dataset(path: str) -> Tuple[np.ndarray, np.ndarray, List[str]]:
                     continue
             rows_x.append([float(v) for v in row[:64]])
             raw_labels.append(row[64].strip())
+            groups.append(row[65].strip() if len(row) >= 66 else "")
+            runs.append(row[66].strip() if len(row) >= 67 else "")
     if not rows_x:
         raise ValueError(f"{path}: no 64-feature labeled rows found")
 
@@ -142,7 +148,7 @@ def load_csv_dataset(path: str) -> Tuple[np.ndarray, np.ndarray, List[str]]:
                 ys.append(seen[lbl])
     if any(y < 0 or y >= 8 for y in ys):
         raise ValueError(f"{path}: class labels must be in [0..7]")
-    return np.asarray(rows_x, dtype=np.float64), np.asarray(ys, dtype=np.int64), label_names
+    return np.asarray(rows_x, dtype=np.float64), np.asarray(ys, dtype=np.int64), label_names, groups, runs
 
 
 def fit_scaler(X: np.ndarray, labels: List[str]) -> dict:
@@ -177,59 +183,211 @@ def apply_scaler(X: np.ndarray, sc: dict) -> np.ndarray:
     return (q / 127.0).astype(np.float32)
 
 
+def _resolve_device(spec: str) -> torch.device:
+    if spec == "cpu":
+        return torch.device("cpu")
+    if spec == "cuda":
+        return torch.device("cuda")
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _train_one(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    epochs: int,
+    lr: float,
+    seed: int,
+    use_gelu: bool,
+    use_residual: bool,
+    benign_weight: float,
+    batch_size: int,
+    device: torch.device,
+) -> Syn4ps3V2QATMLP:
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    model = Syn4ps3V2QATMLP(use_gelu=use_gelu, use_residual=use_residual, qat=True).to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
+    weight = torch.ones(8, dtype=torch.float32, device=device)
+    weight[0] = float(benign_weight)
+    loss_fn = nn.CrossEntropyLoss(weight=weight)
+
+    X_t = torch.from_numpy(X_tr).to(device)
+    y_t = torch.from_numpy(y_tr).to(device)
+    n = len(y_tr)
+
+    model.train()
+    if batch_size <= 0 or batch_size >= n:
+        for _ in range(epochs):
+            opt.zero_grad()
+            loss = loss_fn(model(X_t), y_t)
+            loss.backward()
+            opt.step()
+    else:
+        rng = np.random.default_rng(seed)
+        for _ in range(epochs):
+            perm = torch.from_numpy(rng.permutation(n)).to(device)
+            for start in range(0, n, batch_size):
+                idx = perm[start : start + batch_size]
+                opt.zero_grad()
+                loss = loss_fn(model(X_t[idx]), y_t[idx])
+                loss.backward()
+                opt.step()
+    model.eval()
+    return model
+
+
+def _eval_metrics(
+    model: Syn4ps3V2QATMLP,
+    X_ev: np.ndarray,
+    y_ev: np.ndarray,
+    conf_thresholds: List[int],
+    device: torch.device,
+) -> dict:
+    with torch.no_grad():
+        logits = model(torch.from_numpy(X_ev).to(device)).cpu()
+        probs = torch.softmax(logits, dim=1)
+        confs = torch.clamp(torch.round(probs.max(dim=1).values * 255.0), 0, 255).numpy().astype(np.int32)
+        preds = logits.argmax(dim=1).numpy()
+
+    acc = float((preds == y_ev).mean()) if len(y_ev) else 0.0
+    ben_mask = y_ev == 0
+    atk_mask = y_ev != 0
+    sweep = {}
+    for th in conf_thresholds:
+        blocked = (preds != 0) & (confs >= th)
+        ben_fp = float(blocked[ben_mask].mean()) if ben_mask.any() else 0.0
+        atk_rec = float(blocked[atk_mask].mean()) if atk_mask.any() else 0.0
+        sweep[str(th)] = {
+            "benign_fp": ben_fp,
+            "benign_fp_count": int(blocked[ben_mask].sum()) if ben_mask.any() else 0,
+            "benign_total": int(ben_mask.sum()),
+            "attack_recall": atk_rec,
+            "attack_blocked_count": int(blocked[atk_mask].sum()) if atk_mask.any() else 0,
+            "attack_total": int(atk_mask.sum()),
+        }
+    return {
+        "eval_acc": acc,
+        "benign_total": int(ben_mask.sum()),
+        "attack_total": int(atk_mask.sum()),
+        "threshold_sweep": sweep,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Quantization-Aware Training (QAT) for syn4ps3 v2 64->32->16->8 MLP.")
-    parser.add_argument("--dataset", required=True, help="labeled 64-feature CSV dataset path")
+    parser.add_argument("--dataset", required=True, help="labeled 64-feature CSV dataset path (65-col or 67-col grouped)")
     parser.add_argument("--out", required=True, help="output PyTorch state_dict .pt path")
     parser.add_argument("--out-scaler", default="", help="optional output syn4ps3 Scaler JSON path")
     parser.add_argument("--epochs", type=int, default=120, help="training epochs (default 120)")
     parser.add_argument("--lr", type=float, default=1.5e-2, help="AdamW learning rate (default 0.015)")
+    parser.add_argument("--batch-size", type=int, default=0, help="mini-batch size (0 = full batch; use e.g. 1024 for 50k+ rows)")
+    parser.add_argument("--benign-weight", type=float, default=1.0, help="class-0 benign CrossEntropy weight (e.g. 5.0-10.0 for low FP)")
+    parser.add_argument("--holdout-group", default="", help="optional comma-separated group(s) held out for eval (requires 67-col grouped CSV)")
+    parser.add_argument("--holdout-run", default="", help="optional comma-separated run(s) held out for eval (requires 67-col grouped CSV)")
+    parser.add_argument("--lofo", action="store_true", help="run Leave-One-Framework-Out evaluation across attack groups before final fit")
+    parser.add_argument("--conf-thresholds", default="128,160,192,208,224", help="comma-separated confidence thresholds (0..255) for FP/recall report")
+    parser.add_argument("--report-json", default="", help="optional path to write JSON training/LOFO evaluation report")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto", help="compute device (default auto)")
     parser.add_argument("--seed", type=int, default=2026, help="PRNG seed")
     parser.add_argument("--no-gelu", action="store_true", help="train ReLU-only model (pair with export_weights.py --no-gelu)")
     parser.add_argument("--no-residual", action="store_true", help="disable pooled residual skip")
     args = parser.parse_args()
 
-    torch.manual_seed(args.seed)
-    np.random.seed(args.seed)
+    device = _resolve_device(args.device)
+    conf_ths = [int(t.strip()) for t in args.conf_thresholds.split(",") if t.strip()]
 
-    X_raw, y_all, labels = load_csv_dataset(args.dataset)
-    rng = np.random.default_rng(args.seed)
-    perm = rng.permutation(len(y_all))
-    X_raw, y_all = X_raw[perm], y_all[perm]
+    X_raw, y_all, labels, groups, runs = load_csv_dataset(args.dataset)
+    groups_arr = np.asarray(groups, dtype=object)
+    runs_arr = np.asarray(runs, dtype=object)
+    has_groups = any(bool(g) for g in groups)
 
-    split = max(1, int(0.8 * len(y_all)))
-    if split == len(y_all):
-        X_tr_raw, y_tr, X_ev_raw, y_ev = X_raw, y_all, X_raw, y_all
+    report: dict = {
+        "dataset": os.path.abspath(args.dataset),
+        "total_rows": int(len(y_all)),
+        "benign_weight": float(args.benign_weight),
+        "epochs": int(args.epochs),
+        "batch_size": int(args.batch_size),
+        "device": str(device),
+    }
+
+    if args.lofo:
+        if not has_groups:
+            raise ValueError("--lofo requires a 67-column grouped CSV (f0..f63,label,group,run)")
+        atk_groups = sorted(set(g for g, y in zip(groups, y_all) if y != 0 and g))
+        ben_runs = sorted(set(r for r, y in zip(runs, y_all) if y == 0 and r))
+        lofo_folds = {}
+        for fold_idx, fw in enumerate(atk_groups):
+            ev_mask = groups_arr == fw
+            if ben_runs:
+                hold_ben_run = ben_runs[fold_idx % len(ben_runs)]
+                ev_mask = ev_mask | ((y_all == 0) & (runs_arr == hold_ben_run))
+            tr_mask = ~ev_mask
+            sc_f = fit_scaler(X_raw[tr_mask], labels)
+            m_f = _train_one(
+                apply_scaler(X_raw[tr_mask], sc_f),
+                y_all[tr_mask],
+                args.epochs,
+                args.lr,
+                args.seed + fold_idx,
+                not args.no_gelu,
+                not args.no_residual,
+                args.benign_weight,
+                args.batch_size,
+                device,
+            )
+            lofo_folds[fw] = _eval_metrics(m_f, apply_scaler(X_raw[ev_mask], sc_f), y_all[ev_mask], conf_ths, device)
+        report["lofo"] = lofo_folds
+
+    hold_groups = {g.strip() for g in args.holdout_group.split(",") if g.strip()}
+    hold_runs = {r.strip() for r in args.holdout_run.split(",") if r.strip()}
+    if hold_groups or hold_runs:
+        if not has_groups:
+            raise ValueError("--holdout-group/--holdout-run require a 67-column grouped CSV")
+        ev_mask = np.zeros(len(y_all), dtype=bool)
+        if hold_groups:
+            ev_mask |= np.isin(groups_arr, list(hold_groups))
+        if hold_runs:
+            ev_mask |= np.isin(runs_arr, list(hold_runs))
+        tr_mask = ~ev_mask
+        if not tr_mask.any() or not ev_mask.any():
+            raise ValueError("holdout mask left empty train or eval split")
+        X_tr_raw, y_tr = X_raw[tr_mask], y_all[tr_mask]
+        X_ev_raw, y_ev = X_raw[ev_mask], y_all[ev_mask]
     else:
-        X_tr_raw, y_tr = X_raw[:split], y_all[:split]
-        X_ev_raw, y_ev = X_raw[split:], y_all[split:]
+        rng = np.random.default_rng(args.seed)
+        perm = rng.permutation(len(y_all))
+        X_raw_p, y_all_p = X_raw[perm], y_all[perm]
+        split = max(1, int(0.8 * len(y_all_p)))
+        if split == len(y_all_p):
+            X_tr_raw, y_tr, X_ev_raw, y_ev = X_raw_p, y_all_p, X_raw_p, y_all_p
+        else:
+            X_tr_raw, y_tr = X_raw_p[:split], y_all_p[:split]
+            X_ev_raw, y_ev = X_raw_p[split:], y_all_p[split:]
 
     sc = fit_scaler(X_tr_raw, labels)
-    X_tr = torch.from_numpy(apply_scaler(X_tr_raw, sc))
-    y_tr_t = torch.from_numpy(y_tr)
-    X_ev = torch.from_numpy(apply_scaler(X_ev_raw, sc))
-    y_ev_t = torch.from_numpy(y_ev)
+    X_tr = apply_scaler(X_tr_raw, sc)
+    X_ev = apply_scaler(X_ev_raw, sc)
 
-    model = Syn4ps3V2QATMLP(use_gelu=not args.no_gelu, use_residual=not args.no_residual, qat=True)
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-3)
-    loss_fn = nn.CrossEntropyLoss()
-
-    model.train()
-    for _ in range(args.epochs):
-        opt.zero_grad()
-        loss = loss_fn(model(X_tr), y_tr_t)
-        loss.backward()
-        opt.step()
-
-    model.eval()
-    with torch.no_grad():
-        preds = model(X_ev).argmax(dim=1)
-        acc = (preds == y_ev_t).float().mean().item()
+    model = _train_one(
+        X_tr,
+        y_tr,
+        args.epochs,
+        args.lr,
+        args.seed,
+        not args.no_gelu,
+        not args.no_residual,
+        args.benign_weight,
+        args.batch_size,
+        device,
+    )
+    metrics = _eval_metrics(model, X_ev, y_ev, conf_ths, device)
+    report["eval"] = metrics
+    acc = metrics["eval_acc"]
 
     parent = os.path.dirname(os.path.abspath(args.out))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    torch.save(model.state_dict(), args.out)
+    torch.save({k: v.cpu() for k, v in model.state_dict().items()}, args.out)
 
     if args.out_scaler:
         sp = os.path.dirname(os.path.abspath(args.out_scaler))
@@ -239,9 +397,17 @@ def main() -> int:
             json.dump(sc, fh, indent=2)
             fh.write("\n")
 
+    if args.report_json:
+        rp = os.path.dirname(os.path.abspath(args.report_json))
+        if rp:
+            os.makedirs(rp, exist_ok=True)
+        with open(args.report_json, "w", encoding="utf-8") as fh:
+            json.dump(report, fh, indent=2)
+            fh.write("\n")
+
     print(
-        f"QAT v2 trained ({len(y_tr)} train / {len(y_ev)} eval, gelu={not args.no_gelu}, res={not args.no_residual}): "
-        f"eval_acc={acc * 100:.2f}% -> {args.out}"
+        f"QAT v2 trained ({len(y_tr)} train / {len(y_ev)} eval, gelu={not args.no_gelu}, res={not args.no_residual}, "
+        f"benign_weight={args.benign_weight}): eval_acc={acc * 100:.2f}% -> {args.out}"
     )
     return 0
 
