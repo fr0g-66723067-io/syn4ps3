@@ -530,6 +530,60 @@ func QuantizeV2(fw FloatV2Weights, calib []V2Sample) (QuantizeV2Report, error) {
 		}
 		qm.B3[o] = clampInt32(fw.B3[o]*sW3*sH2Eff, math.MinInt32/2, math.MaxInt32/2)
 	}
+
+	// Calibrate shift3 directly from the actual quantized Layer-3 pre-shift accumulator
+	// when calibration data is provided. In GELU/residual mode, float h1/h2 can exceed the
+	// [-128,127] int8 range of the LUT/hidden layers; basing shift3 on unclipped float maxY
+	// would over-shift output logits into a tiny band and crush XDP's integer Softmax confidence.
+	luts := DefaultV2LUTs()
+	if len(calib) > 0 {
+		var maxRaw3 int64
+		for _, s := range calib {
+			var h1 [V2H1Dim]int8
+			for h := 0; h < V2H1Dim; h++ {
+				acc64 := int64(qm.B1[h])
+				for i := 0; i < V2InDim; i++ {
+					acc64 += int64(s.Features[i]) * int64(qm.W1[h][i])
+				}
+				h1[h] = v2Activate(clampS32(acc64)>>qm.Shift1, qm.Flags, luts)
+			}
+			var h2 [V2H2Dim]int8
+			for j := 0; j < V2H2Dim; j++ {
+				acc64 := int64(qm.B2[j])
+				for i := 0; i < V2H1Dim; i++ {
+					acc64 += int64(h1[i]) * int64(qm.W2[j][i])
+				}
+				act := int32(v2Activate(clampS32(acc64)>>qm.Shift2, qm.Flags, luts))
+				if (qm.Flags & V2FlagResidual) != 0 {
+					act += (int32(h1[2*j]) + int32(h1[2*j+1])) >> 1
+				}
+				h2[j] = v2ClampS8(act)
+			}
+			for o := 0; o < V2OutDim; o++ {
+				acc64 := int64(qm.B3[o])
+				for j := 0; j < V2H2Dim; j++ {
+					acc64 += int64(h2[j]) * int64(qm.W3[o][j])
+				}
+				absAcc := int64(clampS32(acc64))
+				if absAcc < 0 {
+					absAcc = -absAcc
+				}
+				if absAcc > maxRaw3 {
+					maxRaw3 = absAcc
+				}
+			}
+		}
+		if maxRaw3 > 0 {
+			const targetOutPeak = 112.0
+			if float64(maxRaw3) <= targetOutPeak {
+				qm.Shift3 = 0
+			} else {
+				qm.Shift3 = clampShift(int(math.Ceil(math.Log2(float64(maxRaw3) / targetOutPeak))))
+			}
+			sYEff = (sW3 * sH2Eff) / float64(uint64(1)<<qm.Shift3)
+		}
+	}
+
 	if err := qm.Validate(); err != nil {
 		return QuantizeV2Report{}, err
 	}
@@ -539,7 +593,6 @@ func QuantizeV2(fw FloatV2Weights, calib []V2Sample) (QuantizeV2Report, error) {
 		CalibSamples: len(calib),
 	}
 	if len(calib) > 0 {
-		luts := DefaultV2LUTs()
 		floatOK, quantOK, agree := 0, 0, 0
 		for _, s := range calib {
 			_, _, fl := fw.forward(s.Features, inScale)
