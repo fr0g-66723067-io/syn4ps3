@@ -1250,9 +1250,25 @@ func QuarantineXDPPeerFromSysPinned(xdpPinDir string, peerIP net.IP, pred uint8,
 	return nil
 }
 
-// TightenXDPFromSysPinned raises conf_threshold (capped at 220) on a pinned XDP
-// v2_ctrl_map in xdpPinDir, translating a sys anomaly escalation into an XDP
-// enforcement tightening. Returns an actionable error when XDP is not pinned.
+// xdpTightenConfThreshold returns the next XDP conf_threshold after a sys
+// anomaly escalation: it raises cur by bump up to the 220 cap, and never
+// lowers a threshold already at or above the cap (monotonic tightening).
+func xdpTightenConfThreshold(cur, bump uint8) uint8 {
+	const maxTightenConf = 220
+	if cur >= maxTightenConf || bump == 0 {
+		return cur
+	}
+	next := int(cur) + int(bump)
+	if next > maxTightenConf {
+		next = maxTightenConf
+	}
+	return uint8(next)
+}
+
+// TightenXDPFromSysPinned raises conf_threshold up to the 220 cap on a pinned
+// XDP v2_ctrl_map in xdpPinDir, translating a sys anomaly escalation into an
+// XDP enforcement tightening without ever lowering a higher configured
+// threshold. Returns an actionable error when XDP is not pinned.
 func TightenXDPFromSysPinned(xdpPinDir string, bump uint8) error {
 	cm, err := ebpf.LoadPinnedMap(filepath.Join(xdpPinDir, xdpv2MapV2CtrlMap), nil)
 	if err != nil {
@@ -1267,11 +1283,11 @@ func TightenXDPFromSysPinned(xdpPinDir string, bump uint8) error {
 		if mid != 0 && ctrl.AuthK0 == 0 && ctrl.AuthK1 == 0 {
 			continue
 		}
-		next := uint32(ctrl.ConfThreshold) + uint32(bump)
-		if next > 220 {
-			next = 220
+		next := xdpTightenConfThreshold(ctrl.ConfThreshold, bump)
+		if next == ctrl.ConfThreshold {
+			continue
 		}
-		ctrl.ConfThreshold = uint8(next)
+		ctrl.ConfThreshold = next
 		if err := cm.Update(&mid, &ctrl, ebpf.UpdateAny); err != nil {
 			return fmt.Errorf("update v2_ctrl_map[%d]: %w", mid, err)
 		}

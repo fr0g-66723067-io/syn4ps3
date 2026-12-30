@@ -70,6 +70,28 @@ func TestResolvePIDExeInode(t *testing.T) {
 	}
 }
 
+func TestTightenConfThresholdMonotonic(t *testing.T) {
+	cases := []struct {
+		name string
+		cur  uint8
+		bump uint8
+		want uint8
+	}{
+		{"raise_below_cap", 80, 8, 88},
+		{"clamp_to_cap", 216, 8, 220},
+		{"at_cap_unchanged", 220, 8, 220},
+		{"above_cap_unchanged", 224, 8, 224},
+		{"max_unchanged", 255, 8, 255},
+		{"zero_bump_unchanged", 100, 0, 100},
+		{"zero_threshold_raises", 0, 8, 8},
+	}
+	for _, tc := range cases {
+		if got := xdpTightenConfThreshold(tc.cur, tc.bump); got != tc.want {
+			t.Errorf("%s: xdpTightenConfThreshold(%d, %d) = %d, want %d", tc.name, tc.cur, tc.bump, got, tc.want)
+		}
+	}
+}
+
 func TestSysStructSizes(t *testing.T) {
 	if SysProcStateSize != 208 {
 		t.Fatalf("SysProcStateSize = %d, want 208", SysProcStateSize)

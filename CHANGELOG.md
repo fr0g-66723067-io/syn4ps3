@@ -9,7 +9,7 @@ signed annotated tags (`vX.Y.Z`).
 ### Changed
 
 - **Port-safe AI-attacker XDP model retrain & 81-capture corpus (`testdata/v2_ai_attacker_model.json`, `deploy/helm/syn4ps3/files/v2_ai_attacker_model.json`, `docs/AI_ATTACKER_MODEL.md`, `scripts/handoff_xdp_eval.sh`)**:
-  Retrained with `--mask-features 5` (`max|w1[:,5]|=0`, `shifts=2,1,9`) over 50 AOF attack captures + `https_dir_fuzz_train` + 30 benign captures including QUIC/HTTP3 and ArtexPot high-port (`:18002-18443`) traffic (`74,971` rows); INT8 `quant_accuracy=92.201%`, `6/23,314` benign FP at `th=220` / `5/23,314` at `th=224`, `67.03%` attack recall at `th=220` (`18.97%` at `th=224`); live `.vmlab` driver-mode XDP evaluation kept benign HTTP/1.1 at `487/487` (`omp`) and `483/483` (`r3dfr0g`) with `0` failures while dropping both attacker flows and quarantining `10.99.42.10` in `sys`+`xdp` maps. Fixed handoff eval script bugs (benign loop heredoc/stdin conflict, `sys-quarantine` flag names, r3dfr0g non-ephemeral isolated `RUN_ROOT`, `v2-flows --data-type ai_attacker` telemetry).
+  Retrained with `--mask-features 5` (`max|w1[:,5]|=0`, `shifts=2,1,9`) over 50 AOF attack captures + `https_dir_fuzz_train` + 30 benign captures including QUIC/HTTP3 and ArtexPot high-port (`:18002-18443`) traffic (`74,971` rows); INT8 `quant_accuracy=92.201%`, `6/23,314` benign FP at `th=220` / `5/23,314` at `th=224`, `67.03%` attack recall at `th=220` (`18.97%` at `th=224`); live `.vmlab` driver-mode XDP evaluation at configured `--conf-threshold 224` kept benign HTTP/1.1 at `488/488` (`omp`) and `483/483` (`r3dfr0g`) with `0` failures while dropping both attacker flows (`conf=226`/`233`) and quarantining `10.99.42.10` in `sys`+`xdp` maps. Fixed handoff eval script bugs (benign loop heredoc/stdin conflict, `sys-quarantine` flag names, r3dfr0g non-ephemeral isolated `RUN_ROOT`, `v2-flows --data-type ai_attacker` telemetry).
 
 ### Added
 
@@ -22,6 +22,8 @@ signed annotated tags (`vX.Y.Z`).
 
 ### Fixed
 
+- **Monotonic XDP sys-escalation threshold tightening (`internal/bpf/sys_loader.go`, `internal/bpf/sys_test.go`)**:
+  `TightenXDPFromSysPinned` previously clamped `conf_threshold + bump` to `220`, silently lowering thresholds already above the cap (e.g. configured `224` -> `220`). It now uses `xdpTightenConfThreshold`, which raises thresholds only up to `220` and leaves `>=220` values unchanged, with a table test covering raise/clamp/above-cap/no-op cases.
 - **RHEL 9 / Rocky 9 `PREEMPT_LAZY` CO-RE tracepoint relocations & Alpine `-virt` graceful fallbacks (`bpf/sys_v2.c`, `internal/bpf/sys_loader.go`, `cmd/syn4ps3/main.go`)**:
   Switched `sys_tp_*` syscall tracepoints from `struct trace_event_raw_sys_enter` to CO-RE `struct syscall_trace_enter` (fixing `-EACCES` on `sys_enter_mprotect` under RHEL 9's `common_preempt_lazy_count` layout) and switched `sys_tp_io_uring_submit` from hardcoded offset `32` to CO-RE `struct trace_event_raw_io_uring_submit_req` guarded by `__builtin_preserve_field_info`; made `VerifySysAll` and `LoadAndAttachSys` degrade cleanly on minimal kernels lacking `CONFIG_BPF_LSM`, `CONFIG_DYNAMIC_FTRACE_WITH_DIRECT_CALLS` (`fentry`), or `CONFIG_USERFAULTFD`.
 - **Kubernetes projected ServiceAccount token rotation & per-container image attribution (`internal/sysmeta/{k8s_watcher,resolver}.go`)**:

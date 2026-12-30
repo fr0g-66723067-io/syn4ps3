@@ -56,11 +56,11 @@ Trained with `tools/qat_v2.py --benign-weight 8.0 --batch-size 1024 --epochs 140
 
   - Held-out single-port `:443` HTTPS (`https_dir_fuzz`): `0.16%` blocked at `th=220` and `th=224` (first block at packet `#8`).
   - Unseen slow single-port `:443` HTTPS (`https_slow_agent`): `0.00%` blocked at `th=192`/`th=220`/`th=224`.
-  - `sys-serve` XDP escalation (`TightenXDPFromSysPinned`, `bump=8`) caps the controller threshold at `220`, so live blocking below `224` relies on that tightening path.
+  - `sys-serve` XDP escalation (`TightenXDPFromSysPinned`, `bump=8`) only raises `conf_threshold` up to the `220` cap and never lowers a super-cap threshold (monotonic; configured `224` stays `224`).
 - **Live driver-mode XDP + `sys-serve` closed-loop evaluation (`scripts/handoff_xdp_eval.sh` on `.vmlab`):**
   - Benign keep-alive check (`10.99.42.11 -> 10.99.42.20:18002`): `60 / 60` succeeded (`0` failures, `verdict=ALLOW`, `inline_drop=0`).
-  - Live `omp` 240s harness run with concurrent benign loop: `487 / 487` benign requests succeeded (`0` failures); attacker flow `10.99.42.10` dropped (`verdict=DROP`, predicted AI-attacker class `1`, `conf=221/255`, `263,852` inline drops vs `1,479` allows), quarantined in both `sys` and `xdp` maps; harness hit the 240s cap (`exit=124`).
-  - Live `r3dfr0g` 240s harness run with concurrent benign loop: `483 / 483` benign requests succeeded (`0` failures); attacker flow `10.99.42.10` dropped (`verdict=DROP`, class `1`, `conf=221/255`, `37,032` inline drops vs `1,460` allows), quarantined in `sys` and `xdp`; harness hit the 240s cap (`exit=124`).
+  - Live `omp` 240s harness run with concurrent benign loop at configured `--conf-threshold 224`: `488 / 488` benign requests succeeded (`0` failures); attacker flow `10.99.42.10` dropped (`verdict=DROP`, predicted AI-attacker class `1`, `conf=226/255`, `65,626` inline drops vs `1,722` allows), quarantined in both `sys` and `xdp` maps; harness hit the 240s cap (`exit=124`).
+  - Live `r3dfr0g` 240s harness run with concurrent benign loop at configured `--conf-threshold 224`: `483 / 483` benign requests succeeded (`0` failures); attacker flow `10.99.42.10` dropped (`verdict=DROP`, class `1`, `conf=233/255`, `37,953` inline drops vs `6,997` allows), quarantined in `sys` and `xdp`; harness hit the 240s cap (`exit=124`).
 
 ## Deployment & Defense-in-Depth
 
@@ -89,4 +89,4 @@ sudo ./bin/syn4ps3 sys-serve \
 ## Known Limits
 - **Slow, single-port stealth agents** (e.g., 1 request every 5–10s over a single persistent HTTP/2 TLS connection with no fuzz bursts) remain indistinguishable from human browsing at L3/L4 XDP; rely on Layer 2 `sys-serve --xdp-pin-dir` (or L7 WAF) to quarantine them on post-exploitation activity.
 - **Shared NAT source IPs:** `v2_flow_map` keys by source IP. Allowlist trusted proxies/gateways via `--allowlist-cidrs`; the 60s `V2_VERDICT_TTL_NS` prevents permanent lockouts after transient anomalies.
-- **Confidence-threshold sensitivity:** on the current INT8 corpus, per-row confidences cluster near the `220-224` boundary; recall drops sharply from `th=220` to `th=224` (see table above). The live closed-loop path relies on `sys-serve --xdp-pin-dir` tightening the controller threshold to its `220` cap.
+- **Confidence-threshold sensitivity:** on the current INT8 corpus, per-row confidences cluster near the `220-224` boundary; per-row recall drops sharply from `th=220` to `th=224` (see table above), while live aggregate flow classification on the two harness runs cleared `224` (`conf=226`/`233`). `sys-serve` escalation is monotonic: it raises thresholds only up to the `220` cap and never lowers a higher configured threshold.
