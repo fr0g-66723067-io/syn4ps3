@@ -6,6 +6,11 @@ signed annotated tags (`vX.Y.Z`).
 
 ## [Unreleased]
 
+### Changed
+
+- **Port-safe AI-attacker XDP model retrain & 81-capture corpus (`testdata/v2_ai_attacker_model.json`, `deploy/helm/syn4ps3/files/v2_ai_attacker_model.json`, `docs/AI_ATTACKER_MODEL.md`, `scripts/handoff_xdp_eval.sh`)**:
+  Retrained with `--mask-features 5` (`max|w1[:,5]|=0`, `shifts=2,1,9`) over 50 AOF attack captures + `https_dir_fuzz_train` + 30 benign captures including QUIC/HTTP3 and ArtexPot high-port (`:18002-18443`) traffic (`74,971` rows); INT8 `quant_accuracy=92.201%`, `6/23,314` benign FP at `th=220` / `5/23,314` at `th=224`, `67.03%` attack recall at `th=220` (`18.97%` at `th=224`); live `.vmlab` driver-mode XDP evaluation kept benign HTTP/1.1 at `487/487` (`omp`) and `483/483` (`r3dfr0g`) with `0` failures while dropping both attacker flows and quarantining `10.99.42.10` in `sys`+`xdp` maps. Fixed handoff eval script bugs (benign loop heredoc/stdin conflict, `sys-quarantine` flag names, r3dfr0g non-ephemeral isolated `RUN_ROOT`, `v2-flows --data-type ai_attacker` telemetry).
+
 ### Added
 
 - **Public Go SDK (`pkg/syn4ps3`) Ed25519 `"SYNS"` v1/v2 model signing & verification (`pkg/syn4ps3/sign.go`, `internal/nn/sys_sign.go`)**:

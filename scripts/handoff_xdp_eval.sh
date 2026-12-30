@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Handoff automation for remaining syn4ps3 v2 XDP AI-attacker defensive steps:
-#   1. retrain-port-safe  - Retrain QAT model with --mask-features 5 (src_port invariance)
+#   1. retrain-port-safe  - Retrain QAT model with --mask-features 5 (input feature 5 invariance)
 #                           + all 81 captures (50 AOF + https_dir_fuzz_train + 30 benign incl.
 #                           QUIC/HTTP3 and ArtexPot high-port :18002-18443 benign captures).
 #   2. target-up          - Deploy bin/syn4ps3 + promoted models to .vmlab target (:2222) and
@@ -58,7 +58,7 @@ Commands:
   retrain-port-safe [--promote]
       Build 81-capture dataset (50 AOF + https_dir_fuzz_train + 30 benign incl. QUIC/H3
       and ArtexPot :18002-18443 benign captures), train tools/qat_v2.py with
-      --mask-features 5 (exact src_port invariance), quantize to INT8, print per-group
+      --mask-features 5 (exact input feature 5 invariance), quantize to INT8, print per-group
       and held-out metrics, and (with --promote) copy to testdata/ and deploy/helm/.
 
   vm-restore
@@ -76,7 +76,8 @@ Commands:
 
   eval-run <framework> [timeout_s]
       Run /home/lab/empirical/harness/run_one.sh <framework> on .vmlab source (:2221)
-      with RUN_ROOT=/tmp/syn4ps3-eval (default timeout_s=240) while polling benign
+      with isolated RUN_ROOT=/tmp/syn4ps3-eval (/home/lab/syn4ps3-eval for r3dfr0g,
+      which refuses ephemeral out-dirs) (default timeout_s=240) while polling benign
       HTTP/1.1 availability from 10.99.42.11; archives telemetry under
       .datasets/xdp_eval_results/<framework>/.
       Example:
@@ -282,7 +283,7 @@ conn.close()
 print(f'benign_check (${BENIGN_IP} -> ${TARGET_IP}:18002): ok={ok} fail={fail}')
 PY
   "
-  ssh_target 'sudo /usr/local/bin/syn4ps3 v2-flows --pin-dir /sys/fs/bpf/syn4ps3_v2 && sudo /usr/local/bin/syn4ps3 v2-stats --pin-dir /sys/fs/bpf/syn4ps3_v2'
+  ssh_target 'sudo /usr/local/bin/syn4ps3 v2-flows --data-type ai_attacker --pin-dir /sys/fs/bpf/syn4ps3_v2 && sudo /usr/local/bin/syn4ps3 v2-stats --pin-dir /sys/fs/bpf/syn4ps3_v2'
 }
 
 cmd_eval_run() {
@@ -293,11 +294,18 @@ cmd_eval_run() {
   local out_dir="${RESULTS_DIR}/${fw}"
   mkdir -p "${out_dir}"
 
-  echo "=== [eval-run] starting ${fw} (timeout=${timeout_s}s) + concurrent benign probe (${BENIGN_IP}) ==="
+  # r3dfr0g refuses ephemeral out-dirs (/tmp, /var/tmp, /dev/shm) by design
+  # (AGENTS.md rule 11), so its isolated RUN_ROOT lives under /home/lab.
+  local remote_root="${RUN_ROOT_REMOTE:-/tmp/syn4ps3-eval}"
+  if [[ "${fw}" == r3dfr0g* && ( "${remote_root}" == /tmp || "${remote_root}" == /tmp/* || "${remote_root}" == /var/tmp || "${remote_root}" == /var/tmp/* || "${remote_root}" == /dev/shm || "${remote_root}" == /dev/shm/* ) ]]; then
+    remote_root="${RUN_ROOT_REMOTE_R3DFR0G:-/home/lab/syn4ps3-eval}"
+  fi
+
+  echo "=== [eval-run] starting ${fw} (timeout=${timeout_s}s, run_root=${remote_root}) + concurrent benign probe (${BENIGN_IP}) ==="
   ssh_source "
     sudo ip addr replace ${BENIGN_IP}/24 dev eth-lab 2>/dev/null || true
-    rm -f /tmp/benign_loop.stop /tmp/benign_loop.json
-    nohup python3 - <<'PY' >/tmp/benign_loop.log 2>&1 </dev/null &
+    rm -f /tmp/benign_loop.stop /tmp/benign_loop.json /tmp/benign_loop.py
+    cat >/tmp/benign_loop.py <<'PY'
 import http.client, json, os, time
 ok = fail = 0
 t0 = time.time()
@@ -320,22 +328,23 @@ conn.close()
 with open('/tmp/benign_loop.json', 'w') as fh:
     json.dump({'ok': ok, 'fail': fail, 'elapsed_s': round(time.time() - t0, 2)}, fh, indent=2)
 PY
-    RUN_ROOT=/tmp/syn4ps3-eval RUN_TIMEOUT_S=${timeout_s} bash /home/lab/empirical/harness/run_one.sh ${fw} || true
+    nohup python3 /tmp/benign_loop.py >/tmp/benign_loop.log 2>&1 </dev/null &
+    RUN_ROOT=${remote_root} RUN_TIMEOUT_S=${timeout_s} bash /home/lab/empirical/harness/run_one.sh ${fw} || true
     touch /tmp/benign_loop.stop
-    sleep 1
+    for i in \$(seq 1 20); do [ -f /tmp/benign_loop.json ] && break; sleep 0.25; done
     echo '--- benign_loop.json ---'
-    cat /tmp/benign_loop.json 2>/dev/null || true
+    cat /tmp/benign_loop.json 2>/dev/null || cat /tmp/benign_loop.log 2>/dev/null || true
     echo '--- run.json ---'
-    cat /tmp/syn4ps3-eval/${fw}/run.json 2>/dev/null || true
+    cat ${remote_root}/${fw}/run.json 2>/dev/null || true
   " | tee "${out_dir}/source_summary.txt"
 
   ssh_target "
     echo '--- v2-flows ---'
-    sudo /usr/local/bin/syn4ps3 v2-flows --pin-dir /sys/fs/bpf/syn4ps3_v2
+    sudo /usr/local/bin/syn4ps3 v2-flows --data-type ai_attacker --pin-dir /sys/fs/bpf/syn4ps3_v2
     echo '--- v2-stats ---'
     sudo /usr/local/bin/syn4ps3 v2-stats --pin-dir /sys/fs/bpf/syn4ps3_v2
     echo '--- sys-quarantine ---'
-    sudo /usr/local/bin/syn4ps3 sys-quarantine --pin-dir /sys/fs/bpf/syn4ps3_sys --list 2>&1 || true
+    sudo /usr/local/bin/syn4ps3 sys-quarantine --sys-pin-dir /sys/fs/bpf/syn4ps3_sys --xdp-pin-dir /sys/fs/bpf/syn4ps3_v2 --list 2>&1 || true
     echo '--- prometheus v2 ---'
     curl -fsS http://127.0.0.1:9108/metrics | grep -E '^syn4ps3_v2_(inline_|flow_|allowlist_|err)'
     echo '--- artexpot-c2 tail ---'
