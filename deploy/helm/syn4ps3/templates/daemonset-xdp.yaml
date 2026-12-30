@@ -1,0 +1,140 @@
+{{- if .Values.xdp.enabled -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "syn4ps3.xdpName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+    app.kubernetes.io/component: xdp-ai-attacker-guard
+spec:
+  selector:
+    matchLabels:
+      {{- include "syn4ps3.xdpSelectorLabels" . | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        {{- include "syn4ps3.xdpSelectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: xdp-ai-attacker-guard
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "{{ .Values.xdp.metricsPort }}"
+        prometheus.io/path: "/metrics"
+        {{- with .Values.xdp.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "syn4ps3.serviceAccountName" . }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      terminationGracePeriodSeconds: 15
+      securityContext:
+        appArmorProfile:
+          type: Unconfined
+        seccompProfile:
+          type: Unconfined
+      {{- with .Values.xdp.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.xdp.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.xdp.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: syn4ps3-xdp
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - v2-serve
+            - --iface
+            - {{ .Values.xdp.iface | quote }}
+            - --mode
+            - {{ .Values.xdp.mode | quote }}
+            - --model0
+            - /etc/syn4ps3-xdp/{{ .Values.xdp.model.key | default "v2_ai_attacker_model.json" }}
+            {{- if .Values.xdp.inlineEnforce }}
+            - --inline-enforce
+            {{- end }}
+            - --policy-mask
+            - {{ .Values.xdp.policyMask | quote }}
+            - --eval-stride
+            - {{ .Values.xdp.evalStride | quote }}
+            - --conf-threshold
+            - {{ .Values.xdp.confThreshold | quote }}
+            {{- if .Values.xdp.allowlistCidrs }}
+            - --allowlist-cidrs
+            - {{ .Values.xdp.allowlistCidrs | quote }}
+            {{- end }}
+            - --auth-key-file
+            - /etc/syn4ps3-auth/{{ .Values.xdp.authKeySecretKey | default "swarm.key" }}
+            - --pin-dir
+            - {{ .Values.xdp.pinDir | quote }}
+            - --metrics-listen
+            - "0.0.0.0:{{ .Values.xdp.metricsPort }}"
+            {{- with .Values.xdp.extraArgs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.xdp.metricsPort }}
+              protocol: TCP
+          securityContext:
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsUser: 0
+            capabilities:
+              drop:
+                - ALL
+              add:
+                - BPF
+                - NET_ADMIN
+                - PERFMON
+                - SYS_RESOURCE
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 5
+            periodSeconds: 15
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            initialDelaySeconds: 2
+            periodSeconds: 5
+            timeoutSeconds: 2
+          resources:
+            {{- toYaml .Values.xdp.resources | nindent 12 }}
+          volumeMounts:
+            - name: xdp-model
+              mountPath: /etc/syn4ps3-xdp
+              readOnly: true
+            - name: auth-key
+              mountPath: /etc/syn4ps3-auth
+              readOnly: true
+            - name: bpffs
+              mountPath: /sys/fs/bpf
+      volumes:
+        - name: xdp-model
+          configMap:
+            name: {{ include "syn4ps3.xdpModelConfigMapName" . }}
+        - name: auth-key
+          secret:
+            secretName: {{ required "xdp.authKeySecretName is required when xdp.enabled=true" .Values.xdp.authKeySecretName }}
+            defaultMode: 0400
+        - name: bpffs
+          hostPath:
+            path: /sys/fs/bpf
+            type: DirectoryOrCreate
+{{- end -}}

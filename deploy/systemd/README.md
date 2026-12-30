@@ -5,6 +5,7 @@ These units run `syn4ps3 v2-serve`, `syn4ps3 swarm-node`, or `syn4ps3 sys-serve`
 | Unit | Service | Capabilities | Metrics |
 | --- | --- | --- | --- |
 | `syn4ps3-v2.service` | `syn4ps3 v2-serve` (4-stage XDP ML engine) | `CAP_BPF CAP_NET_ADMIN CAP_PERFMON` | `127.0.0.1:9108` |
+| `syn4ps3-v2-ai-attacker.service` | `syn4ps3 v2-serve` (inline AI-attacker XDP defense, audit-first) | `CAP_BPF CAP_NET_ADMIN CAP_PERFMON` | `127.0.0.1:9108` |
 | `syn4ps3-swarm.service` | `syn4ps3 swarm-node` (sandboxed swarm worker) | `CAP_BPF CAP_NET_ADMIN CAP_PERFMON` | `127.0.0.1:9109` |
 | `syn4ps3-sys.service` | `syn4ps3 sys-serve` (system-wide eBPF behavior monitor) | `CAP_BPF CAP_PERFMON CAP_SYS_ADMIN` | `127.0.0.1:9110` |
 
@@ -76,3 +77,21 @@ AmbientCapabilities=CAP_BPF CAP_PERFMON
 ```
 
 and add `--no-lsm` to `ExecStart`. Keep the full three-capability set if enforcing via LSM deny hooks.
+
+## `syn4ps3-v2-ai-attacker.service` (Inline AI-Attacker XDP Defense)
+
+Runs the calibrated defensive AI-attacker model (`testdata/v2_ai_attacker_model.json`, documented in `docs/AI_ATTACKER_MODEL.md`) inline on the ingress NIC. Defaults to **audit-only** (`SYN4PS3_POLICY_MASK=0x00`) so you can soak on production traffic first, then flip `SYN4PS3_POLICY_MASK=0x02` in `/etc/syn4ps3/v2-ai-attacker.env` to drop class `1` (`ai_attacker`). Pair with `syn4ps3-sys.service` (`--xdp-pin-dir /sys/fs/bpf/syn4ps3_v2`) for bidirectional host-to-XDP quarantine.
+
+```bash
+sudo cp testdata/v2_ai_attacker_model.json /etc/syn4ps3/v2_ai_attacker_model.json
+sudo tee /etc/syn4ps3/v2-ai-attacker.env >/dev/null <<'EOF'
+SYN4PS3_IFACE=eth0
+SYN4PS3_XDP_MODE=driver
+SYN4PS3_POLICY_MASK=0x00
+SYN4PS3_CONF_THRESHOLD=224
+SYN4PS3_ALLOWLIST_CIDRS=10.0.0.0/8,127.0.0.0/8
+EOF
+sudo cp deploy/systemd/syn4ps3-v2-ai-attacker.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now syn4ps3-v2-ai-attacker.service
+```

@@ -76,3 +76,20 @@ sys.modelConfigMap fallback > chart-managed default "<sysName>-model".
 {{- printf "%s-model" (include "syn4ps3.sysName" .) -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "syn4ps3.xdpName" -}}
+{{- printf "%s-xdp" (include "syn4ps3.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+
+{{- define "syn4ps3.xdpSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "syn4ps3.xdpName" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end -}}
+
+{{- define "syn4ps3.xdpModelConfigMapName" -}}
+{{- if .Values.xdp.model.existingConfigMap -}}
+{{- .Values.xdp.model.existingConfigMap -}}
+{{- else -}}
+{{- printf "%s-model" (include "syn4ps3.xdpName" .) -}}
+{{- end -}}
+{{- end -}}

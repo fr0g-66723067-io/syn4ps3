@@ -1,0 +1,13 @@
+{{- if and .Values.xdp.enabled .Values.xdp.model.createConfigMap (not .Values.xdp.model.existingConfigMap) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "syn4ps3.xdpModelConfigMapName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "syn4ps3.labels" . | nindent 4 }}
+    app.kubernetes.io/component: xdp-model
+data:
+  {{ .Values.xdp.model.key }}: |-
+{{ .Files.Get "files/v2_ai_attacker_model.json" | nindent 4 }}
+{{- end -}}
