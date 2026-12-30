@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Handoff automation for remaining syn4ps3 v2 XDP AI-attacker defensive steps:
-#   1. retrain-port-safe  - Retrain QAT model with --mask-features 5 (input feature 5 invariance)
-#                           + all 81 captures (50 AOF + https_dir_fuzz_train + 30 benign incl.
-#                           QUIC/HTTP3 and ArtexPot high-port :18002-18443 benign captures).
+#   1. retrain-port-safe  - Retrain QAT model with --mask-features 7 (unique_port_xor port invariance)
+#                           + weight-bounded cosine-LR QAT over all 81 captures (50 AOF +
+#                           https_dir_fuzz_train + 30 benign incl. QUIC/HTTP3 and ArtexPot
+#                           high-port :18002-18443 benign captures).
 #   2. target-up          - Deploy bin/syn4ps3 + promoted models to .vmlab target (:2222) and
 #                           attach driver-mode v2-serve (--inline-enforce --policy-mask 0x02
 #                           --eval-stride 4 --conf-threshold 224) + sys-serve (--xdp-pin-dir).
@@ -40,7 +41,7 @@ SNAPSHOT_SH="${SNAPSHOT_SH:-/home/fr0g/src/r3dfr0g/projects/lab/2026-12-22-frame
 VENV_PY="${VENV_PY:-${ROOT_DIR}/.venv/bin/python}"
 GO_BIN="${GO_BIN:-$(command -v go || echo /home/fr0g/.local/go/bin/go)}"
 
-DATASET_DIR="${DATASET_DIR:-${ROOT_DIR}/.datasets/aof_v2_f5masked}"
+DATASET_DIR="${DATASET_DIR:-${ROOT_DIR}/.datasets/aof_v2_f7masked}"
 RESULTS_DIR="${RESULTS_DIR:-${ROOT_DIR}/.datasets/xdp_eval_results}"
 MODEL_PATH="${MODEL_PATH:-${ROOT_DIR}/testdata/v2_ai_attacker_model.json}"
 HELM_MODEL_PATH="${HELM_MODEL_PATH:-${ROOT_DIR}/deploy/helm/syn4ps3/files/v2_ai_attacker_model.json}"
@@ -58,8 +59,9 @@ Commands:
   retrain-port-safe [--promote]
       Build 81-capture dataset (50 AOF + https_dir_fuzz_train + 30 benign incl. QUIC/H3
       and ArtexPot :18002-18443 benign captures), train tools/qat_v2.py with
-      --mask-features 5 (exact input feature 5 invariance), quantize to INT8, print per-group
-      and held-out metrics, and (with --promote) copy to testdata/ and deploy/helm/.
+      --mask-features 7 (exact unique_port_xor port-number invariance), quantize to INT8,
+      print per-group and held-out metrics, and (with --promote) copy to testdata/ and
+      deploy/helm/.
 
   vm-restore
       Restore .vmlab/target.qcow2 cleanly from .vmlab/target-baseline.qcow2 and boot
@@ -121,14 +123,14 @@ cmd_retrain_port_safe() {
   "${VENV_PY}" tools/qat_v2.py \
     --dataset "${DATASET_DIR}/dataset_grouped.csv" \
     --holdout-run quic_h3__session02,browser_h3_h2__session02,artexpot_highport_benign__session02 \
-    --mask-features 5 \
+    --mask-features 7 \
     --benign-weight 8.0 --batch-size 1024 --epochs 140 \
     --out "${DATASET_DIR}/qat_v2_holdout.pt" \
     --report-json "${DATASET_DIR}/holdout_report.json"
 
   "${VENV_PY}" tools/qat_v2.py \
     --dataset "${DATASET_DIR}/dataset_grouped.csv" \
-    --mask-features 5 \
+    --mask-features 7 \
     --benign-weight 8.0 --batch-size 1024 --epochs 140 \
     --out "${DATASET_DIR}/qat_v2.pt" \
     --out-scaler "${DATASET_DIR}/qat_scaler.json" \
@@ -142,7 +144,7 @@ cmd_retrain_port_safe() {
     --in "${DATASET_DIR}/qat_float.json" \
     --calib "${DATASET_DIR}/dataset.csv" \
     --scaler "${DATASET_DIR}/qat_scaler.json" \
-    --out-weights "${DATASET_DIR}/aof_v2_f5masked_xdp.json" \
+    --out-weights "${DATASET_DIR}/aof_v2_f7masked_xdp.json" \
     --json > "${DATASET_DIR}/quantize_report.json"
 
   "${VENV_PY}" - "${DATASET_DIR}" <<'PY'
@@ -154,7 +156,7 @@ d = sys.argv[1]
 act_lut = np.array([max(-128, min(127, int(round(0.5*(i-128)*(1+math.erf(((i-128)/32.0)/math.sqrt(2.0))))))) for i in range(256)], dtype=np.int64)
 exp_lut = np.array([max(0, min(65535, int(round(1024.0*math.exp(-i/16.0))))) for i in range(256)], dtype=np.int64)
 
-m = json.load(open(os.path.join(d, "aof_v2_f5masked_xdp.json")))
+m = json.load(open(os.path.join(d, "aof_v2_f7masked_xdp.json")))
 w1, b1 = np.array(m["w1"], dtype=np.int64), np.array(m["b1"], dtype=np.int64)
 w2, b2 = np.array(m["w2"], dtype=np.int64), np.array(m["b2"], dtype=np.int64)
 w3, b3 = np.array(m["w3"], dtype=np.int64), np.array(m["b3"], dtype=np.int64)
@@ -171,7 +173,7 @@ def fwd(X_i8):
 
 hr = json.load(open(os.path.join(d, "holdout_report.json")))["eval"]["threshold_sweep"]["224"]
 qr = json.load(open(os.path.join(d, "quantize_report.json")))
-print(f"F5-MASKED: max|w1[:,5]|={np.abs(w1[:,5]).max()} quant_acc={qr['quant_accuracy']*100:.3f}% shifts={(sh1,sh2,sh3)}")
+print(f"F7-MASKED: max|w1[:,7]|={np.abs(w1[:,7]).max()} quant_acc={qr['quant_accuracy']*100:.3f}% shifts={(sh1,sh2,sh3)}")
 print(f"HELD-OUT SESSIONS (quic_h3__s02 + browser_h3_h2__s02 + artexpot_highport_benign__s02): FP(th224)={hr['benign_fp']*100:.3f}% ({hr['benign_fp_count']}/{hr['benign_total']})")
 
 rows_x, rows_g = [], []
@@ -203,12 +205,12 @@ for name, path in [
 PY
 
   if [[ "${promote}" == "1" ]]; then
-    cp "${DATASET_DIR}/aof_v2_f5masked_xdp.json" "${MODEL_PATH}"
+    cp "${DATASET_DIR}/aof_v2_f7masked_xdp.json" "${MODEL_PATH}"
     mkdir -p "$(dirname "${HELM_MODEL_PATH}")"
     cp "${MODEL_PATH}" "${HELM_MODEL_PATH}"
     sha256sum "${MODEL_PATH}" "${HELM_MODEL_PATH}"
   else
-    echo "Pass --promote to copy ${DATASET_DIR}/aof_v2_f5masked_xdp.json -> ${MODEL_PATH} and ${HELM_MODEL_PATH}"
+    echo "Pass --promote to copy ${DATASET_DIR}/aof_v2_f7masked_xdp.json -> ${MODEL_PATH} and ${HELM_MODEL_PATH}"
   fi
 }
 
