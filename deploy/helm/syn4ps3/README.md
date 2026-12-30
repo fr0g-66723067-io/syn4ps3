@@ -105,6 +105,35 @@ metadata:
 
 (`sys.podAnnotations` in `values.yaml` adds annotations to the `syn4ps3-sys` DaemonSet pods themselves.)
 
+## Optional Layer-1 XDP AI-Attacker Defense (`xdp.enabled`)
+
+The chart includes an opt-in `v2-serve` DaemonSet (`xdp.enabled=false` by default, so existing zero-touch `sys`-only installs remain unchanged) bundling the calibrated, port-invariant AI-attacker XDP model (`files/v2_ai_attacker_model.json`, byte-synced with `testdata/v2_ai_attacker_model.json`; see [`docs/AI_ATTACKER_MODEL.md`](../../../docs/AI_ATTACKER_MODEL.md)).
+
+Create the required 128-bit SipHash-2-4 control key Secret, then install or upgrade in **audit-first** mode (`xdp.policyMask="0x00"`):
+
+```bash
+kubectl -n syn4ps3 create secret generic syn4ps3-xdp-auth \
+  --from-literal=swarm.key="$(openssl rand -hex 16)"
+
+helm upgrade --install syn4ps3 deploy/helm/syn4ps3 --namespace syn4ps3 --create-namespace \
+  --set xdp.enabled=true \
+  --set xdp.iface=eth0 \
+  --set xdp.authKeySecretName=syn4ps3-xdp-auth \
+  --set xdp.allowlistCidrs="10.0.0.0/8"
+```
+
+After soaking telemetry on `:9108/metrics`, switch `xdp.policyMask` to `"0x02"` to drop class `1` (`ai_attacker`) inline at `xdp.confThreshold=224` (`xdp.evalStride=4`):
+
+```bash
+helm upgrade syn4ps3 deploy/helm/syn4ps3 --namespace syn4ps3 \
+  --reuse-values --set xdp.policyMask="0x02"
+```
+
+Notes:
+
+- When `xdp.enabled=true` and `sys.xdpPinDir` is unset, `syn4ps3-sys` automatically passes `--xdp-pin-dir <xdp.pinDir>` (`/sys/fs/bpf/syn4ps3_v2`) and `--quarantine-ttl <sys.quarantineTtl>` (`5m`), enabling closed-loop bidirectional host ↔ XDP peer quarantine.
+- To supply your own XDP model ConfigMap instead of the bundled `files/v2_ai_attacker_model.json`, set `xdp.model.existingConfigMap=<name>` (and optionally `xdp.model.key`).
+
 ## Monitoring (`kube-prometheus-stack`)
 
 Enable the ServiceMonitor and PrometheusRule (both default off):

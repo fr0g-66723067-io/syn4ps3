@@ -1,6 +1,6 @@
 # Kubernetes DaemonSet Deployment (`deploy/k8s`)
 
-> **Recommended for `sys-serve`:** use the zero-touch Helm v3 chart in [`deploy/helm/syn4ps3/`](../helm/syn4ps3/README.md) (`oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3`, `v0.9.1`), which bundles the default model ConfigMap, RBAC, `helm test`, optional mTLS alert sink, and Prometheus Operator resources. Use the raw manifests in this directory when you need custom GitOps layering or the XDP network DaemonSet (`v2-serve`).
+> **Recommended for Kubernetes:** use the zero-touch Helm v3 chart in [`deploy/helm/syn4ps3/`](../helm/syn4ps3/README.md) (`oci://ghcr.io/fr0g-66723067-io/charts/syn4ps3`, `v0.9.1`), which bundles the default `sys` model ConfigMaps, opt-in Layer-1 XDP AI-attacker DaemonSet (`xdp.enabled=true` with bundled `v2_ai_attacker_model.json`), RBAC, `helm test`, optional mTLS alert sink, and Prometheus Operator resources. Use the raw manifests in this directory when you need custom GitOps layering without Helm.
 
 This directory provides:
 - **`daemonset.yaml`** (`v2-serve`): least-privilege XDP network ML DaemonSet (`CAP_BPF`, `CAP_NET_ADMIN`, `CAP_PERFMON`, `CAP_NET_RAW`, no `privileged: true`), Secret-mounted `0400` SipHash-2-4 key, `/healthz`, and `:9108/metrics`.

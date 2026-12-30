@@ -12,7 +12,7 @@ It compiles to a single static Go binary with 38 precompiled CO-RE eBPF programs
 
 ### 1. Wire-Speed Network & Flow Defense (XDP)
 - Runs quantized fixed-point MLPs directly in the NIC driver hook (`XDP`) over **IPv4 and IPv6** before packets allocate a Linux `sk_buff`.
-- **v2 engine (`64 -> 32 -> 16 -> 8` residual GELU MLP)** hosts up to **8 live models** with zero-downtime hot-swaps, tracks per-source-IP flow behavior in kernel LRU maps, and autonomously drops malicious flows (`port_scan`, `burst_ddos`, `dns_amp`, `c2_beacon`, etc.) while honoring live CIDR allowlists.
+- **v2 engine (`64 -> 32 -> 16 -> 8` residual GELU MLP)** hosts up to **8 live models** with zero-downtime hot-swaps, tracks per-source-IP flow behavior (`v2_flow_tcp_logiat_v1`, 60s counter decay + 60s cached `DROP` TTL) in kernel LRU maps, and autonomously drops malicious flows (`port_scan`, `burst_ddos`, `dns_amp`, `c2_beacon`, `ai_attacker`, etc.) while honoring live CIDR allowlists. The bundled port-invariant AI-attacker model ([testdata/v2_ai_attacker_model.json](testdata/v2_ai_attacker_model.json), [docs/AI_ATTACKER_MODEL.md](docs/AI_ATTACKER_MODEL.md)) achieves **99.951%** INT8 accuracy (`0.0043%` benign FP across 9 profiles incl. HTTP/2 & QUIC/HTTP3) and dropped **99.99%** of live agentic attacker packets (`omp`, `r3dfr0g`) with **0** benign HTTP failures.
 - **Hot-pluggable eBPF modules** (`mod_entropy_probe`, `mod_pattern_guard`, `mod_xor_cipher`, `mod_latency_beacon`) load into 8 runtime slots without detaching XDP.
 - **XDP-to-XDP forwarding** chains inference directly between nodes across L2 and strict `rp_filter=1` L3 networks (`bpf_fib_lookup` + zero-drop cold-ARP fallback).
 - **v1 compact engine (`16 -> 8 -> 4`)** supports lightweight scoring, 2-node chained inference, and SmartNIC hardware offload (`XDP_FLAGS_HW_MODE`).
@@ -207,10 +207,14 @@ make test-sys-redteam # red-team checks (LRU churn, slow-drip OCSF, SYNS v2 epoc
 make eval-sys-blind   # independent blind benchmark (benign soak, autopilot, 5 unseen OOD attacks, ECS sink)
 make test-v2          # 2-netns native XDPDriverMode inline-defense & throughput suite
 make test-swarm       # 3-netns XDP + MCP + cold-ARP + 30% packet-loss chaos suite
-make vm-up            # boot isolated 2-VM QEMU/KVM lab (source + target on eth-lab) for capture & XDP testing
-make vm-isolate       # block guest internet/host egress via QEMU restrict=on while keeping eth-lab + SSH
-make vm-expose        # temporarily restore guest outbound internet for package/setup work
-make vm-down          # stop the 2-VM lab (make vm-clean removes overlays/state)
+make vm-up               # boot isolated 2-VM QEMU/KVM lab (source + target on eth-lab) for capture & XDP testing
+make vm-isolate          # block guest internet/host egress via QEMU restrict=on while keeping eth-lab + SSH
+make vm-expose           # temporarily restore guest outbound internet for package/setup work
+make vm-down             # stop the 2-VM lab (make vm-clean removes overlays/state)
+make vm-web-up           # boot separate 2-VM benign web-framework lab (.vmlab-web/, Nginx H2/H3 + Flask)
+make vm-web-capture-benign # capture multi-profile benign PCAPs (H2, API burst, SSE, NAT pool, hard negatives)
+make vm-web-verify-live  # live driver-mode XDP + sys-serve benign soak & TTL probation verification
+make vm-web-down         # stop the benign web lab (make vm-web-clean removes overlays/captures)
 ```
 
 See [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md#5-verification-testing--measured-performance) for the full `Makefile` target list and measured Linux 7.0 latency/throughput numbers.
@@ -222,6 +226,7 @@ See [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md#5-verification-testing--measured-p
 | Guide | What's inside |
 | --- | --- |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | System topology diagram, XDP & host-event internals, all 38 CO-RE programs, BPF maps, and cryptographic boundaries |
+| [docs/AI_ATTACKER_MODEL.md](docs/AI_ATTACKER_MODEL.md) | Bundled port-invariant (`f7`-masked) INT8 XDP AI-attacker model: corpus, QAT methodology, offline/live `.vmlab` metrics, and deployment |
 | [docs/CLI_AND_MCP.md](docs/CLI_AND_MCP.md) | Complete reference for all 49 CLI commands, 20 MCP tools, 4 eBPF plugins, `Makefile` suites, and benchmarks |
 | [docs/PROTOCOLS.md](docs/PROTOCOLS.md) | Wire layouts for `"SYN4"`, `"SYN5"`, `"SWR1"`, and `"SYNK"`, SipHash-2-4 domains, and kernel ring buffers |
 | [docs/USE_CASES.md](docs/USE_CASES.md) | 50 concrete use cases across 11 domains plus honest architectural boundaries |
