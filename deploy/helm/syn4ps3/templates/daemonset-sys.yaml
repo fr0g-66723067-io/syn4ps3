@@ -148,6 +148,16 @@ spec:
             - --min-epoch
             - {{ .Values.sys.signedModel.minEpoch | quote }}
             {{- end }}
+            {{- $xdpPin := .Values.sys.xdpPinDir -}}
+            {{- if and (not $xdpPin) .Values.xdp.enabled -}}
+            {{- $xdpPin = .Values.xdp.pinDir -}}
+            {{- end -}}
+            {{- if $xdpPin }}
+            - --xdp-pin-dir
+            - {{ $xdpPin | quote }}
+            - --quarantine-ttl
+            - {{ .Values.sys.quarantineTtl | default "5m" | quote }}
+            {{- end }}
             {{- with .Values.sys.extraArgs }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

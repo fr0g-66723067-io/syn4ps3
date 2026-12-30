@@ -212,16 +212,24 @@ def _train_one(
     benign_weight: float,
     batch_size: int,
     device: torch.device,
+    mask_features: List[int] | None = None,
 ) -> Syn4ps3V2QATMLP:
     torch.manual_seed(seed)
     np.random.seed(seed)
     model = Syn4ps3V2QATMLP(use_gelu=use_gelu, use_residual=use_residual, qat=True).to(device)
+    mask_idx = sorted({i for i in (mask_features or []) if 0 <= i < 64})
+    if mask_idx:
+        with torch.no_grad():
+            model.fc1.weight[:, mask_idx] = 0.0
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
     weight = torch.ones(8, dtype=torch.float32, device=device)
     weight[0] = float(benign_weight)
     loss_fn = nn.CrossEntropyLoss(weight=weight)
 
     X_t = torch.from_numpy(X_tr).to(device)
+    if mask_idx:
+        X_t = X_t.clone()
+        X_t[:, mask_idx] = 0.0
     y_t = torch.from_numpy(y_tr).to(device)
     n = len(y_tr)
 
@@ -232,6 +240,9 @@ def _train_one(
             loss = loss_fn(model(X_t), y_t)
             loss.backward()
             opt.step()
+            if mask_idx:
+                with torch.no_grad():
+                    model.fc1.weight[:, mask_idx] = 0.0
     else:
         rng = np.random.default_rng(seed)
         for _ in range(epochs):
@@ -242,6 +253,9 @@ def _train_one(
                 loss = loss_fn(model(X_t[idx]), y_t[idx])
                 loss.backward()
                 opt.step()
+                if mask_idx:
+                    with torch.no_grad():
+                        model.fc1.weight[:, mask_idx] = 0.0
     model.eval()
     return model
 
@@ -301,10 +315,15 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=2026, help="PRNG seed")
     parser.add_argument("--no-gelu", action="store_true", help="train ReLU-only model (pair with export_weights.py --no-gelu)")
     parser.add_argument("--no-residual", action="store_true", help="disable pooled residual skip")
+    parser.add_argument("--mask-features", default="", help="optional comma-separated input feature indices (0..63) zeroed in fc1.weight for exact invariance (e.g. 5,6 for port-number invariance)")
     args = parser.parse_args()
 
     device = _resolve_device(args.device)
     conf_ths = [int(t.strip()) for t in args.conf_thresholds.split(",") if t.strip()]
+    mask_features = [int(i.strip()) for i in args.mask_features.split(",") if i.strip()]
+    for idx in mask_features:
+        if idx < 0 or idx >= 64:
+            raise ValueError(f"--mask-features index out of range 0..63: {idx}")
 
     X_raw, y_all, labels, groups, runs = load_csv_dataset(args.dataset)
     groups_arr = np.asarray(groups, dtype=object)
@@ -317,6 +336,7 @@ def main() -> int:
         "benign_weight": float(args.benign_weight),
         "epochs": int(args.epochs),
         "batch_size": int(args.batch_size),
+        "mask_features": mask_features,
         "device": str(device),
     }
 
@@ -344,6 +364,7 @@ def main() -> int:
                 args.benign_weight,
                 args.batch_size,
                 device,
+                mask_features=mask_features,
             )
             lofo_folds[fw] = _eval_metrics(m_f, apply_scaler(X_raw[ev_mask], sc_f), y_all[ev_mask], conf_ths, device)
         report["lofo"] = lofo_folds
@@ -389,6 +410,7 @@ def main() -> int:
         args.benign_weight,
         args.batch_size,
         device,
+        mask_features=mask_features,
     )
     metrics = _eval_metrics(model, X_ev, y_ev, conf_ths, device)
     report["eval"] = metrics

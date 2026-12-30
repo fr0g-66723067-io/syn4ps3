@@ -1,0 +1,57 @@
+[Unit]
+Description=syn4ps3 v2 XDP Defensive AI-Attacker Engine
+Documentation=https://github.com/fr0g-66723067-io/syn4ps3
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=syn4ps3
+Group=syn4ps3
+Environment=SYN4PS3_IFACE=eth0
+Environment=SYN4PS3_XDP_MODE=auto
+# Audit-first default (0x00 = classify & emit telemetry without dropping).
+# Set SYN4PS3_POLICY_MASK=0x02 in /etc/syn4ps3/v2-ai-attacker.env to drop class 1 (ai_attacker).
+Environment=SYN4PS3_POLICY_MASK=0x00
+Environment=SYN4PS3_EVAL_STRIDE=4
+Environment=SYN4PS3_CONF_THRESHOLD=224
+Environment=SYN4PS3_ALLOWLIST_CIDRS=127.0.0.0/8
+EnvironmentFile=-/etc/syn4ps3/v2-ai-attacker.env
+ExecStart=/usr/local/bin/syn4ps3 v2-serve \
+  --iface ${SYN4PS3_IFACE} \
+  --mode ${SYN4PS3_XDP_MODE} \
+  --model0 /etc/syn4ps3/v2_ai_attacker_model.json \
+  --inline-enforce \
+  --policy-mask ${SYN4PS3_POLICY_MASK} \
+  --eval-stride ${SYN4PS3_EVAL_STRIDE} \
+  --conf-threshold ${SYN4PS3_CONF_THRESHOLD} \
+  --allowlist-cidrs ${SYN4PS3_ALLOWLIST_CIDRS} \
+  --auth-key-file /etc/syn4ps3/swarm.key \
+  --pin-dir /sys/fs/bpf/syn4ps3_v2 \
+  --metrics-listen 127.0.0.1:9108
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=10s
+
+# Least-privilege Linux capabilities required for CO-RE XDP attach, pointer verifier & bpffs pinning
+CapabilityBoundingSet=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
+AmbientCapabilities=CAP_BPF CAP_NET_ADMIN CAP_PERFMON
+NoNewPrivileges=yes
+LimitMEMLOCK=infinity
+
+# Filesystem & kernel hardening
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+ReadOnlyPaths=/etc/syn4ps3
+ReadWritePaths=/sys/fs/bpf
+
+[Install]
+WantedBy=multi-user.target
