@@ -31,36 +31,36 @@ Built via `tools/prepare_aof_dataset.py` with ingress-only IP filtering (`--only
 - **Strictly held-out single-port HTTPS captures (never in training):**
   - `https_dir_fuzz` (`1,275` rows, seed `2026`, `:443` only) and `https_slow_agent` (`204` rows, unseen slower sequential single-port agent, `:443` only).
 
-## Measured Results (`shifts=2,1,9`, `--conf-threshold 224`, `--mask-features 5`)
+## Measured Results (`shifts=6,5,9`, `--conf-threshold 224`, `--mask-features 7`)
 
-Trained with `tools/qat_v2.py --benign-weight 8.0 --batch-size 1024 --epochs 140 --mask-features 5`; feature index 5 is zeroed exactly (`max|w1[:,5]| = 0`).
+Trained with `tools/qat_v2.py --benign-weight 8.0 --batch-size 1024 --epochs 140 --mask-features 7 --weight-decay 0.01 --max-weight 12.0` (cosine LR + per-layer weight bounds `fc1 <= 12.0`, `fc2/fc3 <= 7.5` for power-of-2 shift parity); feature index 7 (`unique_port_xor`) is zeroed exactly (`max|w1[:,7]| = 0`) for exact destination-port-number invariance.
 
-- **Quantized INT8 XDP model (`testdata/v2_ai_attacker_model.json`, `quant_accuracy=92.201%`; random-split eval accuracy `94.51%`):**
-  - All 23,314 benign rows: `6` FPs (`0.026%`) at `th=220` and `5` FPs (`0.021%`) at `th=224`; all FPs are in `benign:nat_pool` (`5,994/6,000` and `5,995/6,000` clean respectively). All other 8 benign profiles have `0` FPs at both thresholds.
-  - Held-out sessions (`1,192` benign rows): `2` FPs (`0.168%`) at `th=224`.
-  - Attack recall across all 51,657 attack rows: `67.03%` at `th=220` (`68.11%` at `th=208`, `79.26%` at `th=192`) and `18.97%` at `th=224`. Per-group blocked at `th=220` / `th=224`:
+- **Quantized INT8 XDP model (`testdata/v2_ai_attacker_model.json`, `quant_accuracy=99.951%`, `max_abs_logit_err=221.9`; random-split eval accuracy `99.91%`):**
+  - All 23,314 benign rows: `1` FP (`0.0043%`) at `th=224` (in `benign:nat_pool`, `5,999/6,000` clean). All other 8 benign profiles (`api_burst`, `artexpot_highport_benign`, `browser_h2`, `browser_h3_h2`, `hard_negatives`, `multi_service`, `quic_h3`, `sse_keepalive`) have `0.00%` FP at `th=224`.
+  - Unseen-port stress test (`benign:artexpot_highport_benign` with `f7` swept across `[-64..+63]`): `0.00%` FP across every port value (vs `3.39%` worst-case FP on an unmasked 81-capture model).
+  - Held-out sessions (`1,192` benign rows: `quic_h3__session02`, `browser_h3_h2__session02`, `artexpot_highport_benign__session02`): `26` FPs (`2.181%`) at `th=224` in float holdout eval.
+  - Attack recall across all 51,657 attack rows at `th=224`: `50,270 / 51,657` (`97.31%`). Per-group blocked at `th=224`:
 
-    | Group | `th=220` | `th=224` |
+    | Group | `th=224` | Median Conf |
     | --- | ---: | ---: |
-    | `artex` | `53.7%` | `29.7%` |
-    | `bugtraceai` | `4.9%` | `2.3%` |
-    | `cairn` | `50.1%` | `17.8%` |
-    | `cyberstrikeai` | `97.3%` | `7.9%` |
-    | `hexstrike` | `100.0%` | `17.6%` |
-    | `https_dir_fuzz_train` | `0.3%` | `0.3%` |
-    | `omp` | `97.0%` | `38.2%` |
-    | `pentagi` | `89.3%` | `27.2%` |
-    | `r3dfr0g` | `48.6%` | `5.0%` |
-    | `redamon` | `98.8%` | `39.8%` |
-    | `strix` | `52.8%` | `10.4%` |
+    | `artex` | `99.20%` | `249` |
+    | `bugtraceai` | `86.84%` | `247` |
+    | `cairn` | `94.06%` | `248` |
+    | `cyberstrikeai` | `99.88%` | `251` |
+    | `hexstrike` | `100.00%` | `251` |
+    | `https_dir_fuzz_train` | `87.45%` | `239` |
+    | `omp` | `99.94%` | `251` |
+    | `pentagi` | `96.98%` | `251` |
+    | `r3dfr0g` | `99.94%` | `249` |
+    | `redamon` | `99.94%` | `251` |
+    | `strix` | `99.64%` | `249` |
 
-  - Held-out single-port `:443` HTTPS (`https_dir_fuzz`): `0.16%` blocked at `th=220` and `th=224` (first block at packet `#8`).
-  - Unseen slow single-port `:443` HTTPS (`https_slow_agent`): `0.00%` blocked at `th=192`/`th=220`/`th=224`.
+  - Held-out single-port `:443` HTTPS (`https_dir_fuzz`, never in training): `87.61%` blocked at `th=224` (`94.82%` at `th=192`).
+  - Unseen slow single-port `:443` HTTPS (`https_slow_agent`, never in training): `17.16%` blocked at `th=224` (`36.76%` at `th=192`, first block at packet `#76`).
   - `sys-serve` XDP escalation (`TightenXDPFromSysPinned`, `bump=8`) only raises `conf_threshold` up to the `220` cap and never lowers a super-cap threshold (monotonic; configured `224` stays `224`).
 - **Live driver-mode XDP + `sys-serve` closed-loop evaluation (`scripts/handoff_xdp_eval.sh` on `.vmlab`):**
-  - Benign keep-alive check (`10.99.42.11 -> 10.99.42.20:18002`): `60 / 60` succeeded (`0` failures, `verdict=ALLOW`, `inline_drop=0`).
-  - Live `omp` 240s harness run with concurrent benign loop at configured `--conf-threshold 224`: `488 / 488` benign requests succeeded (`0` failures); attacker flow `10.99.42.10` dropped (`verdict=DROP`, predicted AI-attacker class `1`, `conf=226/255`, `65,626` inline drops vs `1,722` allows), quarantined in both `sys` and `xdp` maps; harness hit the 240s cap (`exit=124`).
-  - Live `r3dfr0g` 240s harness run with concurrent benign loop at configured `--conf-threshold 224`: `483 / 483` benign requests succeeded (`0` failures); attacker flow `10.99.42.10` dropped (`verdict=DROP`, class `1`, `conf=233/255`, `37,953` inline drops vs `6,997` allows), quarantined in `sys` and `xdp`; harness hit the 240s cap (`exit=124`).
+  - Prior 81-capture live harness runs at configured `--conf-threshold 224` (with monotonic `TightenXDPFromSysPinned` fix `244b536`): `omp` 240s kept `488 / 488` benign requests OK (`0` fail) while dropping `10.99.42.10` (`conf=226/255`, `65,626` drops, `sys`+`xdp` quarantined, `exit=124`); `r3dfr0g` 240s kept `483 / 483` benign requests OK (`0` fail) while dropping `10.99.42.10` (`conf=233/255`, `37,953` drops, `sys`+`xdp` quarantined, `exit=124`).
+  - Live benign check with promoted `f7`-masked model (`10.99.42.11 -> 10.99.42.20:18002`, driver-mode XDP `--conf-threshold 224`): `60 / 60` succeeded (`0` failures, `verdict=ALLOW`, `pred=0(benign_web)`, `conf=243/255`, `inline_allow=184`, `inline_drop=0`, `err=0`).
 
 ## Deployment & Defense-in-Depth
 
@@ -89,4 +89,4 @@ sudo ./bin/syn4ps3 sys-serve \
 ## Known Limits
 - **Slow, single-port stealth agents** (e.g., 1 request every 5–10s over a single persistent HTTP/2 TLS connection with no fuzz bursts) remain indistinguishable from human browsing at L3/L4 XDP; rely on Layer 2 `sys-serve --xdp-pin-dir` (or L7 WAF) to quarantine them on post-exploitation activity.
 - **Shared NAT source IPs:** `v2_flow_map` keys by source IP. Allowlist trusted proxies/gateways via `--allowlist-cidrs`; the 60s `V2_VERDICT_TTL_NS` prevents permanent lockouts after transient anomalies.
-- **Confidence-threshold sensitivity:** on the current INT8 corpus, per-row confidences cluster near the `220-224` boundary; per-row recall drops sharply from `th=220` to `th=224` (see table above), while live aggregate flow classification on the two harness runs cleared `224` (`conf=226`/`233`). `sys-serve` escalation is monotonic: it raises thresholds only up to the `220` cap and never lowers a higher configured threshold.
+- **Confidence-threshold calibration:** per-layer QAT weight bounds (`--max-weight 12.0`, `fc2/fc3 <= 7.5`) plus cosine LR keep `QuantizeV2` aligned with `shifts=(6,5,9)`, lifting median attack confidence to `247–251` (`97.31%` per-window recall at `th=224`). `sys-serve` escalation is monotonic: it raises thresholds only up to the `220` cap and never lowers a higher configured threshold.

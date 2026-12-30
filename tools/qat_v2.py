@@ -213,6 +213,8 @@ def _train_one(
     batch_size: int,
     device: torch.device,
     mask_features: List[int] | None = None,
+    weight_decay: float = 1e-2,
+    max_weight: float = 12.0,
 ) -> Syn4ps3V2QATMLP:
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -221,7 +223,8 @@ def _train_one(
     if mask_idx:
         with torch.no_grad():
             model.fc1.weight[:, mask_idx] = 0.0
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-3)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=float(weight_decay))
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, epochs))
     weight = torch.ones(8, dtype=torch.float32, device=device)
     weight[0] = float(benign_weight)
     loss_fn = nn.CrossEntropyLoss(weight=weight)
@@ -233,6 +236,18 @@ def _train_one(
     y_t = torch.from_numpy(y_tr).to(device)
     n = len(y_tr)
 
+    w1_cap = float(max_weight)
+    w23_cap = min(w1_cap, 7.5) if w1_cap > 0.0 else 0.0
+
+    def _post_step() -> None:
+        with torch.no_grad():
+            if w1_cap > 0.0:
+                model.fc1.weight.clamp_(-w1_cap, w1_cap)
+                model.fc2.weight.clamp_(-w23_cap, w23_cap)
+                model.fc3.weight.clamp_(-w23_cap, w23_cap)
+            if mask_idx:
+                model.fc1.weight[:, mask_idx] = 0.0
+
     model.train()
     if batch_size <= 0 or batch_size >= n:
         for _ in range(epochs):
@@ -240,9 +255,8 @@ def _train_one(
             loss = loss_fn(model(X_t), y_t)
             loss.backward()
             opt.step()
-            if mask_idx:
-                with torch.no_grad():
-                    model.fc1.weight[:, mask_idx] = 0.0
+            _post_step()
+            sched.step()
     else:
         rng = np.random.default_rng(seed)
         for _ in range(epochs):
@@ -253,9 +267,8 @@ def _train_one(
                 loss = loss_fn(model(X_t[idx]), y_t[idx])
                 loss.backward()
                 opt.step()
-                if mask_idx:
-                    with torch.no_grad():
-                        model.fc1.weight[:, mask_idx] = 0.0
+                _post_step()
+            sched.step()
     model.eval()
     return model
 
@@ -315,7 +328,9 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=2026, help="PRNG seed")
     parser.add_argument("--no-gelu", action="store_true", help="train ReLU-only model (pair with export_weights.py --no-gelu)")
     parser.add_argument("--no-residual", action="store_true", help="disable pooled residual skip")
-    parser.add_argument("--mask-features", default="", help="optional comma-separated input feature indices (0..63) zeroed in fc1.weight for exact invariance (e.g. 5,6 for port-number invariance)")
+    parser.add_argument("--mask-features", default="", help="optional comma-separated input feature indices (0..63) zeroed in fc1.weight for exact invariance (e.g. 7 for unique_port_xor port-number invariance)")
+    parser.add_argument("--weight-decay", type=float, default=1e-2, help="AdamW L2 weight decay (default 0.01)")
+    parser.add_argument("--max-weight", type=float, default=12.0, help="per-step weight bound for power-of-2 shift stability (fc1<=max_weight, fc2/fc3<=min(max_weight,7.5); 0 disables)")
     args = parser.parse_args()
 
     device = _resolve_device(args.device)
@@ -365,6 +380,8 @@ def main() -> int:
                 args.batch_size,
                 device,
                 mask_features=mask_features,
+                weight_decay=args.weight_decay,
+                max_weight=args.max_weight,
             )
             lofo_folds[fw] = _eval_metrics(m_f, apply_scaler(X_raw[ev_mask], sc_f), y_all[ev_mask], conf_ths, device)
         report["lofo"] = lofo_folds
@@ -411,6 +428,8 @@ def main() -> int:
         args.batch_size,
         device,
         mask_features=mask_features,
+        weight_decay=args.weight_decay,
+        max_weight=args.max_weight,
     )
     metrics = _eval_metrics(model, X_ev, y_ev, conf_ths, device)
     report["eval"] = metrics
